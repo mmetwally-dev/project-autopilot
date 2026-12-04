@@ -22,6 +22,31 @@ export function validateAdapterContract(id, adapter) {
   if (adapter.variant_flag != null && typeof adapter.variant_flag !== "string") errors.push(`${id}: variant_flag must be a string or null.`);
   if (adapter.variant_mode != null && !["model_suffix"].includes(adapter.variant_mode)) errors.push(`${id}: unsupported variant_mode '${adapter.variant_mode}'.`);
   if (adapter.model_discovery != null && typeof adapter.model_discovery !== "string") errors.push(`${id}: model_discovery must be a string.`);
+  if (adapter.permission_files != null) {
+    if (!Array.isArray(adapter.permission_files) || adapter.permission_files.some(entry => typeof entry !== "string" || !entry.trim())) {
+      errors.push(`${id}: permission_files must be an array of non-empty strings.`);
+    }
+  }
+  if (adapter.credential_files != null) {
+    if (!Array.isArray(adapter.credential_files) || adapter.credential_files.some(entry => typeof entry !== "string" || !entry.trim())) {
+      errors.push(`${id}: credential_files must be an array of non-empty strings.`);
+    } else {
+      for (const entry of adapter.credential_files) {
+        const trimmed = entry.trim();
+        if (/[\\/]$/.test(trimmed) || trimmed === "~" || trimmed === "." || trimmed === "..") {
+          errors.push(`${id}: credential_files entry '${entry}' must name a single file, not a directory.`);
+        }
+      }
+      if (Array.isArray(adapter.permission_files)) {
+        const permSet = new Set(adapter.permission_files);
+        for (const entry of adapter.credential_files) {
+          if (permSet.has(entry)) {
+            errors.push(`${id}: credential_files entry '${entry}' must not also appear in permission_files.`);
+          }
+        }
+      }
+    }
+  }
   if (adapter.contract_version === ADAPTER_CONTRACT_VERSION) {
     if (!adapter.driver) errors.push(`${id}: driver is required for adapter contract v${ADAPTER_CONTRACT_VERSION}.`);
     const validation = validateCapabilityDeclaration({capabilities: adapter.declared_capabilities});

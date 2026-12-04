@@ -135,7 +135,7 @@ function baseHandoffOpts(overrides = {}) {
   check("brief/FAIL: section present", vFail.text.includes("Gate result"));
   check("brief/FAIL: failing command named", vFail.text.includes("Failing command: node scripts/test-all.mjs"));
   check("brief/FAIL: failing tail present", vFail.text.includes("FAILING-TAIL-MARKER"));
-  check("brief/FAIL: red-gate verdict rule", vFail.text.includes("On gate FAIL, return FAIL at once with the failing files"));
+  check("brief/FAIL: red-gate verdict rule", vFail.text.includes("On isolated gate FAIL, the gate failures listed below are already findings"));
 
   const vEmpty = buildStandaloneHandoff(baseHandoffOpts({gateResult: {ok: true}}));
   check("brief/empty gates: no Gate result section", !vEmpty.text.includes("Gate result"));
@@ -149,7 +149,9 @@ function baseHandoffOpts(overrides = {}) {
 }
 
 // ---- 3. E2E standalone + SpecKit ----
-const GATE_CMD = 'ATTEMPT=$(cat .autopilot/.autopilot-test-attempt 2>/dev/null || echo 0); if [ "$ATTEMPT" -le 1 ]; then echo FAILING-TAIL-MARKER; exit 1; else echo GATE-OK; exit 0; fi';
+// Emit an isolated, parseable test failure on attempt 1 so the verifier runs
+// on the red gate (backlog #6), then PASS on attempt 2.
+const GATE_CMD = 'ATTEMPT=$(cat .autopilot/.autopilot-test-attempt 2>/dev/null || echo 0); if [ "$ATTEMPT" -le 1 ]; then echo "TEST FAILED: feature.txt"; echo FAILING-TAIL-MARKER; exit 1; else echo GATE-OK; exit 0; fi # vitest';
 
 function walk(dir) {
   const out = [];

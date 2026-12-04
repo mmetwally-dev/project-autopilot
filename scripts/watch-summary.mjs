@@ -8,6 +8,7 @@ import {
   readRunMeta,
 } from "./run-history.mjs";
 import { normalizeFindings } from "./review-feedback.mjs";
+import { normalizePreviousStatuses } from "./code-review-rounds.mjs";
 
 // Mission 094 Phase 3 task 3.1 — the compact watch-summary cache.
 //
@@ -110,6 +111,7 @@ function readRunExtras(dir) {
   const extras = {
     findings: [],
     notes: [],
+    previous: [],
     carriedForwardTasks: null,
     sessionNumber: null,
     resolvedModel: null,
@@ -162,6 +164,10 @@ function readRunExtras(dir) {
       else if (Array.isArray(rs.verdict?.findings) && rs.verdict.findings.length) extras.findings = normalizeFindings(rs.verdict.findings);
       if (Array.isArray(rs.review?.notes) && rs.review.notes.length) extras.notes = rs.review.notes.map(String);
       else if (Array.isArray(rs.verdict?.notes) && rs.verdict.notes.length) extras.notes = rs.verdict.notes.map(String);
+      const rawPrev = Array.isArray(rs.review?.previous) ? rs.review.previous
+        : (Array.isArray(rs.verdict?.previous) ? rs.verdict.previous
+          : (Array.isArray(rs.previous) ? rs.previous : null));
+      if (rawPrev) extras.previous = normalizePreviousStatuses(rawPrev);
       if (extras.carriedForwardTasks == null && Array.isArray(rs.carriedForwardTasks)) extras.carriedForwardTasks = rs.carriedForwardTasks.slice();
       if (extras.resolvedModel == null && typeof rs.resolvedModel === "string") extras.resolvedModel = rs.resolvedModel;
       if (extras.reasoning == null && typeof rs.reasoning === "string" && rs.reasoning) extras.reasoning = rs.reasoning;
@@ -186,6 +192,7 @@ function compactRun(run) {
     ...base,
     findings: Array.isArray(base.findings) ? base.findings.map(String) : extras.findings,
     notes: Array.isArray(base.notes) ? base.notes.map(String) : extras.notes,
+    previous: Array.isArray(base.previous) ? normalizePreviousStatuses(base.previous) : extras.previous,
     carriedForwardTasks: base.carriedForwardTasks !== undefined ? base.carriedForwardTasks : extras.carriedForwardTasks,
     sessionNumber: base.sessionNumber !== undefined ? base.sessionNumber : extras.sessionNumber,
     resolvedModel: base.resolvedModel !== undefined ? base.resolvedModel : extras.resolvedModel,
@@ -212,6 +219,7 @@ function normalizeRecord(record) {
   const r = compactRun(record);
   if (!Array.isArray(r.findings)) r.findings = [];
   if (!Array.isArray(r.notes)) r.notes = [];
+  if (!Array.isArray(r.previous)) r.previous = [];
   if (r.carriedForwardTasks === undefined) r.carriedForwardTasks = null;
   if (r.sessionNumber === undefined) r.sessionNumber = null;
   if (r.resolvedModel === undefined) r.resolvedModel = null;

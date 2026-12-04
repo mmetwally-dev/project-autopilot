@@ -223,8 +223,8 @@ if (process.exitCode) {
   // relay also clears up front with the same logged reason — gate writes
   // to ignored or already-dirty files leave guard hashes unchanged, so a
   // stale pre-gate before-snapshot must never be reused.
-  const mainGatesIdx = autopilotSource.indexOf("async function gates(c,s,opts={})");
-  const mainGatesWindow = functionBody(autopilotSource, "async function gates(c,s,opts={})");
+  const mainGatesIdx = autopilotSource.indexOf("export async function gates(c,s,opts={})");
+  const mainGatesWindow = functionBody(autopilotSource, "export async function gates(c,s,opts={})");
   check("gates: async gates(c,s) site exists", mainGatesIdx !== -1);
   check(
     "gates: async gates(c,s) clears the cache via clearSnapshotReuseCache(",
@@ -244,10 +244,10 @@ if (process.exitCode) {
       // the loop (the loop must not appear in gates() before the clear).
       const clearIdx = mainGatesWindow.indexOf("clearSnapshotReuseCache(");
       const callIdx = mainGatesWindow.indexOf("gateCommandsRun(");
-      const loopBody = functionBody(autopilotSource, "async function gateCommandsRun(");
-      const loopInGates = mainGatesWindow.indexOf("for(const command of c.gates.commands)");
+      const loopBody = functionBody(autopilotSource, "export async function gateCommandsRun(");
+      const loopInGates = mainGatesWindow.indexOf("for(const command of commands)");
       return clearIdx !== -1 && callIdx !== -1 && clearIdx < callIdx &&
-        loopBody.includes("for(const command of c.gates.commands)") &&
+        loopBody.includes("for(const command of commands)") &&
         (loopInGates === -1 || clearIdx < loopInGates);
     })()
   );

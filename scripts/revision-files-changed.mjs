@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { loadReviewFeedback, feedbackText } from "./review-feedback.mjs";
+import { loadReviewFeedback, loadReviewFeedbackSource, feedbackText } from "./review-feedback.mjs";
 import { plannerEarlierRoundsText, planReviewNotesText, sameSectionRedesignLine, PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION } from "./plan-review-rounds.mjs";
 
 export function computeFileSha256(filePath) {
@@ -125,10 +125,24 @@ export function speckitStageFilePaths(repo, s, stage) {
   return found.length ? [found[0]] : [candidates[0]];
 }
 
+export function formatRejectionHeader({ source = "reviewer", kind = "speckit", fixRule = PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION } = {}) {
+  if (source === "automatic") {
+    return `The automatic task check REJECTED the previous attempt at this stage (no reviewer ran). Address every finding (${fixRule}); do not repeat the same output:`;
+  }
+  if (kind === "standalone-plan") {
+    return `Plan reviewer feedback that MUST be addressed (${fixRule}):`;
+  }
+  if (kind === "standalone-spec") {
+    return `Spec reviewer feedback that MUST be addressed (${fixRule}):`;
+  }
+  return `The plan reviewer REJECTED the previous attempt at this stage. Address every finding (${fixRule}); do not repeat the same output:`;
+}
+
 export function speckitGateNote(s, step, repo, c = {}) {
   const gateKey = `speckit-stage:${step}`;
   const gateFindings = feedbackText(loadReviewFeedback(s, gateKey));
   if (!gateFindings) return "";
+  const source = loadReviewFeedbackSource(s, gateKey);
   const gateEarlierRounds = plannerEarlierRoundsText(s, gateKey, c?.workflow?.plan_review_convergence !== false);
   const gateNotes = planReviewNotesText(s, gateKey);
   const redesignLine = sameSectionRedesignLine(s, gateKey);
@@ -137,12 +151,14 @@ export function speckitGateNote(s, step, repo, c = {}) {
   const changed = stageFilesChangedSinceReview(recorded, files);
   const changedLine = stageFilesChangedLine(changed);
   const fixRule = PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION;
-  return `\n\n${changedLine ? `${changedLine}\n\n` : ""}${redesignLine ? `${redesignLine}\n\n` : ""}The plan reviewer REJECTED the previous attempt at this stage. Address every finding (${fixRule}); do not repeat the same output:\n${gateFindings}${gateEarlierRounds ? `\n\n${gateEarlierRounds}` : ""}${gateNotes ? `\n\n${gateNotes}` : ""}`;
+  const header = formatRejectionHeader({ source, kind: "speckit", fixRule });
+  return `\n\n${changedLine ? `${changedLine}\n\n` : ""}${redesignLine ? `${redesignLine}\n\n` : ""}${header}\n${gateFindings}${gateEarlierRounds ? `\n\n${gateEarlierRounds}` : ""}${gateNotes ? `\n\n${gateNotes}` : ""}`;
 }
 
 export function standalonePlanFeedbackNote(s, repo, mission, c = {}, feedback = null) {
   const fb = feedback !== null ? feedback : feedbackText(loadReviewFeedback(s, "standalone-plan"));
   if (!fb) return "";
+  const source = loadReviewFeedbackSource(s, "standalone-plan");
   const redesignLine = sameSectionRedesignLine(s, "standalone-plan");
   const fixRule = PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION;
   const planFile = path.join(repo, ".autopilot", "specs", mission || "mission", "PLAN.md");
@@ -158,12 +174,14 @@ export function standalonePlanFeedbackNote(s, repo, mission, c = {}, feedback = 
   const recorded = s?.reviewFeedback?.["standalone-plan"]?.stageFileHashes || s?.reviewStageSnapshots?.["standalone-plan"];
   const changed = stageFilesChangedSinceReview(recorded, candidateFiles);
   const changedLine = stageFilesChangedLine(changed);
-  return `${changedLine ? `${changedLine}\n\n` : ""}${redesignLine ? `${redesignLine}\n\n` : ""}Plan reviewer feedback that MUST be addressed (${fixRule}):\n${fb}`;
+  const header = formatRejectionHeader({ source, kind: "standalone-plan", fixRule });
+  return `${changedLine ? `${changedLine}\n\n` : ""}${redesignLine ? `${redesignLine}\n\n` : ""}${header}\n${fb}`;
 }
 
 export function standaloneSpecFeedbackNote(s, repo, mission, c = {}, feedback = null) {
   const fb = feedback !== null ? feedback : feedbackText(loadReviewFeedback(s, "standalone-spec"));
   if (!fb) return "";
+  const source = loadReviewFeedbackSource(s, "standalone-spec");
   const redesignLine = sameSectionRedesignLine(s, "standalone-spec");
   const fixRule = PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION;
   const specFile = path.join(repo, "specs", mission || "mission", "SPEC.md");
@@ -172,7 +190,8 @@ export function standaloneSpecFeedbackNote(s, repo, mission, c = {}, feedback = 
   const recorded = s?.reviewFeedback?.["standalone-spec"]?.stageFileHashes || s?.reviewStageSnapshots?.["standalone-spec"];
   const changed = stageFilesChangedSinceReview(recorded, candidateFiles);
   const changedLine = stageFilesChangedLine(changed);
-  return `${changedLine ? `${changedLine}\n\n` : ""}${redesignLine ? `${redesignLine}\n\n` : ""}Spec reviewer feedback that MUST be addressed (${fixRule}):\n${fb}`;
+  const header = formatRejectionHeader({ source, kind: "standalone-spec", fixRule });
+  return `${changedLine ? `${changedLine}\n\n` : ""}${redesignLine ? `${redesignLine}\n\n` : ""}${header}\n${fb}`;
 }
 
 export function gsdStageFiles(repo, phase, stage, c = {}) {

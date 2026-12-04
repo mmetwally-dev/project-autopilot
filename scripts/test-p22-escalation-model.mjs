@@ -7,7 +7,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   scheduleEscalation, pendingEscalationModel, consumeEscalationFor, stuckFinding, normalizeEscalationModel,
-  recordVerifierRound, verifierRoundLines, clearVerifierHistory, formatEscalationLog
+  recordVerifierRound, verifierRoundLines, clearVerifierHistory, formatEscalationLog,
+  VERIFIER_EXHAUSTIVE_LINE,
 } from "./escalation-model.mjs";
 import { recordPlanReviewRound, planReviewerRoundLines } from "./plan-review-rounds.mjs";
 import { migrateConfig } from "./config-migration.mjs";
@@ -98,7 +99,7 @@ t("planner path: plan_reviewer previous record is stored per round and triggers 
 
 t("verifier path: FAIL rounds store the previous record, brief asks for it, history clears", () => {
   const s = {};
-  assert.deepEqual(verifierRoundLines(s, "k"), []);
+  assert.deepEqual(verifierRoundLines(s, "k"), [VERIFIER_EXHAUSTIVE_LINE]);
   recordVerifierRound(s, "k", ["login still fails"]);
   const lines = verifierRoundLines(s, "k");
   assert.match(lines[0], /"previous":\[\{"finding"/);

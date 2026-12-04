@@ -16,7 +16,7 @@ export const CODE_REVIEW_EXHAUSTIVE_LINE =
   "This is review round 1 — make it EXHAUSTIVE: report every problem you can find in this first review, across all categories you check (correctness, regressions, missing or weak tests, wiring, edge cases), not one batch at a time. Later rounds will only verify the fixes and the changes made, so anything you leave out now will not be looked for again.";
 
 export const CODE_REVIEW_VERIFY_LINE =
-  'This is a later review round. First verify each previous finding listed below against the CURRENT code, one by one, and report the outcome INSIDE the final AUTOPILOT_REVIEW JSON sentinel (not in a separate JSON block) as "previous":[{"finding":"<the previous finding text, shortened>","status":"fixed"|"not_fixed"|"needs_run"}] (one entry per previous finding; keep a not_fixed one in "findings" too; use "needs_run" ONLY for findings that need the gate/verifier to run, such as a test timeout, flaky test, browser/Playwright check, or full test gate — never to skip reading the code). Raise NEW findings only if the fix introduced them, or if they would actually break execution; do not raise new style, preference or nice-to-have findings about code that was already reviewed.';
+  'This is a later review round. First verify each previous finding listed below against the CURRENT code, one by one, and report the outcome INSIDE the final AUTOPILOT_REVIEW JSON sentinel (not in a separate JSON block) as "previous":[{"finding":"<the previous finding text, shortened>","status":"fixed"|"not_fixed"|"needs_run"|"accepted_offline_limit"}] (one entry per previous finding; keep a not_fixed one in "findings" too; use "needs_run" ONLY for findings that need the gate/verifier to run, such as a test timeout, flaky test, browser/Playwright check, or full test gate — never to skip reading the code; use "accepted_offline_limit" instead of "fixed" when a finding is accepted under the offline-tool limit). Raise NEW findings only if the fix introduced them, or if they would actually break execution; do not raise new style, preference or nice-to-have findings about code that was already reviewed.';
 
 // Tolerant parse of the optional "previous" field. Anything unusable is dropped.
 export function normalizePreviousStatuses(raw) {
@@ -32,7 +32,9 @@ export function normalizePreviousStatuses(raw) {
         ? "not_fixed"
         : (st === "needs_run" || st === "needsrun")
           ? "needs_run"
-          : null;
+          : (st === "accepted_offline_limit" || st === "acceptedofflinelimit")
+            ? "accepted_offline_limit"
+            : null;
     if (text && status) out.push({ finding: text, status });
     if (out.length >= 40) break;
   }
@@ -305,6 +307,7 @@ export function evaluateRereviewPreviousStatuses(listedFindings, rawPrevious) {
 
   const fixed = [];
   const needsRun = [];
+  const acceptedOfflineLimit = [];
   const notFixed = [];
   const missing = [];
   for (let i = 0; i < listed.length; i++) {
@@ -312,6 +315,7 @@ export function evaluateRereviewPreviousStatuses(listedFindings, rawPrevious) {
     if (!m) missing.push(listed[i]);
     else if (m.status === "not_fixed") notFixed.push(listed[i]);
     else if (m.status === "needs_run") needsRun.push(listed[i]);
+    else if (m.status === "accepted_offline_limit") acceptedOfflineLimit.push(listed[i]);
     else fixed.push(listed[i]);
   }
   for (let j = 0; j < previous.length; j++) {
@@ -325,6 +329,7 @@ export function evaluateRereviewPreviousStatuses(listedFindings, rawPrevious) {
     notFixed,
     fixed,
     needsRun,
+    acceptedOfflineLimit,
     previous,
   };
 }
@@ -336,7 +341,7 @@ export function buildRereviewPreviousRetryPrompt(missingFindings, allListedFindi
   return [
     "VERDICT-ONLY RETRY: Your previous PASS omitted the required per-finding \"previous\" status for the earlier finding(s) below.",
     "Do NOT re-review the rest of the diff and do NOT run any tests or commands.",
-    "Check ONLY each listed finding against the current code and return your AUTOPILOT_REVIEW verdict with \"previous\":[{\"finding\":\"<shortened finding>\",\"status\":\"fixed\"|\"not_fixed\"|\"needs_run\"}] INSIDE the AUTOPILOT_REVIEW JSON object (not in a separate JSON block; one entry per listed finding; if any is \"not_fixed\", return decision \"FAIL\" and include it in \"findings\"; use \"needs_run\" ONLY for findings that need the gate/verifier to run, never to skip reading the code).",
+    "Check ONLY each listed finding against the current code and return your AUTOPILOT_REVIEW verdict with \"previous\":[{\"finding\":\"<shortened finding>\",\"status\":\"fixed\"|\"not_fixed\"|\"needs_run\"|\"accepted_offline_limit\"}] INSIDE the AUTOPILOT_REVIEW JSON object (not in a separate JSON block; one entry per listed finding; if any is \"not_fixed\", return decision \"FAIL\" and include it in \"findings\"; use \"needs_run\" ONLY for findings that need the gate/verifier to run, never to skip reading the code; use \"accepted_offline_limit\" instead of \"fixed\" when a finding is accepted under the offline-tool limit).",
     "",
     "Unconfirmed earlier findings:",
     list,

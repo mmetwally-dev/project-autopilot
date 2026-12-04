@@ -10,8 +10,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {fileURLToPath} from "node:url";
 import {buildSecurityChecklistSection} from "./security-checklist.mjs";
-import {buildStandaloneHandoff, MISSION_FINAL_SECURITY_LINE} from "./standalone-handoff.mjs";
+import {buildStandaloneHandoff, MISSION_FINAL_SECURITY_LINE, MISSION_FINAL_CROSS_PHASE_LINE} from "./standalone-handoff.mjs";
 
 let ok = 0;
 let failed = 0;
@@ -68,6 +69,8 @@ function phaseBase(kind, extra = {}) {
     !built.text.includes("Project-specific checks:"), null);
   check("MISSION_FINAL carries the whole-diff line",
     built.text.includes(MISSION_FINAL_SECURITY_LINE), null);
+  check("MISSION_FINAL carries cross-phase security instruction",
+    built.text.includes(MISSION_FINAL_CROSS_PHASE_LINE), null);
   check("MISSION_FINAL appends whole-diff line after the section",
     built.text.includes(`${expected}\n${MISSION_FINAL_SECURITY_LINE}`), null);
   check("MISSION_FINAL keeps exactly one checklist section",
@@ -109,6 +112,8 @@ function phaseBase(kind, extra = {}) {
   const review = buildStandaloneHandoff(phaseBase("PHASE_REVIEW", {repoRoot: dir}));
   const rereview = buildStandaloneHandoff(phaseBase("PHASE_REREVIEW", {repoRoot: dir, changedFiles: []}));
   const verify = buildStandaloneHandoff(phaseBase("PHASE_VERIFY", {repoRoot: dir}));
+  check("phase prompts omit cross-phase security instruction",
+    [review, rereview, verify].every((prompt) => !prompt.text.includes(MISSION_FINAL_CROSS_PHASE_LINE)), null);
   check("PHASE_REVIEW never contains the whole-diff line",
     !review.text.includes(MISSION_FINAL_SECURITY_LINE), null);
   check("PHASE_REREVIEW never contains the whole-diff line",
@@ -127,6 +132,22 @@ function phaseBase(kind, extra = {}) {
     countOccurrences(rereview.text, CHECKLIST_HEADING) === 1,
     countOccurrences(rereview.text, CHECKLIST_HEADING));
   fs.rmSync(dir, {recursive: true, force: true});
+}
+
+// SpecKit constructs its prompts inside autopilot.mjs; check the actual builder
+// and phase append wiring, including the shared final re-review builder.
+{
+  const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "autopilot.mjs"), "utf8");
+  const finalStart = src.indexOf("const speckitFinalPrompt=");
+  const finalBuilder = src.slice(finalStart, src.indexOf("let final=await runFinalReviewSessions", finalStart));
+  const phaseStart = src.indexOf("reviewPrompt+=`\\n\\n${buildSecurityChecklistSection(repo)}`");
+  check("SpecKit final prompt includes cross-phase instruction after checklist",
+    finalBuilder.includes("${buildSecurityChecklistSection(repo)}\\n${MISSION_FINAL_SECURITY_LINE}\\n${MISSION_FINAL_CROSS_PHASE_LINE}"), null);
+  check("SpecKit phase prompt omits cross-phase instruction",
+    phaseStart !== -1 && !src.slice(src.lastIndexOf("let reviewPrompt", phaseStart), phaseStart + 500).includes("MISSION_FINAL_CROSS_PHASE_LINE"), null);
+  check("SpecKit imports cross-phase instruction and uses final builder for re-review",
+    /import\s*\{[^}]*MISSION_FINAL_CROSS_PHASE_LINE[^}]*\}\s*from\s*["']\.\/standalone-handoff\.mjs["']/.test(src)
+    && src.includes("buildPrompt:()=>speckitFinalPrompt(answerSection)"), null);
 }
 
 console.log(`\n${ok} passed, ${failed} failed`);

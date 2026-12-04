@@ -94,8 +94,11 @@ const lastJsonLine = (stdout, prefix) => {
 const manifest = JSON.parse(fs.readFileSync(path.join(skillRoot, "adapters", "agents.json"), "utf8"));
 const claudeManifest = manifest.adapters?.claude;
 assert.ok(claudeManifest, "claude adapter must exist in agents.json");
-const credentialEntries = (claudeManifest.permission_files || []).filter(f => f === "~/.claude/.credentials.json");
-check("manifest declares ~/.claude/.credentials.json exactly once", credentialEntries.length === 1,
+const credentialEntries = (claudeManifest.credential_files || []).filter(f => f === "~/.claude/.credentials.json");
+check("manifest declares ~/.claude/.credentials.json exactly once in credential_files", credentialEntries.length === 1,
+  JSON.stringify(claudeManifest.credential_files));
+check("manifest does not duplicate ~/.claude/.credentials.json in permission_files",
+  !(claudeManifest.permission_files || []).includes("~/.claude/.credentials.json"),
   JSON.stringify(claudeManifest.permission_files));
 
 // ==========================================================================
@@ -119,6 +122,9 @@ function expandHome(entry) {
   return entry.startsWith("~/") ? path.join(os.homedir(), entry.slice(2)) : null;
 }
 const homeRelativePermissionFiles = (claudeManifest.permission_files || [])
+  .map(expandHome)
+  .filter(Boolean);
+const homeRelativeCredentialFiles = (claudeManifest.credential_files || [])
   .map(expandHome)
   .filter(Boolean);
 
@@ -286,13 +292,14 @@ console.log("PROBE_RESULT=" + JSON.stringify(results));
       binary: "claude",
       args: ["auth", "status"],
       permissionFiles: homeRelativePermissionFiles,
+      credentialFiles: homeRelativeCredentialFiles,
       runtimeFiles: []
     });
     check("claude auth status envelope is available", envelope.available === true, envelope.reason);
     if (envelope.available) {
       const bindIndex = envelope.args.findIndex((value, index) =>
-        value === "--ro-bind" && envelope.args[index + 2] === "/workspace/scratch/.autopilot-home/.claude/.credentials.json");
-      check("buildExecutionEnvelope() ro-binds the real credential to the expected sandbox path", bindIndex !== -1);
+        value === "--bind" && envelope.args[index + 2] === "/workspace/scratch/.autopilot-home/.claude/.credentials.json");
+      check("buildExecutionEnvelope() binds the real credential writable to the expected sandbox path", bindIndex !== -1);
 
       const childEnv = mapEnvironmentIntoEnvelope(process.env, envelope, repo, scratchDir);
       const r = spawnSync(envelope.binary, envelope.args, {encoding: "utf8", shell: false, timeout: 60000, env: childEnv});

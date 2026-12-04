@@ -419,6 +419,15 @@ export function resetRoleFallbacks() {
 export const FALLBACK_RETRY_PRIMARY_MINUTES = 60;
 export const FREE_QUOTA_REASON = "free_quota_exhausted"; // same value as idle-hang-watchdog.mjs FREE_QUOTA_REASON; kept local because this module must stay import-free
 
+// Only independent role starts re-probe an authentication failure. Recursive
+// fallback and session retries must finish on the selected model first.
+export function retryAuthFallbackAtRoleStart(state, role, {fallbackDepth = 0, sessionRetry = false, isWrapUp = false} = {}) {
+  if (fallbackDepth || sessionRetry || isWrapUp || state.activeRoleModels?.[role]?.reason !== AUTH_REQUIRED_FAILURE_CLASS) return false;
+  delete state.activeRoleModels[role];
+  if (state.triedFreeModels) delete state.triedFreeModels[role];
+  return true;
+}
+
 const primaryId = (roleConfig) => canonicalModelId(roleConfig);
 
 // Stamp a fresh sticky entry (the chosen fallback) with its provenance.
@@ -512,4 +521,8 @@ export function formatRoleFallbackLog({role, from, to, reason} = {}) {
   const name = typeof role === "string" && role ? role : "unknown";
   const suffix = reason ? ` (${String(reason)})` : "";
   return `fallback: ${name} ${describeModel(from)} → ${describeModel(to)}${suffix}`;
+}
+
+export function formatExhaustedSkipLog({role, from, to, reason, by, ago} = {}) {
+  return `${formatRoleFallbackLog({role, from, to, reason})} — ${describeModel(from)} not run: still rate-limited (hit by ${by ?? "unknown"} ${ago} min ago); running ${describeModel(to)}`;
 }

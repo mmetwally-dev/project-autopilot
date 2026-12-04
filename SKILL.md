@@ -87,7 +87,10 @@ and `ap watch` do not exist; the WATCH-REPORT is the status view.
   3 changes or 2 files means split it. The read-only plan reviewer APPROVES or
   DENIES with findings; the planner revises up to `retries.plan_revisions` times
   (a capped revision goes to review only when its hand-off note says every
-  finding is done, otherwise the planner continues; the spec review: `retries.spec_revisions`, default 3, then open findings pass
+  finding is done, otherwise the planner continues; a capped `plan_reviewer`
+  session that made progress does not count toward the two-in-a-row stop, and
+  if it leaves no note, Autopilot carries the previous findings and remaining
+  checklist forward; the spec review: `retries.spec_revisions`, default 3, then open findings pass
   to the plan stage). With convergence on, a fix-only PASS gets one full
   confirmation review, and after a failed confirmation every later round is a
   full review that also re-checks the findings (its PASS needs no second
@@ -97,10 +100,12 @@ and `ap watch` do not exist; the WATCH-REPORT is the status view.
   supabase, psql, ...) must exist in the sandbox, else a blocking finding unless
   the task is `[manual]`; `[manual]` tasks are skipped and listed in REPORT.md and
   the WATCH-REPORT. Setup/config offer type-check and lint scripts as gate commands.
-- **Implementation, per phase.** One implementer session per task. At a turn or
-  token cap the same session is resumed for one short turn that only writes the
+- **Implementation, per phase.** One implementer session per task. At a turn,
+  token, or time cap the same session is resumed for one short turn that only writes the
   hand-off note (`handoff/<task>.md`; skipped if the note is fresh, and Autopilot
-  writes a fallback note if that turn fails), then a fresh session continues it, up to `caps.implementer.extra_sessions`.
+  writes a fallback note if that turn fails or is cut by its time limit), then a fresh session continues it, up to `caps.implementer.extra_sessions`.
+  Large finding lists from review or verification are fixed in batches (`retries.max_findings_per_fix_run`, default 4) before review resumes.
+- **Pre-check (optional).** `tests.precheck_commands` runs fast commands (for example type-check or `vitest run {changed_tests}`) once per phase after implementation and before code review; failures go straight back to the implementer.
 - **Code review, per phase.** Read-only. Code Review FAIL returns to
   Implementation for the tasks the findings name; the re-review covers its own
   findings plus the fix. A finding in a file that an earlier phase's task wrote
@@ -111,12 +116,12 @@ and `ap watch` do not exist; the WATCH-REPORT is the status view.
   findings. A large diff goes to a file the reviewer reads, not into the brief;
   a role whose first turn alone exceeds its cap stops with a clear message
   instead of restarting sessions.
-- **Gate.** Autopilot runs `tests.gate_commands` itself. Failing tests are re-run
+- **Gate.** Autopilot runs `tests.gate_commands` itself (naming each command in order: `PASS`, `FAIL (exit code)`, `NOT RUN`). With `tests.docs_only_skip` (default true), when only docs changed since the last green full-suite run, the gate skips the full suite and runs just the changed doc tests and the phase's `verify:` commands. Timeout-only failing test files are rerun once alone (`tests.timeout_rerun_command`, derived automatically for plain `vitest run`, `""` disables it). Other failing tests are re-run
   on the phase's starting code; failures that existed before are not blamed on
-  the phase, new ones go back to the implementer. With `tests.app_server`
+  the phase. New gate failures are classified: **blocking** failures (type-check, lint, build, or widespread/unparseable failures) skip the verifier and return to the implementer; **isolated** test failures get one full verifier review. With `tests.app_server`
   configured (setup/config suggest a command from `package.json`), the gate first
   starts that server on a free port, waits for `ready_url`, requests the
-  `warmup_urls`, runs the commands with `APP_BASE_URL`/`PORT` set and always stops
+  `warmup_urls` and `verifier_warmup_urls`, runs the commands with `APP_BASE_URL`/`PORT` set and always stops
   the server afterwards; `env_file` values reach the server only. The server and
   the gate commands share one closed network namespace (loopback only); a passing
   gate leaves the server up for the phase's verifier run (brief: `APP_BASE_URL`
@@ -124,7 +129,11 @@ and `ap watch` do not exist; the WATCH-REPORT is the status view.
   server on the host network, gate commands and browser still closed in the namespace
   (with an allowlisting HTTP CONNECT proxy on port 443 opening only `allow_hosts` to the verifier's browser).
 - **Verification.** Read-only. The verifier checks each task's acceptance line
-  with the gate evidence and ticks the task in `TASKS.md`. Verification never
+  with the gate evidence and ticks the task in `TASKS.md`. Round 1 is exhaustive
+  (and on phases whose tasks update docs, includes an FR checklist for every FR
+  those tasks name). Offline-unfixable findings (e.g. real concurrent sessions on
+  PGlite) are non-blocking and may be marked `accepted_offline_limit` (shown as
+  `accepted (offline limit)`). Verification never
   runs before Code Review has passed; a FAIL returns to Implementation, then Code
   Review and Verification repeat. A multi-finding status enumerates each finding
   against its own evidence, never a group summary. When the phase's app server is
@@ -132,17 +141,21 @@ and `ap watch` do not exist; the WATCH-REPORT is the status view.
   both; no download during missions), the verifier checks changed pages at
   `APP_BASE_URL` through the approved `ap-browser-check <script.mjs>` command
   (headless Chromium with `--no-sandbox` inside the read-only envelope and the
-  server's network namespace; credential variable names from `env_file` in the
-  brief, values only in the wrapper's env; retry a failing browser assertion
-  once). `ap-browser-check` saves the script, screenshots (`.png`), trace
+  server's network namespace; supports `import { chromium } from 'playwright'`,
+  waits for `load` after `domcontentloaded`, defaults to 90 s navigation / 60 s
+  action timeouts; credential variable names from `env_file` in the
+  brief, values only in the wrapper's env, secrets redacted in logs and
+  `evidence.json`; retry a failing browser assertion
+  once). `ap-browser-check` saves the script, screenshots (`.png`), `evidence.json`, trace
   (`trace.zip`), video (`.webm`), exit code and output in `<runDir>/browser-check/`
   (watch afterwards via `npx playwright show-trace <trace.zip>`, video or
   screenshots). Proof rule: a browser PASS is accepted only when `ap-browser-check`
-  ran (exit 0 + output, script + screenshot present); without evidence it counts
+  ran (exit 0 + output, script + screenshot present, and `evidence.json` shows
+  non-blank content with no pending requests); without evidence it counts
   as a manual check (`MANUAL-CHECKS.md`). Screenshots are always kept; videos and
   traces are kept for the last verifier run of each phase and for failed runs,
   and deleted automatically after 3 days.
-- **Final review.** The code reviewer reads the whole mission change and, when a
+- **Final gate and final review.** When `tests.final_gate_commands` is set (e.g. a production build), it runs once after the last phase before the final review (failures return to the implementer; passes are reused while the mission delta is unchanged). Then the code reviewer reads the whole mission change (including a cross-phase security check) and, when a
   spec exists (`SPEC.md` / SpecKit `spec.md`), checks every FR against the code; up to
   `retries.final_review_fix_rounds` fix rounds. A final-review session that hits
   its cap continues like a phase review (hand-off note, same continuation
@@ -171,7 +184,13 @@ and `ap watch` do not exist; the WATCH-REPORT is the status view.
   verifier network/browser checks it could not run go there too. A
   session silent for `time_limits.silent_run_minutes` (default 10) is stopped as
   `IDLE_HANG`; an opencode rate-limit storm as `RATE_LIMITED`; both consume
-  `infrastructureRetryBudget` like a timeout.
+  `infrastructureRetryBudget` like a timeout (identical infrastructure retries
+  with an unchanged hand-off stop after 3). Exhausted review/verifier FAIL (and
+  blocking red-gate stops) leaves the phase checkpoint at the implementer before
+  escalating; repeated `not_fixed` findings stop after
+  `retries.escalate_after_not_fixed + 2` rounds, and repeated verifier findings
+  at the same file/lines or task stop after `retries.verifier_widening_rounds`
+  (default 3) rounds for `ap note` / `ap finding drop`.
 - **Resume.** `.autopilot/state.json` holds checkpoints; `ap run` re-runs only
   unfinished work.
 
@@ -337,7 +356,8 @@ credentials. Writable roles are checked after the run (detection, not prevention
 ## Models and fallbacks
 
 Each role has `cli`, `model`, `reasoning`, `variant`, `resume_session` and
-ordered `fallbacks`. Fallbacks trigger only on rate-limit/quota failures; the
+ordered `fallbacks`. Fallbacks trigger on rate-limit/quota failures (and
+`AUTH_REQUIRED`, which re-probes the primary at the next role start); the
 chosen fallback stays sticky and the primary is retried after
 `advanced.fallback_retry_primary_minutes` (default 60). When an opencode
 `*-free` model has used its fallbacks on a rate limit, other discovered free
@@ -387,8 +407,12 @@ Every setting with its default is in [docs/configuration.md](docs/configuration.
   steps map to the planner, gate steps to the plan reviewer, and implementation is
   owned by Autopilot (same review, gate and verification). A spec/plan gate whose
   budget runs out with at most 2 open, decreasing findings carries them to the
-  next stage (its reviewer fails while they remain); the tasks gate never carries;
-  otherwise it escalates with `ap reset --scope speckit-stage:<stage>`.
+  next stage (a plan round carrying spec findings may repair cited spec-stage
+  checklists, a tasks round carrying plan findings may repair cited spec-stage
+  files, and the reviewer fails while they remain); the tasks gate never carries;
+  otherwise it escalates with `ap reset --scope speckit-stage:<stage>`. Resuming
+  after a planning write-boundary escalation re-enters the failed stage's
+  command step instead of the one-shot existing-planning review.
 - **Existing plans:** `ap run` classifies planning as missing, partial, complete or
   ambiguous, resumes from the right step, validates complete plans read-only
   before coding, and stops on ambiguous state instead of guessing.

@@ -483,3 +483,44 @@ export function unrecognizedAnnotationFindings(tasksText) {
   }
   return findings;
 }
+
+// Merge findings that point to the same task line (`location`) into a single
+// finding listing all distinct problems and corrections, preserving order.
+export function mergeTaskFindings(findings) {
+  if (!Array.isArray(findings) || findings.length <= 1) return Array.isArray(findings) ? [...findings] : [];
+  const byLocation = new Map();
+  const out = [];
+  for (const f of findings) {
+    if (!f || typeof f !== "object") {
+      out.push(f);
+      continue;
+    }
+    const key = typeof f.location === "string" ? f.location.trim() : "";
+    if (!key) {
+      out.push(f);
+      continue;
+    }
+    const existing = byLocation.get(key);
+    if (!existing) {
+      const entry = {
+        ...f,
+        _problems: f.problem ? [f.problem] : [],
+        _corrections: f.correction ? [f.correction] : [],
+      };
+      byLocation.set(key, entry);
+      out.push(entry);
+    } else {
+      if (f.problem && !existing._problems.includes(f.problem)) existing._problems.push(f.problem);
+      if (f.correction && !existing._corrections.includes(f.correction)) existing._corrections.push(f.correction);
+    }
+  }
+  return out.map((entry) => {
+    if (!entry || typeof entry !== "object" || !entry._problems) return entry;
+    const { _problems, _corrections, ...rest } = entry;
+    return {
+      ...rest,
+      problem: _problems.join("; "),
+      correction: _corrections.join("; "),
+    };
+  });
+}

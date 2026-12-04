@@ -234,7 +234,7 @@ const MISSION_TIMEOUT_MS = 90000;
     const reviewersBetween = events.slice(firstTasksIdx + 1, secondTasksIdx).filter(e => e.role === "plan_reviewer");
     check("e2e speckit task-text: no reviewer between the two tasks planners", reviewersBetween.length === 0, reviewersBetween.length);
     const brief2 = fs.readFileSync(path.join(path.dirname(taskPlanners[1].file), "brief.txt"), "utf8");
-    check("e2e speckit task-text: revision prompt quotes the rejection", brief2.includes("The plan reviewer REJECTED the previous attempt at this stage"), brief2.slice(-1500));
+    check("e2e speckit task-text: revision prompt quotes the rejection", brief2.includes("The automatic task check REJECTED the previous attempt at this stage (no reviewer ran)"), brief2.slice(-1500));
     check("e2e speckit task-text: revision prompt carries the denied entry", brief2.includes("npm test"), brief2.slice(-1500));
     const postRevisionReviewers = events.slice(secondTasksIdx + 1).filter(e => e.role === "plan_reviewer");
     check("e2e speckit task-text: a re-review ran after the revision", postRevisionReviewers.length >= 1, postRevisionReviewers.length);

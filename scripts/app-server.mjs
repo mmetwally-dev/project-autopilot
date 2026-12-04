@@ -24,6 +24,206 @@ const OUTPUT_KEEP_CHARS = 200000;
 const TAIL_LINES = 40;
 const MIN_MASK_LEN = 4;
 
+// Framework dev-server generated directories that tests.app_server may create
+// or populate while running (e.g. `next dev` writes `.next/dev/types/**`).
+export const APP_SERVER_GENERATED_DIRS = Object.freeze([
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  ".astro",
+]);
+
+// Strictly ephemeral dev-server type/cache subdirs that are never produced by
+// production builds and can poison `tsc --noEmit` if left behind (even from a
+// prior crashed run or when the parent `.next` dir pre-existed).
+export const STALE_DEV_ARTIFACT_SUBDIRS = Object.freeze([
+  path.join(".next", "dev", "types"),
+]);
+
+const WORKSPACE_CONTAINER_DIRS = new Set([
+  "apps",
+  "packages",
+  "services",
+  "workspaces",
+  "sites",
+]);
+
+const SKIP_SCAN_DIRS = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  "coverage",
+  "target",
+  "vendor",
+  "__pycache__",
+]);
+
+function isWithinRoot(root, candidate) {
+  const rel = path.relative(root, candidate);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isRealDir(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function hasTrackedGitFiles(repoRoot, targetPath) {
+  if (!fs.existsSync(path.join(repoRoot, ".git"))) return false;
+  const rel = path.relative(repoRoot, targetPath).replace(/\\/g, "/");
+  if (!rel || rel.startsWith("..")) return true;
+  try {
+    const r = spawnSync("git", ["ls-files", "--", rel], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      shell: false,
+    });
+    return r.status === 0 && Boolean(String(r.stdout || "").trim());
+  } catch {
+    return false;
+  }
+}
+
+function isSafeRemovableDir(repoRoot, targetPath) {
+  const resolvedRoot = path.resolve(repoRoot);
+  const resolvedTarget = path.resolve(targetPath);
+  if (!isWithinRoot(resolvedRoot, resolvedTarget)) return false;
+  if (!isRealDir(resolvedTarget)) return false;
+  if (hasTrackedGitFiles(resolvedRoot, resolvedTarget)) return false;
+  return true;
+}
+
+export function discoverAppArtifactRoots(repo, cfg = null) {
+  if (!repo || typeof repo !== "string") return [];
+  const repoRoot = path.resolve(repo);
+  if (!isRealDir(repoRoot)) return [];
+  const roots = new Set([repoRoot]);
+  if (cfg?.cwd) {
+    const serverCwd = path.resolve(repoRoot, cfg.cwd);
+    if ((serverCwd === repoRoot || isWithinRoot(repoRoot, serverCwd)) && isRealDir(serverCwd)) {
+      roots.add(serverCwd);
+    }
+  }
+  let topEntries = [];
+  try { topEntries = fs.readdirSync(repoRoot, { withFileTypes: true }); } catch { topEntries = []; }
+  for (const entry of topEntries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    if (entry.name.startsWith(".") || SKIP_SCAN_DIRS.has(entry.name)) continue;
+    const child = path.join(repoRoot, entry.name);
+    roots.add(child);
+    if (WORKSPACE_CONTAINER_DIRS.has(entry.name)) {
+      let subEntries = [];
+      try { subEntries = fs.readdirSync(child, { withFileTypes: true }); } catch { subEntries = []; }
+      for (const sub of subEntries) {
+        if (!sub.isDirectory() || sub.isSymbolicLink()) continue;
+        if (sub.name.startsWith(".") || SKIP_SCAN_DIRS.has(sub.name)) continue;
+        roots.add(path.join(child, sub.name));
+      }
+    }
+  }
+  return Array.from(roots);
+}
+
+// Record which framework generated dirs existed BEFORE tests.app_server starts,
+// so stopping the server removes only what it created (plus ephemeral dev types).
+export function snapshotAppServerArtifacts(repo, cfg = null) {
+  const repoRoot = repo ? path.resolve(repo) : null;
+  const roots = discoverAppArtifactRoots(repo, cfg);
+  const preExisting = new Map();
+  const trackedRelPaths = [
+    ...APP_SERVER_GENERATED_DIRS,
+    path.join(".next", "dev"),
+    ...STALE_DEV_ARTIFACT_SUBDIRS,
+  ];
+  for (const dir of roots) {
+    const present = new Set();
+    for (const rel of trackedRelPaths) {
+      if (isRealDir(path.join(dir, rel))) present.add(rel);
+    }
+    preExisting.set(dir, present);
+  }
+  return { repoRoot, cfg, roots, preExisting, restored: false };
+}
+
+export function restoreAppServerArtifacts(snapshot, log = null) {
+  if (!snapshot || snapshot.restored || !snapshot.repoRoot) return { removed: [] };
+  snapshot.restored = true;
+  const { repoRoot, cfg, preExisting } = snapshot;
+  const allRoots = new Set([
+    ...(Array.isArray(snapshot.roots) ? snapshot.roots : []),
+    ...discoverAppArtifactRoots(repoRoot, cfg),
+  ]);
+  const removed = [];
+  for (const dir of allRoots) {
+    const pre = preExisting.get(dir) || new Set();
+    for (const genDir of APP_SERVER_GENERATED_DIRS) {
+      const full = path.join(dir, genDir);
+      if (!pre.has(genDir)) {
+        if (isSafeRemovableDir(repoRoot, full)) {
+          try {
+            fs.rmSync(full, { recursive: true, force: true });
+            removed.push(path.relative(repoRoot, full).replace(/\\/g, "/"));
+          } catch {}
+        }
+        continue;
+      }
+      if (genDir === ".next" && isRealDir(full)) {
+        const nextDevRel = path.join(".next", "dev");
+        const nextDevFull = path.join(dir, nextDevRel);
+        if (!pre.has(nextDevRel) && isSafeRemovableDir(repoRoot, nextDevFull)) {
+          try {
+            fs.rmSync(nextDevFull, { recursive: true, force: true });
+            removed.push(path.relative(repoRoot, nextDevFull).replace(/\\/g, "/"));
+          } catch {}
+        } else {
+          for (const sub of STALE_DEV_ARTIFACT_SUBDIRS) {
+            const subFull = path.join(dir, sub);
+            if (isSafeRemovableDir(repoRoot, subFull)) {
+              try {
+                fs.rmSync(subFull, { recursive: true, force: true });
+                removed.push(path.relative(repoRoot, subFull).replace(/\\/g, "/"));
+              } catch {}
+            }
+          }
+        }
+      }
+    }
+  }
+  if (removed.length && typeof log === "function") {
+    log(`[app-server] cleaned generated artifact dir(s): ${removed.join(", ")}`);
+  }
+  return { removed };
+}
+
+// Shared cleanup for stale dev-server generated type dirs (e.g. `.next/dev/types`)
+// left behind by a previous crashed server or external `next dev`. Used by both
+// the phase pre-check and the gate path so neither can be poisoned by stale types.
+export function cleanStaleAppServerArtifacts(repo, cfg = null, log = null) {
+  if (!repo || typeof repo !== "string") return { removed: [] };
+  const repoRoot = path.resolve(repo);
+  const roots = discoverAppArtifactRoots(repoRoot, cfg);
+  const removed = [];
+  for (const dir of roots) {
+    for (const sub of STALE_DEV_ARTIFACT_SUBDIRS) {
+      const full = path.join(dir, sub);
+      if (isSafeRemovableDir(repoRoot, full)) {
+        try {
+          fs.rmSync(full, { recursive: true, force: true });
+          removed.push(path.relative(repoRoot, full).replace(/\\/g, "/"));
+        } catch {}
+      }
+    }
+  }
+  if (removed.length && typeof log === "function") {
+    log(`[app-server] cleaned stale generated artifact dir(s): ${removed.join(", ")}`);
+  }
+  return { removed };
+}
+
 // Servers started by this process; reaped on SIGTERM/exit so no path leaves
 // an orphan.
 const liveServers = new Set();
@@ -167,6 +367,7 @@ export async function startAppServer({cfg, repo, baseEnv = process.env, log = ()
   const secrets = {};
   let child = null;
   let output = "";
+  let artifactSnapshot = null;
   try {
     const fileEnv = {};
     if (cfg.env_file) {
@@ -184,6 +385,7 @@ export async function startAppServer({cfg, repo, baseEnv = process.env, log = ()
     if (!(await portFreeCheck(port))) return failure(`app_server: port ${port} is already in use.`, "", secrets);
     const cwd = path.resolve(repo, cfg.cwd || ".");
     if (!fs.existsSync(cwd)) return failure(`app_server: cwd ${cfg.cwd} does not exist.`, "", secrets);
+    artifactSnapshot = snapshotAppServerArtifacts(repo, cfg);
     const env = {...baseEnv, ...fileEnv, ...extraEnv, PORT: String(port)};
     const command = String(cfg.start_command).split("{port}").join(String(port));
     const timeoutMs = Number.isFinite(cfg.ready_timeout_ms) ? cfg.ready_timeout_ms : APP_SERVER_DEFAULT_TIMEOUT_MS;
@@ -218,6 +420,7 @@ export async function startAppServer({cfg, repo, baseEnv = process.env, log = ()
         stopped = true;
         liveServers.delete(handle);
         if (pid) { signalGroup(pid, "SIGTERM"); signalGroup(pid, "SIGKILL"); }
+        restoreAppServerArtifacts(artifactSnapshot, log);
       },
       async stop({graceMs = 5000} = {}) {
         if (stopped) return {portFree: await portFreeCheck(port)};
@@ -235,6 +438,7 @@ export async function startAppServer({cfg, repo, baseEnv = process.env, log = ()
         const freeUntil = Date.now() + 5000;
         do { portFree = await portFreeCheck(port); if (!portFree) await sleep(100); } while (!portFree && Date.now() < freeUntil);
         if (!portFree) log(`[app-server] port ${port} still busy after stopping the server`);
+        restoreAppServerArtifacts(artifactSnapshot, log);
         return {portFree};
       },
     };
@@ -260,7 +464,11 @@ export async function startAppServer({cfg, repo, baseEnv = process.env, log = ()
       return failure(`app_server: not ready after ${Math.round(timeoutMs / 1000)}s (${readyUrl} never answered with a status below 500).`, last, {});
     }
     log(`[app-server] ready (${readyUrl})`);
-    for (const warm of cfg.warmup_urls || []) {
+    const warmupList = [
+      ...(Array.isArray(cfg.warmup_urls) ? cfg.warmup_urls : []),
+      ...(Array.isArray(cfg.verifier_warmup_urls) ? cfg.verifier_warmup_urls : []),
+    ];
+    for (const warm of warmupList) {
       const t0 = Date.now();
       const status = await request(port, warm, Math.max(5000, Math.min(180000, timeoutMs)));
       log(`[app-server] warm-up ${warm} -> ${status ?? "no answer"} (${Date.now() - t0} ms)`);
@@ -268,6 +476,7 @@ export async function startAppServer({cfg, repo, baseEnv = process.env, log = ()
     return {ok: true, server: handle};
   } catch (error) {
     if (child?.pid) { signalGroup(child.pid, "SIGTERM"); signalGroup(child.pid, "SIGKILL"); }
+    restoreAppServerArtifacts(artifactSnapshot, log);
     return failure(`app_server: ${maskSecrets(error?.message || String(error), secrets)}`, output, secrets);
   }
 }

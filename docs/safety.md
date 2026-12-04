@@ -17,7 +17,11 @@
 - **Every run is checked.** A Git snapshot before and after each role and a list
   of touched files are recorded for every role, whatever the containment. A
   read-only role that changed something stops the mission
-  (`Relay policy violation: read_only_violation`).
+  (`Relay policy violation: read_only_violation`); if a file changed outside the
+  role during the run and every command it ran is provably read-only, it is not
+  blamed on the role. OAuth credential files (`claude` `.credentials.json`,
+  `codex` `auth.json`) are mounted writable in the sandbox so token refreshes
+  persist.
 - **Scratch zone.** Read-only roles write temporary files (Playwright specs,
   screenshots, traces) in their own `scratch/` folder under `.autopilot/`;
   anything written elsewhere in the repository still counts as a violation.
@@ -68,11 +72,15 @@
   and values (by default names starting with `E2E_` or `TEST_` and ending with
   `EMAIL`, `USER`, `USERNAME` or `PASSWORD`, or `tests.app_server.credential_vars`
   when set); other `env_file` secrets stay server-only, while all secret values
-  remain masked in all wrapper output and logs. It saves the script, screenshots (`.png`), a
+  remain masked in all wrapper output and logs. It saves the script, screenshots (`.png`), `evidence.json`
+  (page text length, title, final URL, console errors and failed/pending requests), a
   Playwright trace (`trace.zip`, viewable with `npx playwright show-trace
-  <trace.zip>`) and a video (`.webm`) in `<runDir>/browser-check/`. The
+  <trace.zip>`) and a video (`.webm`) in `<runDir>/browser-check/`. JWT-shaped
+  strings, `Authorization`/`apikey`/`Cookie` headers, and secret-named variables
+  of 8+ characters are redacted from `browser-check/` logs and `evidence.json`. The
   orchestrator accepts a browser PASS only when `ap-browser-check` actually ran
-  and recorded exit code 0, output, the script and at least one screenshot;
+  and recorded exit code 0, output, the script, at least one screenshot, and
+  non-blank `evidence.json` content with no pending requests;
   otherwise the browser check counts as not done (`MANUAL-CHECKS.md`).
   Screenshots are always kept; videos and traces are kept for the last verifier
   run of each phase and for failed runs, and deleted automatically 3 days after

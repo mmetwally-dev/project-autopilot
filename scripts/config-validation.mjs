@@ -535,6 +535,7 @@ const LEGACY_KEY_TARGETS = {
     max_plan_revisions: "retries.plan_revisions",
     max_spec_revisions: "retries.spec_revisions",
     no_progress_generations: "retries.no_progress_sessions",
+    max_findings_per_fix_run: "retries.max_findings_per_fix_run",
     final_review_fix_rounds: "retries.final_review_fix_rounds",
     free_model_turns_cap: "roles.free_models.max_turns",
     relay_timeout_ms: "time_limits.call_backstop_minutes",
@@ -560,6 +561,9 @@ const LEGACY_KEY_TARGETS = {
   },
   gates: {
     commands: "tests.gate_commands",
+    final_commands: "tests.final_gate_commands",
+    timeout_rerun_command: "tests.timeout_rerun_command",
+    docs_only_skip: "tests.docs_only_skip",
     network_isolation: "tests.gate_network",
     require_reviewer: "tests.require_reviewer",
     env_allowlist: "tests.gate_env_allowlist",
@@ -620,6 +624,8 @@ const RETRIES_KEYS = new Set([
   "no_progress_sessions",
   "extra_sessions_per_task",
   "escalate_after_not_fixed",
+  "verifier_widening_rounds",
+  "max_findings_per_fix_run",
 ]);
 
 const TIME_LIMITS_KEYS = new Set([
@@ -652,6 +658,10 @@ const WORKFLOW_KEYS = new Set([
 
 const TESTS_KEYS = new Set([
   "gate_commands",
+  "final_gate_commands",
+  "timeout_rerun_command",
+  "docs_only_skip",
+  "precheck_commands",
   "gate_network",
   "gate_env_allowlist",
   "offline_test_tools",
@@ -942,6 +952,8 @@ const RETRY_MINIMUMS = {
   no_progress_sessions: 1,
   extra_sessions_per_task: 0,
   escalate_after_not_fixed: 1,
+  verifier_widening_rounds: 2,
+  max_findings_per_fix_run: 1,
 };
 
 function validateRetriesConfig(retries, path, errors, warnings) {
@@ -1018,7 +1030,7 @@ function validateWorkflowConfig(workflow, path, errors, warnings) {
   }
 }
 
-const APP_SERVER_KEYS = new Set(["start_command", "cwd", "port", "ready_url", "warmup_urls", "ready_timeout_ms", "env_file", "env", "allow_hosts", "credential_vars"]);
+const APP_SERVER_KEYS = new Set(["start_command", "cwd", "port", "ready_url", "warmup_urls", "verifier_warmup_urls", "ready_timeout_ms", "env_file", "env", "allow_hosts", "credential_vars"]);
 
 // Backlog #3: tests.app_server (the server the gate starts). Paths must stay
 // inside the repository; the env block holds plain name -> string values.
@@ -1048,11 +1060,13 @@ export function validateAppServerConfig(block, path, errors) {
   if (block.ready_timeout_ms !== undefined && !(typeof block.ready_timeout_ms === "number" && Number.isFinite(block.ready_timeout_ms) && block.ready_timeout_ms >= 1000)) {
     errors.push(`${path}.ready_timeout_ms: must be a number >= 1000.`);
   }
-  if (block.warmup_urls !== undefined) {
-    if (!Array.isArray(block.warmup_urls)) errors.push(`${path}.warmup_urls: must be an array.`);
-    else block.warmup_urls.forEach((u, i) => {
-      if (typeof u !== "string" || !u.startsWith("/")) errors.push(`${path}.warmup_urls[${i}]: must be a path starting with '/'.`);
-    });
+  for (const key of ["warmup_urls", "verifier_warmup_urls"]) {
+    if (block[key] !== undefined) {
+      if (!Array.isArray(block[key])) errors.push(`${path}.${key}: must be an array.`);
+      else block[key].forEach((u, i) => {
+        if (typeof u !== "string" || !u.startsWith("/")) errors.push(`${path}.${key}[${i}]: must be a path starting with '/'.`);
+      });
+    }
   }
   if (block.allow_hosts !== undefined) {
     if (!Array.isArray(block.allow_hosts)) errors.push(`${path}.allow_hosts: must be an array of host names.`);
@@ -1092,7 +1106,31 @@ function validateTestsConfig(tests, path, errors, warnings) {
       }
     }
   }
+  if (tests.final_gate_commands !== undefined) {
+    if (!Array.isArray(tests.final_gate_commands)) {
+      errors.push(`${path}.final_gate_commands: must be an array.`);
+    } else {
+      for (let i = 0; i < tests.final_gate_commands.length; i++) {
+        if (typeof tests.final_gate_commands[i] !== "string") {
+          errors.push(`${path}.final_gate_commands[${i}]: must be a string.`);
+        }
+      }
+    }
+  }
+  if (tests.timeout_rerun_command !== undefined && tests.timeout_rerun_command !== null && (typeof tests.timeout_rerun_command !== "string" || (tests.timeout_rerun_command !== "" && !tests.timeout_rerun_command.includes("{files}")))) errors.push(`${path}.timeout_rerun_command: must be null, empty, or a string containing {files}.`);
+  if (tests.precheck_commands !== undefined) {
+    if (!Array.isArray(tests.precheck_commands)) {
+      errors.push(`${path}.precheck_commands: must be an array.`);
+    } else {
+      for (let i = 0; i < tests.precheck_commands.length; i++) {
+        if (typeof tests.precheck_commands[i] !== "string") {
+          errors.push(`${path}.precheck_commands[${i}]: must be a string.`);
+        }
+      }
+    }
+  }
   if (tests.gate_network !== undefined) validateType(tests.gate_network, "boolean", `${path}.gate_network`, errors);
+  if (tests.docs_only_skip !== undefined) validateType(tests.docs_only_skip, "boolean", `${path}.docs_only_skip`, errors);
   if (tests.gate_env_allowlist !== undefined) {
     if (!Array.isArray(tests.gate_env_allowlist)) {
       errors.push(`${path}.gate_env_allowlist: must be an array.`);

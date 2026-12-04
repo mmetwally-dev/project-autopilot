@@ -129,16 +129,42 @@ export function normalizeFindings(raw) {
   return normalizeFindingsWithSource(raw).map(entry => entry.text);
 }
 
+function isAutomaticEntry(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  return entry.automatic === true || entry.source === "automatic";
+}
+
+function tagAutomaticText(text) {
+  const s = typeof text === "string" ? text : "";
+  if (!s || s.includes("(automatic task check)")) return s;
+  return `${s} (automatic task check)`;
+}
+
 // Persist findings for one retry loop, addressed by a caller-chosen key
 // (e.g. "standalone-plan", `standalone-task:${line}`). Storing an empty or
 // unusable set clears the slot rather than leaving a stale one behind — a
 // PASS must never leave the previous FAIL's findings readable.
-export function saveReviewFeedback(state, key, findings) {
+// `options.reviewer === false` records an automatic-check-only rejection (no
+// reviewer ran); individual entries may also carry `automatic: true` /
+// `source: "automatic"` to produce a mixed reviewer+automatic set.
+export function saveReviewFeedback(state, key, findings, options = {}) {
   if (!state || typeof state !== "object" || !key) return [];
-  const normalized = normalizeFindings(findings);
-  if (!normalized.length) { clearReviewFeedback(state, key); return []; }
+  const entries = normalizeFindingsWithSource(findings);
+  if (!entries.length) { clearReviewFeedback(state, key); return []; }
+  const reviewerFlag = options?.reviewer !== false;
+  const autoFlags = entries.map(e => isAutomaticEntry(e.raw));
+  const anyAuto = !reviewerFlag || autoFlags.some(Boolean);
+  const allAuto = !reviewerFlag || autoFlags.every(Boolean);
+  const source = allAuto ? "automatic" : (anyAuto ? "mixed" : "reviewer");
+  const normalized = source === "mixed"
+    ? entries.map((e, i) => (autoFlags[i] ? tagAutomaticText(e.text) : e.text))
+    : entries.map(e => e.text);
   if (!state[STATE_KEY] || typeof state[STATE_KEY] !== "object") state[STATE_KEY] = {};
-  state[STATE_KEY][key] = {findings: normalized, at: new Date().toISOString()};
+  state[STATE_KEY][key] = {
+    findings: normalized,
+    at: new Date().toISOString(),
+    ...(source !== "reviewer" ? { source } : {}),
+  };
   return normalized;
 }
 
@@ -148,6 +174,13 @@ export function loadReviewFeedback(state, key) {
   const slot = state?.[STATE_KEY]?.[key];
   if (!slot || typeof slot !== "object") return [];
   return normalizeFindings(slot.findings);
+}
+
+// Source of the persisted findings: "automatic" (only automatic check ran),
+// "mixed" (reviewer + automatic check), or "reviewer" (default).
+export function loadReviewFeedbackSource(state, key) {
+  const src = state?.[STATE_KEY]?.[key]?.source;
+  return src === "automatic" || src === "mixed" ? src : "reviewer";
 }
 
 export function clearReviewFeedback(state, key) {
@@ -284,7 +317,9 @@ function normalizePreviousEntries(raw) {
         ? "not_fixed"
         : (st === "needs_run" || st === "needsrun")
           ? "needs_run"
-          : null;
+          : (st === "accepted_offline_limit" || st === "acceptedofflinelimit")
+            ? "accepted_offline_limit"
+            : null;
     if (text && status) out.push({ finding: text, status });
     if (out.length >= 40) break;
   }
@@ -457,7 +492,7 @@ export function updateReviewOpenFindings(state, key, { newFindings = [], previou
       matchedEntry = normalizedPrev[i];
     }
 
-    if (matchedEntry && (matchedEntry.status === "fixed" || matchedEntry.status === "needs_run")) {
+    if (matchedEntry && (matchedEntry.status === "fixed" || matchedEntry.status === "needs_run" || matchedEntry.status === "accepted_offline_limit")) {
       dropped.push(ef);
     } else {
       // not_fixed or missing -> CARRIED
@@ -532,7 +567,7 @@ export function formatReviewOpenFindingsBrief(openFindings, { max = 20 } = {}) {
   const shown = openFindings.slice(0, max);
   const remainingCount = openFindings.length - shown.length;
   const lines = [
-    'Still-open findings from earlier review rounds (for each, verify if fixed; report in "previous" with status "fixed", "not_fixed", or "needs_run"):',
+    'Still-open findings from earlier review rounds (for each, verify if fixed; report in "previous" with status "fixed", "not_fixed", "needs_run", or "accepted_offline_limit" when accepted under the offline-tool limit):',
     ...shown.map(f => `${f.id}: ${f.text}`),
   ];
   if (remainingCount > 0) {

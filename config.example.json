@@ -99,8 +99,10 @@
     "cli_errors": 3,
     "infrastructure": 3,
     "no_progress_sessions": 2,
+    "max_findings_per_fix_run": 4,
     "extra_sessions_per_task": 5,
-    "escalate_after_not_fixed": 3
+    "escalate_after_not_fixed": 3,
+    "verifier_widening_rounds": 3
   },
   "time_limits": {
     "role_timeout_minutes": { "default": 60, "verifier": 180 },
@@ -128,6 +130,10 @@
   },
   "tests": {
     "gate_commands": [],
+    "final_gate_commands": [],
+    "timeout_rerun_command": null,
+    "docs_only_skip": true,
+    "precheck_commands": [],
     "gate_network": false,
     "gate_env_allowlist": [],
     "offline_test_tools": "",
@@ -139,6 +145,7 @@
       "port": "auto",
       "ready_url": "/",
       "warmup_urls": [],
+      "verifier_warmup_urls": [],
       "ready_timeout_ms": 180000,
       "env_file": "",
       "env": {},

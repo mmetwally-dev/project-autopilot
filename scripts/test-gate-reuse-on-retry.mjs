@@ -13,7 +13,8 @@ const check = (name, ok, detail) => {
 };
 const REUSED = "gate result reused (digest unchanged)";
 // Counting gate red on its first run only (red results were never cached before #105): a reuse keeps the count at 1 until the implementer fix round, then it runs once more (green).
-const RED_GATE = 'mkdir -p .autopilot; echo x >> .autopilot/gate-count; N=$(wc -l < .autopilot/gate-count); if [ "$N" -le 1 ]; then echo RED-MARKER; exit 1; else echo GATE-OK; exit 0; fi';
+// Under Backlog #6, only an ISOLATED test-command red gate proceeds to the verifier (BLOCKING red gates skip the verifier), so RED_GATE identifies itself as a test command and emits a parseable failing test file.
+const RED_GATE = 'mkdir -p .autopilot; echo x >> .autopilot/gate-count; N=$(wc -l < .autopilot/gate-count); if [ "$N" -le 1 ]; then echo "TEST FAILED: src/fixture.test.js"; exit 1; else echo GATE-OK; exit 0; fi # vitest';
 const GREEN_GATE = 'mkdir -p .autopilot; echo x >> .autopilot/gate-count; echo GATE-OK; exit 0';
 const gateCount = (repo) => {
   const f = path.join(repo, ".autopilot", "gate-count");

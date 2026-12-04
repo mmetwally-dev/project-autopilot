@@ -212,8 +212,8 @@ function runReset(repo, args = []) {
     s.speckitCarriedFindings);
 
   const planPlannerBrief = speckitCarriedFindingsPlannerNote(s, "plan");
-  check("4b: plan planner brief names spec review, spec.md, and carried finding",
-    planPlannerBrief.includes("The spec review ran out of revisions with these findings still open — fix them in spec.md as part of this round")
+  check("4b: plan planner brief names spec review, spec.md or spec-stage file, and carried finding",
+    planPlannerBrief.includes("The spec review ran out of revisions with these findings still open — fix them in spec.md or the spec-stage file each finding cites (e.g. checklists/) as part of this round")
       && planPlannerBrief.includes(specCarried[0]),
     planPlannerBrief);
 
@@ -230,8 +230,8 @@ function runReset(repo, args = []) {
   recordSpeckitCarriedFindings(s, "plan", planCarried);
   const tasksPlannerBrief = speckitCarriedFindingsPlannerNote(s, "tasks");
   const tasksReviewerBrief = speckitCarriedFindingsReviewerNote(s, "tasks");
-  check("4d: tasks planner brief names plan review, plan.md, and carried finding",
-    tasksPlannerBrief.includes("The plan review ran out of revisions with these findings still open — fix them in plan.md as part of this round")
+  check("4d: tasks planner brief names plan review, plan.md or cited plan/spec-stage file, and carried finding",
+    tasksPlannerBrief.includes("The plan review ran out of revisions with these findings still open — fix them in plan.md or the plan/spec-stage file each finding cites (e.g. data-model.md, spec.md) as part of this round")
       && tasksPlannerBrief.includes(planCarried[0]),
     tasksPlannerBrief);
   check("4e: review-tasks reviewer brief lists plan carried findings as BLOCKING",

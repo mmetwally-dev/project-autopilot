@@ -21,6 +21,11 @@ const GENERIC_ITEMS = [
   "broken auth/IDOR: missing ownership or permission checks on object access",
   "sensitive-data exposure through logs, errors, or API responses",
   "unsafe dependencies: new/updated packages or execution of remote code",
+  "session/JWT/cookie expiry and revocation; httpOnly, secure, sameSite",
+  "CSRF protections and restrictive CORS configuration",
+  "rate limiting and brute-force protection on auth and costly endpoints",
+  "race/TOCTOU between permission checks and writes",
+  "multi-tenant isolation: tenant filter or RLS on every query",
 ];
 
 function genericSection() {

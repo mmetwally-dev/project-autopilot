@@ -66,6 +66,7 @@ export function buildAppServerBlock({start_command, cwd = "", ready_url, warmup_
     port: base.port ?? "auto",
     ready_url,
     warmup_urls,
+    verifier_warmup_urls: Array.isArray(base.verifier_warmup_urls) ? base.verifier_warmup_urls : [],
     ready_timeout_ms: base.ready_timeout_ms ?? 180000,
     env_file: env_file || "",
     env: base.env && typeof base.env === "object" ? base.env : {},

@@ -26,5 +26,5 @@ http.createServer((req, res) => {
   if (log) fs.appendFileSync(log, `${req.url}\n`);
   const ready = mode !== "never-ready" && Date.now() - startedAt >= delay;
   res.statusCode = ready ? 200 : 503;
-  res.end(ready ? "ok" : "starting");
+  res.end(ready ? "Autopilot browser fixture is ready" : "starting");
 }).listen(Number(process.env.PORT), "127.0.0.1", () => console.log(`fixture listening on ${process.env.PORT}`));

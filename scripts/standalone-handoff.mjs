@@ -1,3 +1,4 @@
+import { gateCommandLines } from "./gate-command-report.mjs";
 import path from "node:path";
 import {buildSecurityChecklistSection} from "./security-checklist.mjs";
 import {scopedDeltaBeginMarker, SCOPED_DELTA_END_MARKER} from "./implementation-baseline.mjs";
@@ -37,6 +38,7 @@ const EOL_DIFF_GUIDANCE = "If a git diff shows whole-file churn, re-run it EOL-n
 // reused by both the standalone assembly below and the SpecKit
 // mission-final prompts in autopilot.mjs (imported, never duplicated).
 export const MISSION_FINAL_SECURITY_LINE = "Apply the security checklist to the whole mission diff above.";
+export const MISSION_FINAL_CROSS_PHASE_LINE = "Across phases: check trust boundaries another phase relies on, data written by one phase and read unvalidated by another, and permission checks, RLS, or validation bypassed by later phases.";
 
 // Backlog #9: the mission-final review checks the code against every FR
 // of the feature specification (standalone SPEC.md / SpecKit spec.md).
@@ -214,8 +216,9 @@ export function formatGateResult(gateResult) {
   if (!results.length) return "";
   const lines = [
     "Gate result (the full configured gate already ran; this is its recorded output — do not re-run it):",
-    ...results.map((r) => `- ${r.ok ? "PASS" : "FAIL"} ${r.command} — exit ${r.exitCode ?? "?"}, ${r.durationMs ?? "?"} ms, log: ${r.logFile ?? "(none)"}`),
+    ...gateCommandLines(gateResult?.commands, results).map((line, i) => results[i] ? `- ${line} — ${results[i].ok ? `exit ${results[i].exitCode ?? "?"}, ` : ""}${results[i].durationMs ?? "?"} ms, log: ${results[i].logFile ?? "(none)"}` : `- ${line}`),
   ];
+  for (const file of gateResult?.slowFiles || []) lines.push(`- ${file}: slow under load (passed on isolated rerun)`);
   const failed = results.find((r) => !r.ok);
   const shown = failed ?? results[results.length - 1];
   if (failed) lines.push(`Failing command: ${failed.command}`);
@@ -223,6 +226,14 @@ export function formatGateResult(gateResult) {
   lines.push(shown.tail && String(shown.tail).trim() ? String(shown.tail) : "(no output)");
   lines.push("");
   if (failed) {
+    const preFindings = Array.isArray(gateResult?.redGateFindings) && gateResult.redGateFindings.length
+      ? gateResult.redGateFindings
+      : [];
+    if (preFindings.length) {
+      lines.push("Gate failures (already recorded as findings — include these in your FAIL verdict):");
+      for (const f of preFindings) lines.push(`- ${f}`);
+      lines.push("");
+    }
     lines.push(`Instructions: the full suite has already run as the phase gate. Do not re-run the whole suite; re-run a single test only if a specific claim is in doubt. ${formatRedGateVerdictRule(gateResult)}`);
     const networkSignals = networkGateFailureSignals(failed.tail + " " + (gateResult?.tail || ""));
     if (networkSignals.length) {
@@ -334,7 +345,7 @@ function assemble({kind, phaseName, phaseIndex, phaseTotal, phaseTasks, attempt,
     // Mission 067 task 1.1: security checklist rides the MISSION_FINAL
     // brief verbatim plus the shared whole-mission-diff reviewer line.
     // Phase kinds are untouched (handled in the non-final path below).
-    if (securitySection) parts.push(`${securitySection}\n${MISSION_FINAL_SECURITY_LINE}`, "");
+    if (securitySection) parts.push(`${securitySection}\n${MISSION_FINAL_SECURITY_LINE}\n${MISSION_FINAL_CROSS_PHASE_LINE}`, "");
     parts.push(scopeProse(kind));
     parts.push(EOL_DIFF_GUIDANCE);
     parts.push(`${scopedDeltaBeginMarker(markerScope(kind))}\n${deltaBody}\n${SCOPED_DELTA_END_MARKER}`);

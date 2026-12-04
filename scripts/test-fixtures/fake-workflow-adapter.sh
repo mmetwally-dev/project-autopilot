@@ -379,7 +379,7 @@ case "$ROLE" in
             # full suite via the gates.commands entry "npm test"; the revision
             # round (prompt quotes the REJECTED findings) ships a clean line.
             elif [ "$SCENARIO" = "speckit_full_suite_task_text" ]; then
-              if printf '%s\n' "$PROMPT" | grep -q 'The plan reviewer REJECTED'; then
+              if printf '%s\n' "$PROMPT" | grep -qE 'The (plan reviewer|automatic task check) REJECTED'; then
                 printf '## Phase 1: Do the fixture task\n\n- [ ] T001 Run the linked test with node scripts/test-config-validation.mjs\n' > "specs/$WANT_DIR/tasks.md"
               else
                 printf '## Phase 1: Do the fixture task\n\n- [ ] T001 Run the full test suite with npm test\n' > "specs/$WANT_DIR/tasks.md"
@@ -757,7 +757,7 @@ case "$ROLE" in
               # denylisted test; the revision round (prompt carries the
               # reviewer-style feedback block) ships the clean file.
               if [ "$SCENARIO" = "verify_denylist" ]; then
-                if printf '%s\n' "$PROMPT" | grep -qi 'Plan reviewer feedback that MUST be addressed'; then
+                if printf '%s\n' "$PROMPT" | grep -qiE 'Plan reviewer feedback that MUST be addressed|The automatic task check REJECTED'; then
                   printf '## Phase 1: General\n\n- [ ] Do the fixture task — accept: done ; verify: node scripts/test-config-validation.mjs\n' > "$TASKS_FILE"
                 else
                   printf '## Phase 1: General\n\n- [ ] Do the fixture task — accept: done ; verify: node scripts/test-execution-plane-safety.mjs\n' > "$TASKS_FILE"
@@ -771,7 +771,7 @@ case "$ROLE" in
               # per-task verifies. Numeric **1.1**/**1.2** IDs so the gate
               # finding cites the task ID.
               elif [ "$SCENARIO" = "standalone_full_suite_verify" ]; then
-                if printf '%s\n' "$PROMPT" | grep -qi 'Plan reviewer feedback that MUST be addressed'; then
+                if printf '%s\n' "$PROMPT" | grep -qiE 'Plan reviewer feedback that MUST be addressed|The automatic task check REJECTED'; then
                   printf '## Phase 1: General\n\n- [ ] **1.1** Do the fixture task — accept: done ; verify: node scripts/test-config-validation.mjs\n\n- [ ] **1.2** Do the second fixture task — accept: done ; verify: node scripts/test-config-validation.mjs\n' > "$TASKS_FILE"
                 else
                   printf '## Phase 1: General\n\n- [ ] **1.1** Do the fixture task — accept: done ; verify: node scripts/test-all.mjs\n\n- [ ] **1.2** Do the second fixture task — accept: done ; verify: npm test\n' > "$TASKS_FILE"
@@ -1304,6 +1304,9 @@ case "$ROLE" in
     ATTEMPT=$((ATTEMPT + 1))
     mkdir -p "./.autopilot"
     printf '%s' "$ATTEMPT" > "$ATTEMPT_FILE"
+    if [ -f "./.autopilot/.autopilot-test-record-impl-prompts" ]; then
+      printf '%s\n' "$PROMPT" > "./.autopilot/.autopilot-test-impl-prompt-${ATTEMPT}.txt"
+    fi
     case "$SCENARIO" in
       dirty_worktree_changes)
         # TASK 13 / Problem B: a genuine implementation change made on top
@@ -1481,6 +1484,10 @@ case "$ROLE" in
         done
         : > "./.autopilot-test-crash-marker"
         sleep 5
+        emit_task_result
+        ;;
+      backlog_7_echo_prompt)
+        printf '%s\n' "$PROMPT" | grep -iE 'task14 fixture:|FEEDBACK TO ADDRESS|Reviewer feedback' || true
         emit_task_result
         ;;
       *)
@@ -1836,6 +1843,15 @@ case "$ROLE" in
       printf '%s\n' "$PROMPT" | grep -qx 'FAILING-TAIL-MARKER' && _MARK="yes"
       printf '%s\n' "$PROMPT" | grep -q 'phase-.*\.log' && _LOG="yes"
       printf 'AUTOPILOT_REVIEW={"decision":"PASS","findings":["gate_section=%s","tail_marker=%s","log_path=%s"]}\n' "$_GS" "$_MARK" "$_LOG"
+    elif [ "$SCENARIO" = "red_gate_isolated" ]; then
+      # Backlog #6: on an isolated red gate, the verifier sees pre-listed gate
+      # findings and returns FAIL containing both gate findings and an
+      # independent acceptance gap; on a green gate it returns PASS.
+      if printf '%s\n' "$PROMPT" | grep -q 'Gate failures (already recorded as findings'; then
+        printf 'AUTOPILOT_REVIEW={"decision":"FAIL","findings":["Phase gate FAIL: feature.test.mjs - AssertionError: expected 1 to be 2","Independent gap: missing empty-state guard"]}\n'
+      else
+        review_output PASS ""
+      fi
     elif [ "$SCENARIO" = "verification_fail" ] && [ "$ATTEMPT" -le 1 ]; then
       review_output FAIL "tests are red"
     elif [ "$SCENARIO" = "carry_forward_gate" ] && phase_review_call; then

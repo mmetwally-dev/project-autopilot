@@ -131,14 +131,14 @@ check("progress: hand-off note Found/Done/Next prose changes alone without new f
 // ── 3. handleCappedPlanReviewerWithoutVerdict (Part a: behavioral) ─────────
 const testFatal = (msg) => { throw new Error(msg); };
 
-// Scenario: two capped sessions with identical carried report -> stop
+// Scenario: initial progress session followed by two consecutive no-progress sessions -> stop
 {
   const s = {mission: "001-test", planReviewCappedNoVerdict: {}, planReviewCappedArtifacts: {}};
   const contScope = "task:speckit:planning:plan_reviewer";
   let died = false;
   let dieMsg = "";
 
-  // Run 1: caps
+  // Run 1: caps after reading TASKS.md (= initial progress -> streak 0)
   handleCappedPlanReviewerWithoutVerdict({
     s,
     framework: "speckit",
@@ -149,11 +149,23 @@ const testFatal = (msg) => { throw new Error(msg); };
     mission: "001-test",
     fatal: testFatal,
   });
-  check("plan_reviewer: session 1 records streak 1 without escalation",
-    s.phase !== "escalated" && s.planReviewCappedNoVerdict[contScope] === 1,
+  check("plan_reviewer: session 1 with initial progress records streak 0 without escalation",
+    s.phase !== "escalated" && s.planReviewCappedNoVerdict[contScope] === 0,
     {phase: s.phase, streak: s.planReviewCappedNoVerdict[contScope]});
 
-  // Run 2: caps with identical artifacts (no progress) -> stops with PLAN_REVIEW_CAPPED_TWICE
+  // Run 2: caps with identical artifacts (1st no-progress session -> streak 1, continues)
+  handleCappedPlanReviewerWithoutVerdict({
+    s,
+    framework: "speckit",
+    result: {capped: {type: "turns", used: 30, limit: 30}, workDigest: "read: TASKS.md"},
+    subject: "SpecKit plan reviewer",
+    contScope,
+    taskRef: "speckit-plan_reviewer",
+    mission: "001-test",
+    fatal: testFatal,
+  });
+
+  // Run 3: caps with identical artifacts (2nd consecutive no-progress session -> stops with PLAN_REVIEW_CAPPED_TWICE)
   try {
     handleCappedPlanReviewerWithoutVerdict({
       s,
@@ -169,12 +181,12 @@ const testFatal = (msg) => { throw new Error(msg); };
     died = true;
     dieMsg = e.message;
   }
-  check("plan_reviewer: two capped sessions with identical artifacts stops (PLAN_REVIEW_CAPPED_TWICE)",
+  check("plan_reviewer: two consecutive no-progress sessions with identical artifacts stop (PLAN_REVIEW_CAPPED_TWICE)",
     died && s.phase === "escalated" && s.phaseCheckpointError?.code === "PLAN_REVIEW_CAPPED_TWICE",
     {died, phase: s.phase, err: s.phaseCheckpointError});
 }
 
-// Scenario: two capped sessions where second added new findings -> third session starts
+// Scenario: progress session keeps streak at 0 -> next session starts; two consecutive no-progress sessions stop
 {
   const s = {mission: "002-test", planReviewCappedNoVerdict: {}, planReviewCappedArtifacts: {}};
   const contScope = "task:speckit:planning:plan_reviewer";
@@ -207,12 +219,24 @@ const testFatal = (msg) => { throw new Error(msg); };
   } catch (e) {
     diedRun2 = true;
   }
-  check("plan_reviewer: session 2 with progress does NOT stop; streak stays 1 so third session starts",
-    !diedRun2 && s.phase !== "escalated" && s.planReviewCappedNoVerdict[contScope] === 1,
+  check("plan_reviewer: session 2 with progress does NOT stop; streak stays 0 so third session starts",
+    !diedRun2 && s.phase !== "escalated" && s.planReviewCappedNoVerdict[contScope] === 0,
     {diedRun2, phase: s.phase, streak: s.planReviewCappedNoVerdict[contScope]});
 
-  // Run 3: caps with identical artifacts to Run 2 -> now stops
-  let diedRun3 = false;
+  // Run 3: 1st no-progress session over Run 2 -> streak 1, continues
+  handleCappedPlanReviewerWithoutVerdict({
+    s,
+    framework: "speckit",
+    result: {capped: {type: "turns", used: 30, limit: 30}, reportText: "REPORT-FROM-RUN1\n\n- Finding: Bug in auth module", workDigest: "read: TASKS.md; read: src/auth.mjs; read: src/db.mjs"},
+    subject: "SpecKit plan reviewer",
+    contScope,
+    taskRef: "speckit-plan_reviewer",
+    mission: "002-test",
+    fatal: testFatal,
+  });
+
+  // Run 4: 2nd consecutive no-progress session over Run 2 -> now stops
+  let diedRun4 = false;
   try {
     handleCappedPlanReviewerWithoutVerdict({
       s,
@@ -225,11 +249,11 @@ const testFatal = (msg) => { throw new Error(msg); };
       fatal: testFatal,
     });
   } catch (e) {
-    diedRun3 = true;
+    diedRun4 = true;
   }
-  check("plan_reviewer: session 3 with no progress over session 2 stops (PLAN_REVIEW_CAPPED_TWICE)",
-    diedRun3 && s.phase === "escalated" && s.phaseCheckpointError?.code === "PLAN_REVIEW_CAPPED_TWICE",
-    {diedRun3, phase: s.phase, err: s.phaseCheckpointError});
+  check("plan_reviewer: two consecutive no-progress sessions after progress stop (PLAN_REVIEW_CAPPED_TWICE)",
+    diedRun4 && s.phase === "escalated" && s.phaseCheckpointError?.code === "PLAN_REVIEW_CAPPED_TWICE",
+    {diedRun4, phase: s.phase, err: s.phaseCheckpointError});
 }
 
 // ── 4. handleCodeReviewerUnchangedNote (Part a: consistency) ───────────────

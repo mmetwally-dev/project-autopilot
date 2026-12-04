@@ -145,7 +145,7 @@ check("(C) unmapped SpecKit id falls back to P7 T9", rowCFallback?.task === "P7 
 const rowCMissingPhase = rowInfo("09-implementer");
 check("(C) SpecKit id for missing phase falls back to P9 T0", rowCMissingPhase?.task === "P9 T0", rowCMissingPhase);
 
-// Safety cap: any TASK cell > 32 chars is cut to 31 chars + "…"
+// Safety cap: any TASK cell > 18 chars is cut to 17 chars + "…"
 const capRuns = [
   run({
     id: "01-implementer-cap11111", dirName: "01-implementer-cap11111",
@@ -160,8 +160,8 @@ const capHeader = capLines.find((line) => line.trim().startsWith("ROLE") && line
 const capRow = capLines.find((line) => line.includes("01-implementer"));
 const capTaskWidth = capHeader.indexOf("STATUS") - capHeader.indexOf("TASK") - 2;
 const capCell = capRow.slice(capHeader.indexOf("TASK"), capHeader.indexOf("STATUS") - 2).trim();
-check("safety cap truncates TASK cell to 31 chars + ellipsis", capCell.length === 32 && capCell.endsWith("…") && capCell === "xfile:very-long-component-filen…", capCell);
-check("safety cap keeps TASK column width <= 32", capTaskWidth === 32, capTaskWidth);
+check("safety cap truncates TASK cell to 17 chars + ellipsis", capCell.length === 18 && capCell.endsWith("…") && capCell === "xfile:very-long-c…", capCell);
+check("safety cap keeps TASK column width === 18", capTaskWidth === 18, capTaskWidth);
 
 if (failures.length) {
   console.error(`${failures.length} task-width check(s) failed.`);

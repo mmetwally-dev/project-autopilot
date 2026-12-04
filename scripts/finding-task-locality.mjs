@@ -621,6 +621,9 @@ export function recordFindingTasks(state, key, {phaseTaskDigest, findings, taskI
     allMapped,
     revision: rev,
     carry,
+    factsByTask: factsByTask && typeof factsByTask === "object" && !Array.isArray(factsByTask)
+      ? JSON.parse(JSON.stringify(factsByTask))
+      : {},
     at: new Date().toISOString(),
   };
   if (!state[FINDING_TASKS_STATE_KEY] || typeof state[FINDING_TASKS_STATE_KEY] !== "object") {
@@ -680,6 +683,17 @@ export function loadFindingTasks(state, key, {phaseTaskDigest} = {}) {
     }
     if (valid) carry = JSON.parse(JSON.stringify(rawCarry));
   }
+  let factsByTask = {};
+  if (slot.factsByTask && typeof slot.factsByTask === "object" && !Array.isArray(slot.factsByTask)) {
+    let validFacts = true;
+    for (const [id, entry] of Object.entries(slot.factsByTask)) {
+      if (!slot.taskIds.includes(id) || !entry || typeof entry !== "object" || Array.isArray(entry)) {
+        validFacts = false;
+        break;
+      }
+    }
+    if (validFacts) factsByTask = JSON.parse(JSON.stringify(slot.factsByTask));
+  }
   // The record is only meaningful while it describes the findings that are
   // still stored for the same key.
   if (slot.entries.length !== loadReviewFeedback(state, key).length) return null;
@@ -717,6 +731,7 @@ export function loadFindingTasks(state, key, {phaseTaskDigest} = {}) {
     allMapped: slot.allMapped,
     revision: slot.revision,
     carry,
+    factsByTask,
   };
 }
 
@@ -992,9 +1007,11 @@ export async function executePendingCrossPhaseRepairs({
   onPolicyViolation,
   saveState,
   afterRepair,
+  findingRecord: findingRecordOverride,
+  reviewFindings: reviewFindingsOverride,
 } = {}) {
   const digest = phaseTaskDigest || state?.[FINDING_TASKS_STATE_KEY]?.[key]?.phaseTaskDigest;
-  const findingRecord = loadFindingTasks(state, key, {phaseTaskDigest: digest});
+  const findingRecord = findingRecordOverride || loadFindingTasks(state, key, {phaseTaskDigest: digest});
   const pendingRepairs = pendingCrossPhaseRepairs(findingRecord);
   if (!pendingRepairs.length) return {repaired: false, count: 0, lastResult: null};
   
@@ -1005,7 +1022,7 @@ export async function executePendingCrossPhaseRepairs({
     console.log(`  Launching targeted cross-phase repair for task ${repair.taskId} (${repair.file || "unspecified file"})...`);
     const repairOwnership = ownership[repair.taskId];
     const repairRef = repairOwnership?.taskId || repair.taskId;
-    const allFeedback = loadReviewFeedback(state, key);
+    const allFeedback = Array.isArray(reviewFindingsOverride) ? reviewFindingsOverride : loadReviewFeedback(state, key);
     const repairFindingsText = (findingRecord?.entries || [])
       .map((e, idx) => ({entry: e, text: allFeedback[idx]}))
       .filter(({entry}) => entry.source === "cross-phase" && entry.taskIds?.includes(repair.taskId))

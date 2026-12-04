@@ -2015,6 +2015,10 @@ function writeCarryGateCommand(repo) {
     "if (fs.existsSync(flag)) process.exit(0);",
     "fs.mkdirSync(\".autopilot\", {recursive: true});",
     "fs.writeFileSync(flag, \"fired\");",
+    // Under Backlog #6, only an ISOLATED test-command red gate reaches the
+    // verifier; emit a parseable failure matching the verifier finding's file
+    // so mergeIsolatedGateFindings deduplicates it cleanly.
+    "console.log(\"TEST FAILED: docs/carry-forward.md\");",
     "process.exit(1);",
     "",
   ].join("\n"));
@@ -2051,7 +2055,7 @@ async function runCarryCase(label, framework, def) {
       request = "fixture request";
     }
     if (def.scenario === "carry_forward_gate") {
-      configExtra.gatesCommands = ["node .autopilot/carry-gate.mjs"];
+      configExtra.gatesCommands = ["node .autopilot/carry-gate.mjs # vitest"];
       configExtra.networkIsolation = false;
     }
     writeConfig(repo, {planningFramework: framework, ...configExtra});

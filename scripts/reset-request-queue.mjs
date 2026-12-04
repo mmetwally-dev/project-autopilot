@@ -90,3 +90,16 @@ export function removeAllResetRequests(filePath) {
     /* best-effort: nothing staged */
   }
 }
+
+// Apply a role-scoped reset only at that role's next independent start.
+export function applyPendingFallbackReset(filePath, state, role, at) {
+  const key = `fallback:${role}`;
+  if (!readResetRequests(filePath).some(request => request?.key === key && request?.scope === key)) return false;
+  const had = state.activeRoleModels?.[role];
+  if (state.activeRoleModels) delete state.activeRoleModels[role];
+  if (state.triedFreeModels) delete state.triedFreeModels[role];
+  if (state.exhaustedModels) state.exhaustedModels = Object.fromEntries(Object.entries(state.exhaustedModels).filter(([, value]) => value?.by !== role));
+  state.lastReset = {at, scope:key, clearedUsed:had?1:0, clearedLimit:null, failure:null, role, adapter:null, appliedLive:true};
+  removeResetRequest(filePath, key);
+  return true;
+}

@@ -1,7 +1,12 @@
+import { gateCommandLines, DOCS_ONLY_SKIP_NOTE } from "./gate-command-report.mjs";
+import { formatRedGateReportLine } from "./red-gate-classifier.mjs";
+import { parseGateLogProgress, parseVitestGateLog, parseGateCountsFromLog } from "./gate-log-parser.mjs";
+export { parseGateLogProgress, parseVitestGateLog, parseGateCountsFromLog } from "./gate-log-parser.mjs";
 import fs from "node:fs";
 import path from "node:path";
 
 import { normalizeFindings } from "./review-feedback.mjs";
+import { normalizePreviousStatuses } from "./code-review-rounds.mjs";
 import { formatPrimaryModelFallbackLine, primaryModelFallbackEntries } from "./primary-model-fallback.mjs";
 import { allPlanPassNotes, planPassNoteEntries, formatPlanPassNotesLines } from "./plan-review-rounds.mjs";
 import { defaultIsPidAlive } from "./run-recovery.mjs";
@@ -52,11 +57,21 @@ function roleOf(run) {
   return typeof run?.role === "string" ? run.role : "";
 }
 
+// Strip any role suffix (:code_reviewer or :verifier) from a task ref for display.
+export function stripTaskRoleSuffix(ref) {
+  if (typeof ref !== "string" || !ref) return ref;
+  return ref.replace(/:(?:code_reviewer|verifier)$/, "");
+}
+
 // The display ref of a run: `taskRef` first (the run's actual scope), then the
 // legacy `task` grouping field, else null. Never a fabricated value.
 export function runRef(run) {
-  if (typeof run?.taskRef === "string" && run.taskRef) return run.taskRef;
-  if (typeof run?.task === "string" && run.task) return run.task;
+  if (typeof run?.taskRef === "string" && run.taskRef) {
+    return stripTaskRoleSuffix(run.taskRef);
+  }
+  if (typeof run?.task === "string" && run.task) {
+    return stripTaskRoleSuffix(run.task);
+  }
   return null;
 }
 
@@ -155,6 +170,7 @@ export function readRunExtras(dir) {
     decision: null,
     findings: [],
     notes: [],
+    previous: [],
     carriedForwardTasks: null,
     sessionNumber: null,
     configuredModel: null,
@@ -225,6 +241,10 @@ export function readRunExtras(dir) {
       // Backlog #8: minor notes never fail a plan review; show their count.
       if (Array.isArray(rs.review?.notes) && rs.review.notes.length) extras.notes = rs.review.notes.map(String);
       else if (Array.isArray(rs.verdict?.notes) && rs.verdict.notes.length) extras.notes = rs.verdict.notes.map(String);
+      const rawPrev = Array.isArray(rs.review?.previous) ? rs.review.previous
+        : (Array.isArray(rs.verdict?.previous) ? rs.verdict.previous
+          : (Array.isArray(rs.previous) ? rs.previous : null));
+      if (rawPrev) extras.previous = normalizePreviousStatuses(rawPrev);
       if (extras.carriedForwardTasks == null && Array.isArray(rs.carriedForwardTasks)) extras.carriedForwardTasks = rs.carriedForwardTasks.slice();
       if (extras.resolvedModel == null && typeof rs.resolvedModel === "string") extras.resolvedModel = rs.resolvedModel;
       if (extras.reasoning == null && typeof rs.reasoning === "string" && rs.reasoning) extras.reasoning = rs.reasoning;
@@ -250,7 +270,7 @@ export function readRunExtras(dir) {
 // (e.g. `resolvedModel`) silently dropped those extras (backlog #4).
 const RUN_EXTRA_KEYS = [
   "decision", "carriedForwardTasks", "sessionNumber", "resolvedModel", "configuredModel",
-  "modelMismatch", "reasoning", "variant", "snapshotBeforeStartedAt", "snapshotBeforeAt", "snapshotAfterStartedAt", "snapshotAfterAt", "planRevision", "planningStage", "gate", "briefArtifacts", "note", "notes",
+  "modelMismatch", "reasoning", "variant", "snapshotBeforeStartedAt", "snapshotBeforeAt", "snapshotAfterStartedAt", "snapshotAfterAt", "planRevision", "planningStage", "gate", "briefArtifacts", "note", "notes", "previous",
   "policyViolation", "failureClass", "escalated", "interrupted_at", "interruption_reason",
 ];
 export function enrichRun(run) {
@@ -447,7 +467,7 @@ export function phaseTaskRefs(phase) {
 }
 
 export function taskRange(refs) {
-  const list = Array.isArray(refs) ? refs : [];
+  const list = Array.isArray(refs) ? refs.map((r) => stripTaskRoleSuffix(r)) : [];
   if (!list.length) return null;
   if (list.length === 1) return list[0];
   return `${list[0]} > ${list[list.length - 1]}`;
@@ -463,8 +483,9 @@ export function taskRange(refs) {
 // in their recorded order (the recorded string is already in plan order).
 // Only reorder/compress when every named task (both ends of every range) is in allRefs.
 export function normalizeRunTaskRef(ref, allRefs) {
-  const text = String(ref ?? "").trim();
+  let text = String(ref ?? "").trim();
   if (!text) return null;
+  text = stripTaskRoleSuffix(text);
   const all = Array.isArray(allRefs) ? allRefs : [];
   const allSet = new Set(all);
 
@@ -567,7 +588,7 @@ export function normalizeRunTaskRef(ref, allRefs) {
 // (B) non-consecutive list of 3+ tasks -> `<first> … +<N> … <last>`, NOTE `tasks <full list>`
 // (C) `speckit:P<n>:T<ord>:<hash>` -> mapped task ref from phase task list, or `P<n> T<ord>`
 function formatTaskCellAndNote(rawTask, { allRefs = [], phase = null, model = null } = {}) {
-  const text = String(rawTask ?? "").trim();
+  const text = stripTaskRoleSuffix(String(rawTask ?? "").trim());
   if (!text || text === "-") return { task: "-", notePart: null };
 
   if (text.startsWith("cross-phase-file:")) {
@@ -588,6 +609,11 @@ function formatTaskCellAndNote(rawTask, { allRefs = [], phase = null, model = nu
       : (model?.phases || []).find((p) => Number(p?.number) === phaseNumber) ?? null;
     const ref = resolveStableTaskId(text, targetPhase);
     return { task: ref ?? `P${phaseNumber} T${ordinal}`, notePart: null };
+  }
+
+  const reverifyMatch = text.match(/^overlap-reverify-phase-(\d+)$/i);
+  if (reverifyMatch) {
+    return { task: `reverify ph${reverifyMatch[1]}`, notePart: null };
   }
 
   if (text.includes(",")) {
@@ -1401,13 +1427,14 @@ export function buildGateEntries(events) {
     if (!e) continue;
     if (e.type === "gate_start") {
       open = {
-        kind: "gate", phase: e.phase ?? null, status: "running", ok: null, command: e.command ?? null,
+        kind: "gate", phase: e.phase ?? null, label: e.label ?? null, status: "running", ok: null, command: e.command ?? null,
         durationMs: null, reused: e.reused === true, at: e.at ?? null, resultAt: null, pid: e.pid ?? null,
         progress: { total: null, passed: null, failed: null }, startIndex: i, resultIndex: null, attempt: null,
-        counts: null, logFile: extractLogFile(e),
+        counts: null, logFile: extractLogFile(e), commands: e.commands ?? [], results: [], redGate: null,
       };
       list.push(open);
     } else if (e.type === "gate_progress" && open) {
+      if (e.command != null && e.ok != null) open.results.push({command:e.command, ok:e.ok, exitCode:e.exitCode, logFile:e.logFile, tail:e.tail});
       if (e.command != null) open.command = e.command;
       if (e.durationMs != null) open.durationMs = e.durationMs;
       if (e.ok != null) open.ok = e.ok;
@@ -1424,6 +1451,7 @@ export function buildGateEntries(events) {
     } else if (e.type === "gate_result" && open) {
       open.status = "completed";
       open.ok = e.ok === true;
+      if (e.label) open.label = e.label;
       if (e.durationMs != null) open.durationMs = e.durationMs;
       open.resultAt = e.at ?? null;
       open.resultIndex = i;
@@ -1444,7 +1472,17 @@ export function buildGateEntries(events) {
         open.progress.passed = open.counts.files.passed;
         open.progress.failed = open.counts.files.failed;
       }
+      if (e.redGate && typeof e.redGate === "object") open.redGate = e.redGate;
+      if (e.docsOnlySkip === true) open.docsOnlySkip = e.greenRef ?? true;
       open = null;
+    } else if (e.type === "gate_classification") {
+      const target = [...list].reverse().find((g) => g.status === "completed" && g.ok === false && (e.phase == null || g.phase === e.phase))
+        || [...list].reverse().find((g) => g.status === "completed" && g.ok === false);
+      if (target) {
+        target.redGate = { classification: e.classification ?? "BLOCKING", reason: e.reason ?? null };
+        if (!target.commands?.length && Array.isArray(e.commands)) target.commands = e.commands;
+        if (!target.results?.length && Array.isArray(e.results)) target.results = e.results;
+      }
     }
   }
   for (let i = 0; i < list.length; i++) {
@@ -1646,7 +1684,7 @@ export function decodeProgressEntry(raw) {
   const rest = ts ? ts[2] : line;
   if (/^START \|/.test(rest)) {
     const f = fieldMapOf(rest.slice(rest.indexOf("|") + 1));
-    return { at, kind: "START", text: `role=${f.ROLE ?? "-"} · phase=${f.PHASE ?? "-"} · TASK=${f.TASK ?? "-"} · attempt=${f.ATTEMPT ?? "-"} · pid=${f.PID ?? "-"}` };
+    return { at, kind: "START", text: `role=${f.ROLE ?? "-"} · phase=${f.PHASE ?? "-"} · TASK=${stripTaskRoleSuffix(f.TASK) ?? "-"} · attempt=${f.ATTEMPT ?? "-"} · pid=${f.PID ?? "-"}` };
   }
   if (/^FINISHED \|/.test(rest)) return { at, kind: "FINISHED", text: "run finished" };
   if (/^INTERRUPTED \|/.test(rest)) {
@@ -1685,6 +1723,7 @@ export function decodeProgressEntry(raw) {
 // JSON never survive; the newest `limit` (default 10) entries are returned.
 export function decodeLiveProgress({ events = [], progress = [], gateCommand = null, limit = 10 } = {}) {
   const out = [];
+  let gateLabel = null;
   for (const raw of Array.isArray(progress) ? progress : []) {
     const entry = decodeProgressEntry(raw);
     if (entry) out.push(entry);
@@ -1695,242 +1734,42 @@ export function decodeLiveProgress({ events = [], progress = [], gateCommand = n
       const kind = WATCH_EVENT_PROGRESS_KINDS[e.type];
       const text = e.text || e.summary || e.message
         || (kind === "PREP"
-          ? `role=${e.role ?? "-"} · phase=${e.phase ?? "-"} · TASK=${e.taskRef ?? "-"} · attempt=${e.attempt ?? "-"} · pre-run snapshot started`
+          ? `role=${e.role ?? "-"} · phase=${e.phase ?? "-"} · TASK=${stripTaskRoleSuffix(e.taskRef) ?? "-"} · attempt=${e.attempt ?? "-"} · pre-run snapshot started`
           : kind === "START"
-            ? `role=${e.role ?? "-"} · phase=${e.phase ?? "-"} · TASK=${e.taskRef ?? "-"} · attempt=${e.attempt ?? "-"} · pid=${e.pid ?? "-"}`
+            ? `role=${e.role ?? "-"} · phase=${e.phase ?? "-"} · TASK=${stripTaskRoleSuffix(e.taskRef) ?? "-"} · attempt=${e.attempt ?? "-"} · pid=${e.pid ?? "-"}`
             : "provider trouble");
       out.push({ at: e.at ?? null, kind, text });
     } else if (e.type === "gate_start") {
+      gateLabel = e.label ?? null;
       const cmd = e.command || gateCommand;
       const scripts = e.scripts ?? e.scriptCount ?? null;
       const runs = e.runs ?? e.runCount ?? e.total ?? null;
       const scope = scripts != null && runs != null ? ` · ${scripts} scripts in ${runs} runs` : "";
-      out.push({ at: e.at ?? null, kind: "GATE", text: `orchestrator started the full test suite${cmd ? ` · ${cmd}` : ""}${scope}` });
+      const suiteLabel = gateLabel || "full test suite";
+      out.push({ at: e.at ?? null, kind: "GATE", text: `orchestrator started the ${suiteLabel}${cmd ? ` · ${cmd}` : ""}${scope}` });
     } else if (e.type === "gate_progress") {
       const p = e.progress && typeof e.progress === "object" ? e.progress : {};
       const total = e.total ?? p.total;
       const passed = e.passed ?? p.passed;
       const failed = e.failed ?? p.failed ?? 0;
-      const body = total != null && passed != null ? `${passed}/${total} runs · ${failed} failed` : (e.command || gateCommand || "progress");
-      out.push({ at: e.at ?? null, kind: "GATE", text: `full test suite ${body}` });
+      const counts = total != null && passed != null ? `${passed}/${total} runs · ${failed} failed` : null;
+      const body = e.command && e.ok != null
+        ? [gateCommandLines([e.command], [e])[0], counts].filter(Boolean).join(" · ")
+        : counts || e.command || gateCommand || "progress";
+      out.push({ at: e.at ?? null, kind: "GATE", text: `${gateLabel || "full test suite"} ${body}` });
     } else if (e.type === "gate_result") {
-      out.push({ at: e.at ?? null, kind: "GATE", text: e.ok === false ? "full test suite failed" : "full test suite passed" });
+      const suiteLabel = e.label || gateLabel || "full test suite";
+      gateLabel = null;
+      const summary = e.results?.length ? gateCommandLines(e.commands, e.results).join(" · ") : e.ok === false ? `${suiteLabel} failed` : `${suiteLabel} passed`;
+      out.push({ at: e.at ?? null, kind: "GATE", text: e.results?.length && (e.label || suiteLabel === "final gate") ? `${suiteLabel} · ${summary}` : summary });
+    } else if (e.type === "gate_classification") {
+      out.push({ at: e.at ?? null, kind: "GATE", text: formatRedGateReportLine({ classification: e.classification, reason: e.reason, commands: e.commands, results: e.results }) });
+    } else if (e.type === "precheck") {
+      out.push({ at: e.at ?? null, kind: "PRECHECK", text: e.ok === false ? `PRECHECK fail${e.command ? ` · ${e.command}` : ""}` : "PRECHECK pass" });
     }
   }
   out.sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
   return out.slice(-limit);
-}
-
-// Parse the live progress of the gate from the tail of its test log (backlog
-// #35h). A gate can run the whole suite as one command, so `gate_progress`
-// events never arrive mid-run; the log prints one line per test file with the
-// running position (`PASS … file.mjs [73/365]`, `TEST FAILED: … [n/total]`).
-// The LAST bracket wins (some PASS lines carry two), and failures are the
-// distinct `TEST FAILED` files still visible in the tail. Returns null when no
-// progress line is present so the event-based figure can stay in charge.
-export function parseGateLogProgress(text) {
-  let position = null;
-  let total = null;
-  const failed = new Set();
-  for (const raw of String(text ?? "").split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line) continue;
-    const brackets = [...line.matchAll(/\[(\d+)\/(\d+)\]/g)];
-    if (brackets.length) {
-      const last = brackets[brackets.length - 1];
-      position = Number(last[1]);
-      total = Number(last[2]);
-    }
-    const fail = line.match(/^TEST FAILED:?\s*(.+?)(?:\s+\[.*\]|\s*$)/);
-    if (fail) failed.add(fail[1].trim());
-  }
-  if (!Number.isFinite(position) || !Number.isFinite(total) || total <= 0) return null;
-  const failedCount = failed.size;
-  const passed = Math.max(0, Math.min(position, total) - failedCount);
-  return { position, total, passed, failed: failedCount };
-}
-
-function stripAnsi(text) {
-  return String(text ?? "")
-    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
-}
-
-// Parse live vitest / jest test files progress (backlog #9). Strips ANSI codes
-// and counts top-level file lines only (ignoring deeper-indented per-test lines).
-// Returns null when no file line and no summary is present.
-export function parseVitestGateLog(text) {
-  if (text == null) return null;
-  const clean = stripAnsi(text);
-  let passed = 0;
-  let failed = 0;
-  let skipped = 0;
-  let lastFile = null;
-  let lastMark = null;
-  let lastTests = null;
-  const failedFiles = [];
-  const seenFiles = new Set();
-  let filesSummary = null;
-  let testsSummary = null;
-  let stopCounting = false;
-
-  for (const raw of clean.split(/\r?\n/)) {
-    if (!raw.trim()) continue;
-
-    const filesMatch = raw.match(/^\s*Test Files\s+(.+)$/i);
-    if (filesMatch) {
-      const rest = filesMatch[1];
-      const p = rest.match(/(\d+)\s+passed/i);
-      const f = rest.match(/(\d+)\s+failed/i);
-      const s = rest.match(/(\d+)\s+skipped/i);
-      const t = rest.match(/\((\d+)\)/) || rest.match(/(\d+)\s+total/i);
-      const pCount = p ? Number(p[1]) : 0;
-      const fCount = f ? Number(f[1]) : 0;
-      const sCount = s ? Number(s[1]) : 0;
-      const total = t ? Number(t[1]) : (pCount + fCount + sCount);
-      filesSummary = { passed: pCount, failed: fCount, skipped: sCount, total };
-      continue;
-    }
-
-    const testsMatch = raw.match(/^\s*Tests\s+(.+)$/i);
-    if (testsMatch) {
-      const rest = testsMatch[1];
-      const p = rest.match(/(\d+)\s+passed/i);
-      const f = rest.match(/(\d+)\s+failed/i);
-      const s = rest.match(/(\d+)\s+skipped/i);
-      const t = rest.match(/\((\d+)\)/) || rest.match(/(\d+)\s+total/i);
-      const pCount = p ? Number(p[1]) : 0;
-      const fCount = f ? Number(f[1]) : 0;
-      const sCount = s ? Number(s[1]) : 0;
-      const total = t ? Number(t[1]) : (pCount + fCount + sCount);
-      testsSummary = { passed: pCount, failed: fCount, skipped: sCount, total };
-      continue;
-    }
-
-    // Stop counting file lines after a `Failed Tests` separator line
-    if (/Failed Tests/i.test(raw)) {
-      stopCounting = true;
-      continue;
-    }
-    if (stopCounting) continue;
-
-    // Ignore deeper-indented per-test lines (2 or more spaces, or tab)
-    if (/^[ ]{2,}|\t/.test(raw)) continue;
-
-    // Vitest top-level line: symbol then optional project label then path then `(N test...` group
-    // e.g. ` ✓ path (21 tests) 2733ms`, ` ✓ jsdom path (21 tests) 3901ms`, ` ✓ |jsdom| path (21 tests) 3901ms`,
-    // ` ❯ path (3 tests | 3 failed) 56ms`, ` ↓ path (2 tests | 2 skipped)`
-    const vitestMatch = raw.match(/^[ ]?([✓✔×✕✗❯↓])\s+(?:\|([^|]+)\|\s+|(\S+)\s+)?(\S+)\s+\((\d+)\s+test/i);
-    if (vitestMatch) {
-      const symbol = vitestMatch[1];
-      const project = (vitestMatch[2] || vitestMatch[3] || "").trim() || null;
-      const file = vitestMatch[4];
-      const testCount = Number(vitestMatch[5]);
-
-      const fileKey = project ? `${project}:${file}` : file;
-      if (seenFiles.has(fileKey)) continue;
-      seenFiles.add(fileKey);
-
-      lastFile = file;
-      lastTests = testCount;
-
-      if (symbol === "✓" || symbol === "✔") {
-        passed++;
-        lastMark = "✓";
-      } else if (symbol === "↓") {
-        skipped++;
-        lastMark = "↓";
-      } else {
-        failed++;
-        lastMark = "×";
-        failedFiles.push(file);
-      }
-      continue;
-    }
-
-    // Vitest ` FAIL  path > test name` lines are per-test failure details, not jest file lines: ignore them.
-    if (raw.includes(" > ")) continue;
-
-    // Jest top-level line: 0 or 1 leading space then PASS/FAIL (no ` > `)
-    const jestMatch = raw.match(/^[ ]?(PASS|FAIL)\s+(\S+)(.*)$/);
-    if (jestMatch) {
-      const verdict = jestMatch[1];
-      const file = jestMatch[2];
-      const rest = jestMatch[3] || "";
-      const testMatch = rest.match(/\((\d+)\s+test/i);
-      const testCount = testMatch ? Number(testMatch[1]) : null;
-
-      if (seenFiles.has(file)) continue;
-      seenFiles.add(file);
-
-      lastFile = file;
-      lastTests = testCount;
-
-      if (verdict === "PASS") {
-        passed++;
-        lastMark = "PASS";
-      } else {
-        failed++;
-        lastMark = "FAIL";
-        failedFiles.push(file);
-      }
-      continue;
-    }
-  }
-
-  const done = passed + failed + skipped;
-  const summary = (filesSummary || testsSummary)
-    ? {
-        files: filesSummary || { passed, failed, skipped, total: done },
-        tests: testsSummary || { passed: 0, failed: 0, skipped: 0, total: 0 },
-      }
-    : null;
-
-  if (done === 0 && !summary) return null;
-
-  return {
-    done,
-    passed,
-    failed,
-    skipped,
-    lastFile,
-    lastMark,
-    lastTests,
-    failedFiles,
-    summary,
-  };
-}
-
-// Normalize a parsed vitest/jest summary or test-all progress into a counts
-// object for a finished gate. Returns null when no counts can be derived.
-export function parseGateCountsFromLog(text) {
-  const vitest = parseVitestGateLog(text);
-  if (vitest && vitest.summary) {
-    const files = vitest.summary.files;
-    const tests = vitest.summary.tests;
-    const normFile = {
-      passed: Number(files.passed) || 0,
-      failed: Number(files.failed) || 0,
-      skipped: Number(files.skipped) || 0,
-      total: Number(files.total) || (Number(files.passed) || 0) + (Number(files.failed) || 0) + (Number(files.skipped) || 0),
-    };
-    const normTest = {
-      passed: Number(tests.passed) || 0,
-      failed: Number(tests.failed) || 0,
-      skipped: Number(tests.skipped) || 0,
-      total: Number(tests.total) || (Number(tests.passed) || 0) + (Number(tests.failed) || 0) + (Number(tests.skipped) || 0),
-    };
-    return { style: "vitest", files: normFile, tests: normTest };
-  }
-  const progress = parseGateLogProgress(text);
-  if (progress) {
-    return {
-      style: "test-all",
-      files: { passed: progress.passed || 0, failed: progress.failed || 0, skipped: 0, total: progress.total || 0 },
-      tests: null,
-    };
-  }
-  return null;
 }
 
 // The single live CURRENT RUN (watcher.md): the open orchestrator gate wins
@@ -2600,6 +2439,7 @@ export function buildReportModel({ state = null, runs = [], events = [], phases 
     primaryModelFallbacks: primaryModelFallbackEntries(state),
     // Backlog #4 / #12: minor notes preserved from the PASSing plan-review round.
     planPassNotes: planPassNoteEntries(state),
+    acceptedOfflineLimitFindings: collectAcceptedOfflineLimitFindings(state, enrichedRuns),
     operatorDecisions: Array.isArray(state?.operatorDecisions) ? state.operatorDecisions : [],
     manualTasks: Array.isArray(state?.manualTasks) ? state.manualTasks : [],
     rateLimitWait: state?.rateLimitWait ?? null,
@@ -2936,10 +2776,19 @@ export function planningNote(run, model) {
 // The single table column order shared by planning, implementation and final
 // review (watcher.md Table columns): ROLE MODEL TASK STATUS TURNS CONTEXT TOKENS
 // DURATION STARTED NOTE.
-const TASK_CELL_MAX = 32;
+const TASK_CELL_MAX = 18;
 function capTaskCell(value) {
   const text = String(value ?? "-");
   return text.length > TASK_CELL_MAX ? `${text.slice(0, TASK_CELL_MAX - 1)}…` : text;
+}
+function applyTaskCap(task, note = "") {
+  const raw = String(task ?? "-");
+  if (raw.length <= TASK_CELL_MAX) return { task: raw, note };
+  const fullPrefix = `task: ${raw}`;
+  return {
+    task: capTaskCell(raw),
+    note: note ? `${fullPrefix} · ${note}` : fullPrefix,
+  };
 }
 
 const TABLE_COLUMNS = [
@@ -2976,9 +2825,7 @@ function reportColumnWidths(rows) {
     ...rows.map((row) => String(c.cell(row) ?? "").length),
   ));
   widths[0] = Math.max(widths[0], longestRunName());
-  if (rows.some((r) => PLANNING_ROLES.has(roleOf(r)))) {
-    widths[2] = Math.max(widths[2], "spec/plan/tasks".length);
-  }
+  widths[2] = TASK_CELL_MAX;
   widths[3] = Math.max(widths[3], ...REPORT_STATUS_WORDS.map((word) => word.length));
   return widths;
 }
@@ -2993,7 +2840,7 @@ function renderRows(rows, { indent = "    ", widths: sharedWidths = null, collec
   const cells = rows.map((row) => TABLE_COLUMNS.map((c) => String(c.cell(row) ?? "")));
   const widths = Array.isArray(sharedWidths) && sharedWidths.length === TABLE_COLUMNS.length
     ? sharedWidths
-    : TABLE_COLUMNS.map((c, i) => Math.max(c.header.length, ...cells.map((row) => row[i].length)));
+    : TABLE_COLUMNS.map((c, i) => (i === 2 ? TASK_CELL_MAX : Math.max(c.header.length, ...cells.map((row) => row[i].length))));
   const join = (row) => row.map((cell, i) => (i === TABLE_COLUMNS.length - 1 ? cell : cell.padEnd(widths[i]))).join("  ");
   const lines = [`${pad}${join(TABLE_COLUMNS.map((c) => c.header))}`];
   rows.forEach((row, i) => {
@@ -3120,11 +2967,12 @@ function planningTaskLabel(run, model = null) {
 // A planning run as a shared-table row: standalone keeps `plan/tasks`, while
 // SpecKit/GSD rows show the stage the run actually worked on.
 function planningRow(run, model, tracker = null) {
+  const capped = applyTaskCap(planningTaskLabel(run, model), planningNote(run, model));
   return {
     running: isRunning(run),
     role: roleCell(run),
     model: run?.displayModel ?? modelDisplay(run),
-    task: planningTaskLabel(run, model),
+    task: capped.task,
     status: runStatusCell(run),
     duration: durationCell(run, model?.now ?? null),
     snapshot: snapshotCell(run),
@@ -3133,7 +2981,7 @@ function planningRow(run, model, tracker = null) {
     context: contextCell(run),
     turns: turnsCell(run),
     started: startedCell(run, tracker, model?.missionStartedAt),
-    note: planningNote(run, model),
+    note: capped.note,
   };
 }
 
@@ -3889,6 +3737,10 @@ export function implementationNote(run, model, noteHint = null) {
   }
   const notesCount = Array.isArray(run?.notes) ? run.notes.length : 0;
   if (notesCount > 0) parts.push(`notes: ${notesCount} minor`);
+  const acceptedOfflineCount = Array.isArray(run?.previous)
+    ? normalizePreviousStatuses(run.previous).filter((p) => p.status === "accepted_offline_limit").length
+    : 0;
+  if (acceptedOfflineCount > 0) parts.push(`${acceptedOfflineCount} accepted (offline limit)`);
   const noteText = typeof run?.note === "string" ? run.note.trim() : (typeof run?.error === "string" ? run.error.trim() : (typeof run?.failure_reason === "string" ? run.failure_reason.trim() : ""));
   const label = run?.providerTrouble ?? null;
   if (noteText) {
@@ -3929,10 +3781,11 @@ export function implementationNote(run, model, noteHint = null) {
 // display ref (final review uses the mission-wide task range).
 function implementationRow(run, model, { task = undefined, noteHint = null, extraNote = null, tracker = null } = {}) {
   const baseNote = implementationNote(run, model, noteHint);
-  const note = [baseNote, extraNote].filter(Boolean).join(" · ");
+  const usualNote = [baseNote, extraNote].filter(Boolean).join(" · ");
+  const capped = applyTaskCap(task !== undefined ? task : (runRef(run) ?? "-"), usualNote);
   return {
     running: String(run?.status || "") === "running",
-    task: task !== undefined ? task : (runRef(run) ?? "-"),
+    task: capped.task,
     role: roleCell(run),
     model: run?.displayModel ?? modelDisplay(run),
     status: runStatusCell(run),
@@ -3943,7 +3796,7 @@ function implementationRow(run, model, { task = undefined, noteHint = null, extr
     context: contextCell(run),
     turns: turnsCell(run),
     started: startedCell(run, tracker, model?.missionStartedAt),
-    note,
+    note: capped.note,
   };
 }
 
@@ -3967,6 +3820,7 @@ export function gateRow(gate, model, task, tracker = null) {
   const running = gate.status === "running";
   const p = gate.progress || {};
   const cmd = gate.command ? ` (${gate.command})` : "";
+  const suiteLabel = gate.label || "full test suite";
   let note;
   if (gate.status === "completed") {
     const counts = gateCountsOf(gate);
@@ -3976,9 +3830,9 @@ export function gateRow(gate, model, task, tracker = null) {
       const f = counts.files;
       if (gate.ok === false) {
         const fileWord = (f.failed === 1) ? "file" : "files";
-        note = `full test suite${cmd} · ${t.failed} failed / ${t.total} tests (${f.failed} ${fileWord} failed)`;
+        note = `${suiteLabel}${cmd} · ${t.failed} failed / ${t.total} tests (${f.failed} ${fileWord} failed)`;
       } else {
-        note = `full test suite${cmd} · ${t.passed}/${t.total} tests passed (${f.passed}/${f.total} files, ${t.skipped} skipped)`;
+        note = `${suiteLabel}${cmd} · ${t.passed}/${t.total} tests passed (${f.passed}/${f.total} files, ${t.skipped} skipped)`;
       }
     } else if (counts && (counts.files || counts.total != null)) {
       const f = counts.files || {};
@@ -3986,51 +3840,63 @@ export function gateRow(gate, model, task, tracker = null) {
       const total = (f.total != null ? f.total : counts.total) ?? "-";
       const failed = (f.failed != null ? f.failed : counts.failed) ?? "?";
       if (gate.ok === false) {
-        note = `full test suite${cmd} · ${passed}/${total} runs · ${failed} failed`;
+        note = `${suiteLabel}${cmd} · ${passed}/${total} runs · ${failed} failed`;
         if (gate.failingFile) note += ` · ${gate.failingFile}`;
       } else {
-        note = `full test suite${cmd} · ${passed}/${total} runs passed`;
+        note = `${suiteLabel}${cmd} · ${passed}/${total} runs passed`;
       }
     } else if (p.total != null || p.passed != null) {
       // legacy progress without counts style: keep runs wording
       const passed = p.passed ?? "-";
       const total = p.total ?? "-";
       if (gate.ok === false) {
-        note = `full test suite${cmd} · ${passed}/${total} runs · ${p.failed ?? "?"} failed`;
+        note = `${suiteLabel}${cmd} · ${passed}/${total} runs · ${p.failed ?? "?"} failed`;
         if (gate.failingFile) note += ` · ${gate.failingFile}`;
       } else {
-        note = `full test suite${cmd} · ${passed}/${total} runs passed`;
+        note = `${suiteLabel}${cmd} · ${passed}/${total} runs passed`;
       }
     } else {
       // no counts available: omit counts entirely (never -/-)
-      note = `full test suite${cmd}`;
+      note = `${suiteLabel}${cmd}`;
     }
   } else if (running) {
     note = p.total != null
-      ? `full test suite${cmd} · ${p.passed ?? 0}/${p.total} runs · running`
-      : `full test suite${cmd} · running`;
+      ? `${suiteLabel}${cmd} · ${p.passed ?? 0}/${p.total} runs · running`
+      : `${suiteLabel}${cmd} · running`;
   } else if (gate.status === "interrupted") {
     note = p.total != null
-      ? `full test suite${cmd} · ${p.passed ?? 0}/${p.total} runs · interrupted`
-      : `full test suite${cmd} · interrupted`;
+      ? `${suiteLabel}${cmd} · ${p.passed ?? 0}/${p.total} runs · interrupted`
+      : `${suiteLabel}${cmd} · interrupted`;
   } else {
-    note = `full test suite${cmd} · runs before verify`;
+    note = `${suiteLabel}${cmd} · runs before verify`;
+  }
+  if (gate.results?.length && (gate.commands?.length || gate.results.some(r => r.logFile || r.tail || r.exitCode != null))) {
+    const cmdText = gateCommandLines(gate.commands, gate.results).join(" · ");
+    note = gate.label ? `${gate.label} · ${cmdText}` : cmdText;
+  }
+  if (gate.docsOnlySkip) note = `${DOCS_ONLY_SKIP_NOTE} (green ref ${gate.docsOnlySkip}) · ${note}`;
+  if (gate.ok === false && gate.redGate?.classification) {
+    const header = gate.redGate.classification === "ISOLATED"
+      ? "GATE FAIL — verification continued (isolated)"
+      : `GATE FAIL — verification skipped (blocking: ${gate.redGate.reason || "unknown"})`;
+    note = note ? `${header} · ${note}` : header;
   }
   let duration = gate.durationMs != null ? formatClock(gate.durationMs) : "-";
   if (running && model?.now && gate.at) {
     const live = durationCell({ status: "running", started_at: gate.at }, model.now);
     if (live !== "-") duration = live;
   }
+  const capped = applyTaskCap(task ?? "-", note);
   return {
     running,
-    task: task ?? "-",
+    task: capped.task,
     role: "GATE (orchestrator)",
     model: "-",
     status: gateStatusText(gate),
     duration,
     snapshot: "-", price: "-", tokens: "-", context: "-", turns: "-",
     started: startedCell(gate.at ? gate.at : (gate.resultAt ? gate.resultAt : null), tracker, model?.missionStartedAt),
-    note,
+    note: capped.note,
   };
 }
 
@@ -4348,9 +4214,10 @@ export function renderFinalReviewStage(model, { widths = null, collectRows = nul
   const runs = fr.runs || [];
   // workflow.final_review=false: state carries the marker and there are no runs.
   if (fr.status === "skipped") return "=== FINAL REVIEW STAGE ===  – SKIPPED (workflow.final_review=false)";
+  const finalGates = (model?.gates || []).filter((g) => g.phase == null);
   // Rule 7 (backlog #7): the final-review section does not exist until the
   // stage starts - no `○ NOT STARTED` placeholder while implementation runs.
-  if (fr.status === "not_started" && !runs.length) return "";
+  if (fr.status === "not_started" && !runs.length && !finalGates.length) return "";
 
   const fixRoundsUsed = (fr.rounds || []).filter((r) => (r.runs || []).some((x) => IMPLEMENTATION_ROLES.has(roleOf(x)))).length;
   let head;
@@ -4384,7 +4251,13 @@ export function renderFinalReviewStage(model, { widths = null, collectRows = nul
 
   const range = missionTaskRange(model);
   const allRefs = missionTaskRefs(model);
-  const finalGates = (model?.gates || []).filter((g) => g.phase == null);
+  const hasImplRounds = (fr.rounds || []).some((r) => (r.runs || []).some((x) => IMPLEMENTATION_ROLES.has(roleOf(x))));
+  const preReviewFinalGates = hasImplRounds
+    ? finalGates.filter((g) => g.label === "final gate")
+    : finalGates;
+  const fixRoundFinalGates = hasImplRounds
+    ? finalGates.filter((g) => g.label !== "final gate")
+    : [];
   const scopeOf = (run) => {
     const ref = runRef(run);
     if (!ref || ref.startsWith("final-review-") || ref.startsWith("final-fix-")) {
@@ -4397,6 +4270,10 @@ export function renderFinalReviewStage(model, { widths = null, collectRows = nul
   };
   const roundApproved = (round) => (round.runs || []).some((r) => REVIEW_ROLES.has(roleOf(r)) && isDecision(r, "PASS"));
   const out = [head];
+  if (preReviewFinalGates.length) {
+    out.push("  Final gate");
+    out.push(...renderRows(preReviewFinalGates.map((g) => gateRow(g, model, range ?? "-", dayTracker)), { widths, collectRows }));
+  }
   let fix = 0;
   (fr.rounds || []).forEach((round, roundIndex) => {
     const reviewers = (round.runs || []).filter((r) => REVIEW_ROLES.has(roleOf(r)));
@@ -4422,7 +4299,7 @@ export function renderFinalReviewStage(model, { widths = null, collectRows = nul
           const scoped = scopeOf(r);
           return { ts: Date.parse(r.started_at ?? r.startedAt) || 0, seq: 0, run: r, task: scoped.task, extraNote: scoped.notePart };
         }),
-        ...finalGates.map((g) => ({ ts: Date.parse(g.at ?? g.resultAt) || 0, seq: 1, gate: g, task: range ?? "-", extraNote: null })),
+        ...fixRoundFinalGates.map((g) => ({ ts: Date.parse(g.at ?? g.resultAt) || 0, seq: 1, gate: g, task: range ?? "-", extraNote: null })),
       ];
       entries.sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq));
       for (const e of entries) {
@@ -4575,7 +4452,7 @@ export function renderCurrentRun(model) {
   out.push(currentRunLabel("run") + (current.dirName ?? current.id ?? "-"));
   const roleParts = [];
   if (current.role) roleParts.push(current.role);
-  if (current.taskRef) roleParts.push(`task ${current.taskRef}`);
+  if (current.taskRef) roleParts.push(`task ${stripTaskRoleSuffix(current.taskRef)}`);
   if (current.model && current.model !== "-") roleParts.push(`model ${current.model}`);
   if (current.model && current.model !== "-") {
     if (current.reasoning) roleParts.push(`reasoning ${current.reasoning}`);
@@ -4665,6 +4542,57 @@ export function renderOperatorDecisions(model) {
   ].join("\n");
 }
 
+function collectAcceptedOfflineLimitFindings(state, runs = []) {
+  const seen = new Set();
+  const out = [];
+  const add = (finding, scope = null) => {
+    const text = String(finding ?? "").replace(/\s+/g, " ").trim();
+    if (!text) return;
+    const key = text.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ finding: text, ...(scope ? { scope } : {}) });
+  };
+  const fromState = Array.isArray(state?.acceptedOfflineLimitFindings) ? state.acceptedOfflineLimitFindings : [];
+  for (const item of fromState) {
+    if (item && typeof item === "object") add(item.finding, item.scope || item.role || null);
+    else if (typeof item === "string") add(item);
+  }
+  for (const histKey of ["codeReviewHistory", "verifierHistory"]) {
+    const hist = state?.[histKey];
+    if (!hist || typeof hist !== "object") continue;
+    for (const [scope, rounds] of Object.entries(hist)) {
+      if (!Array.isArray(rounds)) continue;
+      for (const round of rounds) {
+        for (const p of normalizePreviousStatuses(round?.previous)) {
+          if (p.status === "accepted_offline_limit") add(p.finding, scope);
+        }
+      }
+    }
+  }
+  for (const run of Array.isArray(runs) ? runs : []) {
+    const scope = run?.task || run?.dirName || run?.id || null;
+    for (const p of normalizePreviousStatuses(run?.previous)) {
+      if (p.status === "accepted_offline_limit") add(p.finding, scope);
+    }
+  }
+  return out;
+}
+
+export function renderAcceptedOfflineLimit(model) {
+  const list = Array.isArray(model?.acceptedOfflineLimitFindings)
+    ? model.acceptedOfflineLimitFindings
+    : collectAcceptedOfflineLimitFindings(model?.state, model?.runs);
+  if (!list.length) return "";
+  return [
+    "=== Findings accepted (offline limit) ===",
+    ...list.map((item) => {
+      const prefix = item.scope ? `[${item.scope}] ` : "";
+      return `- ${prefix}${item.finding} — accepted (offline limit)`;
+    }),
+  ].join("\n");
+}
+
 // Backlog #3: manual tasks skipped for the operator.
 export function renderManualTasks(model) {
   const list = Array.isArray(model?.manualTasks) ? model.manualTasks.filter((t) => t && typeof t.text === "string" && t.text.trim()) : [];
@@ -4711,5 +4639,7 @@ export function renderReport(model, { stamp = null } = {}) {
   if (decisions) sections.push("", decisions);
   const manual = renderManualTasks(model);
   if (manual) sections.push("", manual);
+  const acceptedOffline = renderAcceptedOfflineLimit(model);
+  if (acceptedOffline) sections.push("", acceptedOffline);
   return sections.join("\n");
 }

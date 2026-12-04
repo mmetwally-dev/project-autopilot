@@ -105,7 +105,7 @@ const roleConfig = {...P, fallbacks: [F1, F2]};
   const runRelay = src.slice(src.indexOf("async function runRelay("), src.indexOf("function guardedShell("));
   assert.ok(runRelay.includes("skipExhaustedRoleModel({role:roleName"), "runRelay must use the pre-run skip helper");
   assert.ok(runRelay.includes("isExhausted(s.exhaustedModels,effective"), "pre-run skip must check the effective model");
-  assert.ok(runRelay.includes("skipExhaustedRoleModel") && runRelay.includes("skipped, exhausted by"),
+  assert.ok(runRelay.includes("skipExhaustedRoleModel") && runRelay.includes("formatExhaustedSkipLog"),
     "the skip must be logged in the ap log");
   assert.ok(runRelay.includes("markExhausted(s.exhaustedModels,from,roleName"), "RATE_LIMITED runs must be recorded mission-wide");
   assert.ok(runRelay.includes("exhausted:s.exhaustedModels") && runRelay.includes("policy:c.policy"),

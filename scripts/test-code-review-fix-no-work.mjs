@@ -155,10 +155,10 @@ check("rereview fake: no stamps + empty chunks yields no section",
       const verifierIdx = autoSrc.indexOf('if(stage==="verifier"){', rereviewIdx);
       if (rereviewIdx === -1 || verifierIdx === -1) return false;
       const handoffSlice = autoSrc.slice(rereviewIdx, verifierIdx);
-      // Backlog #4 keeps the app server up for the verifier: the call gained
-      // a keepForVerifier option, so match the call, not the old exact text.
-      const gatesAfter = /g=await gates\(c,s(?:,\s*\{[^}]*\})?\)/.test(autoSrc.slice(verifierIdx));
-      return !handoffSlice.includes("gates(c,s)") && gatesAfter
+      // Backlog #4 keeps the app server up for the verifier, and docskip wraps
+      // gates() in gatesSkippingDocsOnly(...), so match either call form.
+      const gatesAfter = /g=await (?:gates\(c,s(?:,\s*\{[^}]*\})?\)|gatesSkippingDocsOnly\(c,s,)/.test(autoSrc.slice(verifierIdx));
+      return !handoffSlice.includes("gates(c,s)") && !handoffSlice.includes("gatesSkippingDocsOnly(c,s") && gatesAfter
         && autoSrc.includes("// Only after Code Review PASS: run configured gates and the Verifier.");
     })(), null);
   check("pin: standalone pass imports the answer renderer",

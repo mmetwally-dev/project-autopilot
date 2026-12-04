@@ -227,29 +227,38 @@ check("length: bound is 500", ROLE_PROGRESS_COMMAND_MAX_CHARS === 500);
   // Site 1: standalone denylist gate hoists the shared entries const.
   check("wiring site 1 (standalone): shared entries hoisted into one const",
     src.includes("const standaloneVerifyEntries=standaloneTaskVerifyEntries(tasksFile)"));
+  const standaloneGate = sliceBetween("const standaloneVerifyEntries=standaloneTaskVerifyEntries(tasksFile)", "if(denied.length)");
   check("wiring site 1 (standalone): denylist and length findings merged",
-    src.includes("verifyLengthFindings(standaloneVerifyEntries)")
-    && src.includes("verifyShardFindings(standaloneVerifyEntries)")
-    && src.includes('[...verifyDenylistFindings(standaloneVerifyEntries,effectiveVerifyDenylist(c)),...verifyLengthFindings(standaloneVerifyEntries),...verifyShardFindings(standaloneVerifyEntries),...phaseTaskCountFindings(standaloneTasksText, resolveMaxPhaseTasks(c.policy)),...unrecognizedAnnotationFindings(standaloneTasksText),...(specOn?specCoverageFindings(fs.existsSync(specFile)?fs.readFileSync(specFile,"utf8"):"",standaloneTasksText):[])]'));
+    standaloneGate.includes("verifyDenylistFindings(standaloneVerifyEntries,effectiveVerifyDenylist(c))")
+    && standaloneGate.includes("verifyLengthFindings(standaloneVerifyEntries)")
+    && standaloneGate.includes("verifyShardFindings(standaloneVerifyEntries)")
+    && standaloneGate.includes("phaseTaskCountFindings(standaloneTasksText, resolveMaxPhaseTasks(c.policy))")
+    && standaloneGate.includes("unrecognizedAnnotationFindings(standaloneTasksText)"));
   // Site 2: SpecKit initial tasks gate merges on tasksMdText.
+  const speckitInitialGate = sliceBetween('let tasksMdText="";', "if(denied.length)");
   check("wiring site 2 (speckit initial): length findings merged on tasksMdText",
-    src.includes("[...speckitTaskDenylistFindings(tasksMdText,effectiveVerifyDenylist(c)),...speckitTaskVerifyLengthFindings(tasksMdText),...speckitTaskVerifyShardFindings(tasksMdText)]"));
+    speckitInitialGate.includes("speckitTaskDenylistFindings(tasksMdText,effectiveVerifyDenylist(c))")
+    && speckitInitialGate.includes("speckitTaskVerifyLengthFindings(tasksMdText)")
+    && speckitInitialGate.includes("speckitTaskVerifyShardFindings(tasksMdText)"));
   // Site 3: SpecKit post-revision retry gate merges on revisedText.
+  const speckitRetryGate = sliceBetween("async function runGateReReview(findings){", "if(stillDenied.length)");
   check("wiring site 3 (speckit retry): length findings merged on revisedText",
-    src.includes("[...speckitTaskDenylistFindings(revisedText,effectiveVerifyDenylist(c)),...speckitTaskVerifyLengthFindings(revisedText),...speckitTaskVerifyShardFindings(revisedText)]"));
+    speckitRetryGate.includes("speckitTaskDenylistFindings(revisedText,effectiveVerifyDenylist(c))")
+    && speckitRetryGate.includes("speckitTaskVerifyLengthFindings(revisedText)")
+    && speckitRetryGate.includes("speckitTaskVerifyShardFindings(revisedText)"));
   // Negative controls: dropping the merge at any one site fails that site's pin.
   check("wiring: fails when the standalone merge is dropped",
-    !withoutNeedle(src, "verifyLengthFindings(standaloneVerifyEntries)").includes("[...verifyDenylistFindings(standaloneVerifyEntries,effectiveVerifyDenylist(c)),...verifyLengthFindings(standaloneVerifyEntries),...verifyShardFindings(standaloneVerifyEntries),...phaseTaskCountFindings(standaloneTasksText, resolveMaxPhaseTasks(c.policy)),...unrecognizedAnnotationFindings(standaloneTasksText)]"));
+    !withoutNeedle(standaloneGate, "verifyLengthFindings(standaloneVerifyEntries)").includes("verifyLengthFindings(standaloneVerifyEntries)"));
   check("wiring: fails when the standalone shard merge is dropped",
-    !withoutNeedle(src, "verifyShardFindings(standaloneVerifyEntries)").includes("[...verifyDenylistFindings(standaloneVerifyEntries,effectiveVerifyDenylist(c)),...verifyLengthFindings(standaloneVerifyEntries),...verifyShardFindings(standaloneVerifyEntries),...phaseTaskCountFindings(standaloneTasksText, resolveMaxPhaseTasks(c.policy)),...unrecognizedAnnotationFindings(standaloneTasksText)]"));
+    !withoutNeedle(standaloneGate, "verifyShardFindings(standaloneVerifyEntries)").includes("verifyShardFindings(standaloneVerifyEntries)"));
   check("wiring: fails when the speckit initial merge is dropped",
-    !withoutNeedle(src, "speckitTaskVerifyLengthFindings(tasksMdText)").includes("speckitTaskVerifyLengthFindings(tasksMdText)"));
+    !withoutNeedle(speckitInitialGate, "speckitTaskVerifyLengthFindings(tasksMdText)").includes("speckitTaskVerifyLengthFindings(tasksMdText)"));
   check("wiring: fails when the speckit retry merge is dropped",
-    !withoutNeedle(src, "speckitTaskVerifyLengthFindings(revisedText)").includes("speckitTaskVerifyLengthFindings(revisedText)"));
+    !withoutNeedle(speckitRetryGate, "speckitTaskVerifyLengthFindings(revisedText)").includes("speckitTaskVerifyLengthFindings(revisedText)"));
   // GSD gate is out of scope: it keeps the denylist-only check.
-  const gsdGate = sliceBetween("const gsdDenied=verifyDenylistFindings", 'if(gsdDenied.length)');
+  const gsdGate = sliceBetween("const gsdDenied=", 'if(gsdDenied.length)');
   check("wiring: GSD gate keeps the denylist-only check",
-    gsdGate.includes("const gsdDenied=verifyDenylistFindings(gsdEntries,effectiveVerifyDenylist(c))")
+    gsdGate.includes("verifyDenylistFindings(gsdEntries,effectiveVerifyDenylist(c))")
     && !gsdGate.includes("verifyLengthFindings") && !gsdGate.includes("VerifyLengthFindings"));
 }
 
@@ -266,7 +275,7 @@ check("length: bound is 500", ROLE_PROGRESS_COMMAND_MAX_CHARS === 500);
   check("annotation: recognised capability -> no finding", ann("commands.execute").length === 0);
   check("annotation: unrecognised token -> one finding", ann("read").length === 1 && ann("read")[0].location === "TASKS.md 1.1");
   check("annotation: none -> no finding", unrecognizedAnnotationFindings("- [ ] **1.1** x").length === 0);
-  const wired = sliceBetween("const denied=[", "if(denied.length)");
+  const wired = sliceBetween("const denied=mergeTaskFindings([", "if(denied.length)");
   check("wiring: standalone denied array includes phaseTaskCountFindings and unrecognizedAnnotationFindings",
     wired.includes("phaseTaskCountFindings(") && wired.includes("unrecognizedAnnotationFindings("));
   check("wiring: standalone reviewPrompt FAILs phases over the task cap",

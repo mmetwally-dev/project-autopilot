@@ -309,12 +309,14 @@ function tasksText(repo) {
   } finally { cleanup(repo, binDir); }
 }
 
-// ── Case 6b: gate functional FAIL runs Implementer, Reviewer, Verifier ──
-// The gate writes a Git-visible file (outside .autopilot/, which scoped
-// deltas exclude) on its passing attempt: without the post-gate deltaDigest
-// refresh in autopilot.mjs, the mark_tasks gate compares a pre-gate record
-// against a post-gate tree and drift-escalates — this case fails when the
-// refresh is removed.
+// ── Case 6b: blocking gate FAIL skips Verifier, then runs Implementer, Reviewer, Verifier ──
+// Backlog #6 classifies non-test ("other") red gates as BLOCKING and skips the
+// verifier on pass 1, routing straight back to the Implementer. On pass 2 the
+// gate writes a Git-visible file (outside .autopilot/, which scoped deltas
+// exclude) on its passing attempt: without the post-gate deltaDigest refresh in
+// autopilot.mjs, the mark_tasks gate compares a pre-gate record against a
+// post-gate tree and drift-escalates — this case fails when the refresh is
+// removed.
 {
   const gateCommand = `if [ ! -f .autopilot/.gate-count ]; then touch .autopilot/.gate-count; exit 1; fi; printf 'gate ran\n' > gate-output.txt`;
   const {repo, binDir} = setupMission("stage-resume-c6b", "success", SINGLE_PHASE_TASKS,
@@ -323,8 +325,8 @@ function tasksText(repo) {
     const run = runAutopilot(repo, binDir, {request: REQUEST, timeoutMs: MISSION_TIMEOUT_MS});
     check("c6b: mission completed", run.status === 0, {status: run.status, stderrTail: (run.stderr || "").slice(-500)});
     const order = readObservedEvents(repo).map((e) => e.role);
-    check("c6b: order is Implementer, Reviewer, Verifier, then again",
-      JSON.stringify(order.slice(0, 6)) === JSON.stringify(["implementer", "code_reviewer", "verifier", "implementer", "code_reviewer", "verifier"]), order);
+    check("c6b: order skips Verifier on blocking gate, then runs Implementer, Reviewer, Verifier",
+      JSON.stringify(order.slice(0, 6)) === JSON.stringify(["implementer", "code_reviewer", "implementer", "code_reviewer", "verifier", "code_reviewer"]), order);
     check("c6b: retried implementer received the gate failure",
       (briefForRole(repo, "implementer", 1) || "").includes("Verification gate failed"),
       (briefForRole(repo, "implementer", 1) || "").slice(-300));
@@ -637,12 +639,13 @@ if (process.platform === "win32") {
   } finally { cleanup(repo, binDir); }
 }
 
-// ── S7 (SpecKit extra): gate functional FAIL runs Implementer, Reviewer, Verifier ──
-// The gate writes a Git-visible file (outside .autopilot/, which scoped
-// deltas exclude) on its passing attempt: without the shared post-gate
-// deltaDigest refresh, the mark_tasks gate compares a pre-gate record
-// against a post-gate tree and drift-escalates — this case fails when the
-// refresh is removed.
+// ── S7 (SpecKit extra): blocking gate FAIL skips Verifier, then runs Implementer, Reviewer, Verifier ──
+// Backlog #6 classifies non-test ("other") red gates as BLOCKING and skips the
+// verifier on pass 1, routing straight back to the Implementer. On pass 2 the
+// gate writes a Git-visible file (outside .autopilot/, which scoped deltas
+// exclude) on its passing attempt: without the shared post-gate deltaDigest
+// refresh, the mark_tasks gate compares a pre-gate record against a post-gate
+// tree and drift-escalates — this case fails when the refresh is removed.
 {
   const gateCommand = `if [ ! -f .autopilot/.gate-count ]; then touch .autopilot/.gate-count; exit 1; fi; printf 'gate ran\n' > gate-output.txt`;
   const {repo, binDir} = setupSpeckitMission("speckit-resume-s7", "success",
@@ -653,8 +656,8 @@ if (process.platform === "win32") {
     // Planning launches precede implementation — see s5.
     const order = readObservedEvents(repo).map((e) => e.role)
       .filter((r) => r === "implementer" || r === "code_reviewer" || r === "verifier");
-    check("s7: order is Implementer, Reviewer, Verifier, then again",
-      JSON.stringify(order.slice(0, 6)) === JSON.stringify(["implementer", "code_reviewer", "verifier", "implementer", "code_reviewer", "verifier"]), order);
+    check("s7: order skips Verifier on blocking gate, then runs Implementer, Reviewer, Verifier",
+      JSON.stringify(order.slice(0, 6)) === JSON.stringify(["implementer", "code_reviewer", "implementer", "code_reviewer", "verifier", "code_reviewer"]), order);
     check("s7: retried implementer received the gate failure",
       (briefForRole(repo, "implementer", 1) || "").includes("Verification gate failed"),
       (briefForRole(repo, "implementer", 1) || "").slice(-300));

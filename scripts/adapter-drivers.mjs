@@ -575,8 +575,7 @@ function agyInvocation(request) {
   // one NDJSON user event per line, so output must also be stream-json and no
   // prompt may ride on argv (--print/-p with text is dropped in this mode;
   // -p "" keeps the noninteractive slot without sending prompt text).
-  // --conversation resume continues the role session in-process.
-  const args = ["--mode", ["write", "scratch"].includes(request.mode) ? "accept-edits" : "plan", "--input-format", "stream-json", "--output-format", "stream-json", "-p", "", "--conversation", "resume", "--print-timeout", "45m0s"];
+  const args = ["--mode", ["write", "scratch"].includes(request.mode) ? "accept-edits" : "plan", "--input-format", "stream-json", "--output-format", "stream-json", "-p", "", "--print-timeout", "45m0s"];
   
   let model = request.model;
   const conflict = agyModelEffortConflict(model, request.reasoning);

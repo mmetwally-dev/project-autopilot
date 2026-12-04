@@ -102,7 +102,7 @@ export function formatRedGateVerdictRule(gateResult) {
   if (!results.length) return "";
   const failed = results.find((r) => !r?.ok);
   if (!failed) return "";
-  return "On gate FAIL, return FAIL at once with the failing files and the first failing check as findings, mapped to tasks where possible; do not investigate the cause; run at most one confirmatory re-run per failing file and never re-run the whole suite.";
+  return "On isolated gate FAIL, the gate failures listed below are already findings — do not stop early; perform the full round-1 verification of the rest of the phase and report every independent acceptance gap you find. Your verdict must be FAIL and must include the gate findings plus every independent finding, mapped to tasks where possible. Do not debug or investigate the failing tests; run at most one confirmatory re-run per failing file and never re-run the whole suite. Skip browser checks if the app server is not up.";
 }
 
 // Mission 025 phase 4 task 4.2: per-linked-test duration lines for every

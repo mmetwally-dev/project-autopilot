@@ -184,7 +184,7 @@ console.log("1. ap-browser-check wrapper produces script, screenshot, trace and 
   const NON_CRED_SECRET = "s3cr3t-SERVICE-ROLE-KEY-987654";
   const envFileText = [
     "# test credentials for app_server",
-    `E2E_SUPER_ADMIN_EMAIL="admin@clinixhub.test"`,
+    `E2E_SUPER_ADMIN_EMAIL="admin@sampleapp.test"`,
     `E2E_SUPER_ADMIN_PASSWORD="${SECRET_MARKER}"`,
     `E2E_DOCTOR_PASSWORD="s3cr3t-DOCTOR-PW-1234abcd"`,
     `NEXT_PUBLIC_SUPABASE_URL="https://project.supabase.co"`,
@@ -508,7 +508,7 @@ console.log("3. Verifier brief contains browser instructions + env variable NAME
 {
   const repo = tmp("ap-b7-briefrepo-");
   fs.writeFileSync(path.join(repo, ".env.local"), [
-    `E2E_SUPER_ADMIN_EMAIL=admin@clinixhub.test`,
+    `E2E_SUPER_ADMIN_EMAIL=admin@sampleapp.test`,
     `E2E_SUPER_ADMIN_PASSWORD=${SECRET_MARKER}`,
     `FIXTURE_INTERNAL=ignore_me`,
   ].join("\n") + "\n");
@@ -540,7 +540,7 @@ console.log("3. Verifier brief contains browser instructions + env variable NAME
   check("brief lists credential variable NAMES (E2E_SUPER_ADMIN_EMAIL, E2E_SUPER_ADMIN_PASSWORD)",
     briefUp.includes("E2E_SUPER_ADMIN_EMAIL") && briefUp.includes("E2E_SUPER_ADMIN_PASSWORD") && !briefUp.includes("FIXTURE_INTERNAL"), briefUp);
   check("brief NEVER contains the secret value or email value",
-    !briefUp.includes(SECRET_MARKER) && !briefUp.includes("admin@clinixhub.test"), briefUp);
+    !briefUp.includes(SECRET_MARKER) && !briefUp.includes("admin@sampleapp.test"), briefUp);
   check("brief instructs to retry a failing browser assertion once before FAIL",
     /Retry a failing browser assertion once before returning FAIL/i.test(briefUp), briefUp);
   check("brief states the REQUIRED proof rule and BROWSER CHECK NOT POSSIBLE rule",
@@ -580,7 +580,7 @@ console.log("3. Verifier brief contains browser instructions + env variable NAME
   // Default rule vs explicit credential_vars in verifier brief and credentialEnvNames
   const repoFull = tmp("ap-b5-credvars-");
   fs.writeFileSync(path.join(repoFull, ".env.production.local"), [
-    "E2E_SUPER_ADMIN_EMAIL=super@clinixhub.test",
+    "E2E_SUPER_ADMIN_EMAIL=super@sampleapp.test",
     "E2E_SUPER_ADMIN_PASSWORD=super-password-123",
     "E2E_DOCTOR_PASSWORD=doctor-password-456",
     "NEXT_PUBLIC_SUPABASE_URL=https://project.supabase.co",
@@ -1220,7 +1220,7 @@ console.log("7. Real bubblewrap + isolated network namespace + headless Chromium
   } else {
     const repo = tmp("ap-b7-e2e-repo-");
     spawnSync("git", ["init", "-q", repo]);
-    fs.writeFileSync(path.join(repo, ".env.test"), `E2E_SUPER_ADMIN_EMAIL=admin@clinixhub.test\nE2E_SUPER_ADMIN_PASSWORD=${SECRET_MARKER}\n`);
+    fs.writeFileSync(path.join(repo, ".env.test"), `E2E_SUPER_ADMIN_EMAIL=admin@sampleapp.test\nE2E_SUPER_ADMIN_PASSWORD=${SECRET_MARKER}\n`);
     const appCfg = {
       start_command: `node ${JSON.stringify(FIXTURE_SERVER)}`,
       port: "auto",
@@ -1453,7 +1453,7 @@ console.log("8. Enveloped verifier inside bwrap invokes ap-browser-check via hos
 
     const repo = tmp("ap-b8-repo-");
     spawnSync("git", ["init", "-q", repo]);
-    fs.writeFileSync(path.join(repo, ".env.test"), `E2E_SUPER_ADMIN_EMAIL=admin@clinixhub.test\nE2E_SUPER_ADMIN_PASSWORD=${SECRET_MARKER}\n`);
+    fs.writeFileSync(path.join(repo, ".env.test"), `E2E_SUPER_ADMIN_EMAIL=admin@sampleapp.test\nE2E_SUPER_ADMIN_PASSWORD=${SECRET_MARKER}\n`);
     const stubPw = installStubPlaywrightModule(repo);
 
     const appCfg = {

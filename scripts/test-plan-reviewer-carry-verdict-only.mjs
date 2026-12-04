@@ -13,9 +13,10 @@
 //       wrote) seeded under <scratch>/previous-session/;
 //   (c) the same carried-scratch path preserves a downloaded PowerShell
 //       runtime, so the brief tells the continuation not to download it again;
-//   (d) two capped sessions in a row without a verdict STOP the mission
-//       (PLAN_REVIEW_CAPPED_TWICE) instead of launching a third identical
-//       review.
+//   (d) two consecutive capped NO-PROGRESS sessions without a verdict STOP
+//       the mission (PLAN_REVIEW_CAPPED_TWICE): session 1 writes scratch/report.md
+//       (= initial progress, streak stays 0), then sessions 2 and 3 make no
+//       progress -> streak 2 -> STOP on session 3.
 //
 // The mission is a pre-seeded COMPLETE standalone mission (all tasks ticked)
 // so `ap run --stage planning --repo <repo>` with no request enters
@@ -219,19 +220,20 @@ function runScenario(scenario, prefix) {
     state.phase === "tasks_ready", state.phase);
 }
 
-// ── (d): two capped no-verdict sessions stop the mission ──
+// ── (d): two consecutive no-progress capped sessions stop the mission ──
 {
   const {run, reviews, state} = runScenario("double", "plan-reviewer-double");
   const output = `${run.stdout}\n${run.stderr}`;
   check("double: mission exits non-zero",
     run.status !== 0, {status: run.status, tail: output.slice(-900)});
-  check("double: exactly two reviewer sessions ran (never a third)",
-    reviews.length === 2, reviews.map((r) => ({status: r.status, capped: r.capped, decision: r.verdict?.decision})));
-  check("double: both sessions ended capped without a decided verdict",
+  check("double: exactly three reviewer sessions ran (session 1 made progress, sessions 2 and 3 made no progress)",
+    reviews.length === 3, reviews.map((r) => ({status: r.status, capped: r.capped, decision: r.verdict?.decision})));
+  check("double: all three sessions ended capped without a decided verdict",
     reviews.every((r) => r.status === "capped" && !["PASS", "FAIL"].includes(r.verdict?.decision)),
     reviews.map((r) => ({status: r.status, capped: r.capped, verdict: r.verdict})));
-  check("double: escalation records PLAN_REVIEW_CAPPED_TWICE",
-    state.phaseCheckpointError?.code === "PLAN_REVIEW_CAPPED_TWICE", state.phaseCheckpointError);
+  check("double: escalation records PLAN_REVIEW_CAPPED_TWICE after two consecutive no-progress sessions",
+    state.phaseCheckpointError?.code === "PLAN_REVIEW_CAPPED_TWICE"
+    && state.phaseCheckpointError?.evidence?.sessions === 2, state.phaseCheckpointError);
   check("double: escalation names the planning-not-converging step",
     state.step === "standalone_planning_not_converging", {phase: state.phase, step: state.step});
   check("double: operator is told to raise the plan_reviewer cap",
@@ -239,8 +241,9 @@ function runScenario(scenario, prefix) {
     output.slice(-1200));
   check("double: operator is told to shrink the review stage",
     output.includes("shrink this review stage"), output.slice(-1200));
-  check("double: no verdict-only continuation was armed for the second session",
-    !notesOf(reviews[1]).includes("VERDICT_ONLY=yes"), notesOf(reviews[1]));
+  check("double: no verdict-only continuation was armed for the second or third session",
+    !notesOf(reviews[1]).includes("VERDICT_ONLY=yes") && !notesOf(reviews[2]).includes("VERDICT_ONLY=yes"),
+    {second: notesOf(reviews[1]), third: notesOf(reviews[2])});
 }
 
 // ── (e): two capped sessions where the second added new findings/files -> third session starts ──

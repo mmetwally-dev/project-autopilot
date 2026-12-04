@@ -24,12 +24,25 @@ export function stripFailureHandoff(task) {
   return i < 0 ? text : text.slice(0, i).replace(/\n+$/, "");
 }
 
+function hasRemainingHeading(note) {
+  return /^(?:#{1,6}\s*|\d+\.\s*)?Remaining(?:\s*\([^)]*\))?(?:\s*[:—-]|$)/im.test(note);
+}
+
+function hasNextHeading(note) {
+  return /^(?:#{1,6}\s*|\d+\.\s*)?Next(?:\s*\([^)]*\))?(?:\s*[:—-]|$)/im.test(note);
+}
+
 // Append the note (+ quotes) to a brief; replaces an earlier appended section.
-export function appendFailureHandoff(task, note, excerpts = "") {
+export function appendFailureHandoff(task, note, excerpts = "", {roleName = "", readOnly = false} = {}) {
   const base = stripFailureHandoff(task);
   const n = String(note ?? "").trim();
   if (!n) return base;
-  const parts = [`${base}\n\n${FAILURE_HANDOFF_MARKER}`, `## Hand-off note from the previous session\n${n}\nTrust this note. The previous run failed (not a cap); its edits are on disk. Do not redo or re-read what it explains; continue from "Next".`];
+  const isReadOnlyRole = roleName === "plan_reviewer" || roleName === "code_reviewer" || roleName === "verifier" || (Boolean(readOnly) && roleName !== "planner" && roleName !== "implementer");
+  const useRemaining = isReadOnlyRole || (hasRemainingHeading(n) && !hasNextHeading(n));
+  const handoffInstruction = useRemaining
+    ? 'Trust this note. The previous run failed (not a cap). Do not redo or re-read what it explains; continue from "Remaining".'
+    : 'Trust this note. The previous run failed (not a cap); its edits are on disk. Do not redo or re-read what it explains; continue from "Next".';
+  const parts = [`${base}\n\n${FAILURE_HANDOFF_MARKER}`, `## Hand-off note from the previous session\n${n}\n${handoffInstruction}`];
   const q = String(excerpts ?? "").trim();
   if (q) parts.push(`## Code the hand-off note cites\nContinuation-only quotes (current file content):\n${q}`);
   return parts.join("\n\n");

@@ -59,9 +59,10 @@ function runGuardedCommandBuffered(cwd, command, env, shellGuard, opts) {
   const plan = planExecution(cwd, command, shellGuard, opts);
   if (plan.blocked) return plan.blocked;
   // opts.pipe: capture stdout/stderr (strings) instead of inheriting, with an
-  // optional opts.timeoutMs. Default (inherit, no timeout) is unchanged.
+  // optional opts.timeoutMs. Piped gates can emit large full-suite logs, so
+  // keep spawnSync's buffer well above Node's 1 MiB default.
   const pipe = opts.pipe === true;
-  return spawnSync(plan.bin, plan.args, { cwd, encoding: "utf8", stdio: pipe ? "pipe" : "inherit", env, shell: false, ...(pipe && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? { timeout: opts.timeoutMs } : {}), ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
+  return spawnSync(plan.bin, plan.args, { cwd, encoding: "utf8", stdio: pipe ? "pipe" : "inherit", env, shell: false, ...(pipe ? { maxBuffer: opts.maxBuffer ?? 512 * 1024 * 1024 } : {}), ...(pipe && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? { timeout: opts.timeoutMs } : {}), ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
 }
 
 // Capture mode: streams the command's output to the console exactly as the

@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import {spawnSync} from "node:child_process";
+import {equivalentEventPath} from "./event-paths.mjs";
 
 function run(bin,args,{cwd,encoding="utf8",input,env}={}){
   return spawnSync(bin,args,{cwd,encoding,input,env,stdio:"pipe",shell:false,maxBuffer:256*1024*1024});
@@ -613,6 +614,505 @@ export function formatRelayPolicyViolation(violation, touchedFiles){
   });
   const extra=files.length>MAX_LISTED?`, +${files.length-MAX_LISTED} more`:"";
   return `Relay policy violation: ${code} — write in ${listed.join(", ")}${extra}. STOP — human intervention required.`;
+}
+
+// Backlog #3: read-only touched-file attribution (fail-closed).
+// A touched path may be UNATTRIBUTED only when structured event attribution is
+// available AND every shell command the role ran is provably read-only (only
+// allowlisted read commands, no file output redirects, no unsafe substitutions
+// or subshells). Structured write/edit tool events always attribute their
+// paths. Any unproven shell command or missing event stream fails closed.
+export const ATTRIBUTION_SUPPORTED_ADAPTERS = Object.freeze(["claude","codex","opencode","antigravity"]);
+const ATTRIBUTION_ADAPTER_SET = new Set(ATTRIBUTION_SUPPORTED_ADAPTERS);
+const WRITE_TOOL_NAMES = new Set([
+  "write","edit","multiedit","notebookedit",
+  "write_file","write_to_file","edit_file","replace_file_content","multi_replace_file_content",
+  "notebook_edit","sed_file","patch","apply_patch",
+  "create_file","delete_file","remove_file","move_file","rename_file"
+]);
+const SHELL_TOOL_NAMES = new Set([
+  "bash","shell","run_command","send_command_input","exec","command","terminal","command_execution","powershell","cmd"
+]);
+const PATH_INPUT_KEYS = [
+  "file_path","filePath","path","notebook_path","target_file","TargetFile",
+  "file","File","Path","AbsolutePath","destination","dest","target","new_path","old_path","source"
+];
+const READ_ONLY_COMMANDS = new Set([
+  "cat","head","tail","grep","egrep","fgrep","rg","ls","wc","cut","tr","nl",
+  "diff","cmp","stat","file","pwd","echo","printf","true","test","[","jq","cd"
+]);
+const GIT_READ_ONLY_SUBCOMMANDS = new Set([
+  "show","diff","log","status","grep","blame","ls-files","rev-parse","cat-file"
+]);
+const SAFE_REDIRECT_TARGETS = new Set(["/dev/null","/dev/stderr","/dev/stdout","/dev/fd/1","/dev/fd/2"]);
+const SHELL_BINARIES = new Set(["sh","bash","zsh","dash","ksh"]);
+const SAFE_SHELL_WRAPPERS = new Set(["command","nohup","time","nice","ionice"]);
+const XARGS_VALUE_FLAGS = new Set(["-a","-d","-E","-I","-L","-n","-P","-s","--arg-file","--delimiter","--eof","--replace","--max-lines","--max-args","--max-procs","--max-chars"]);
+const GIT_GLOBAL_VALUE_FLAGS = new Set(["-C","-c","--git-dir","--work-tree","--namespace","--super-prefix","--config-env"]);
+const UNIQ_VALUE_FLAGS = new Set(["-f","-s","-w","--skip-fields","--skip-chars","--check-chars"]);
+const AWK_VALUE_FLAGS = new Set(["-F","-v","-W","--field-separator","--assign"]);
+
+function isStructuredProtocolEvent(ev){
+  if(!ev || typeof ev!=="object" || Array.isArray(ev)) return false;
+  if(ev.type==="unparsed_stdout" || ev.type==="stderr") return false;
+  return Boolean(ev.type || ev.step_update || ev.result || ev.init || ev.item || ev.part || ev.message);
+}
+
+function isWriteToolName(name){
+  const lower=String(name||"").toLowerCase();
+  return Boolean(lower) && (WRITE_TOOL_NAMES.has(lower) || /^mcp__.*(?:write|edit|create|delete|remove|move|rename|patch|save|append|put)/i.test(lower));
+}
+
+function extractPatchTextPaths(text){
+  const paths=[];
+  for(const rawLine of String(text||"").split(/\r?\n/)){
+    const line=rawLine.trim();
+    const m=line.match(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/)
+      || line.match(/^\*\*\*\s+Move\s+to:\s*(.+)$/)
+      || line.match(/^(?:\+\+\+|---)\s+(?:[ab]\/)?([^\t]+?)(?:\t.*)?$/);
+    if(m?.[1]){ const p=m[1].trim(); if(p && p!=="/dev/null") paths.push(p); }
+  }
+  return paths;
+}
+
+function parseMaybeJsonObject(val){
+  if(val && typeof val==="object") return val;
+  if(typeof val==="string"){
+    const s=val.trim();
+    if(s.startsWith("{") || s.startsWith("[")){
+      try{ const p=JSON.parse(s); if(p && typeof p==="object") return p; }catch{}
+    }
+  }
+  return null;
+}
+
+function collectWritePathsFromInput(rawInput,tool,out){
+  const input=parseMaybeJsonObject(rawInput);
+  if(!input) return;
+  const addObj=(obj)=>{
+    for(const key of PATH_INPUT_KEYS){
+      if(typeof obj[key]==="string" && obj[key].trim()) out.push({path:obj[key].trim(),tool});
+    }
+  };
+  addObj(input);
+  for(const listKey of ["edits","files","changes","operations"]){
+    if(!Array.isArray(input[listKey])) continue;
+    for(const entry of input[listKey]){
+      if(typeof entry==="string" && entry.trim()) out.push({path:entry.trim(),tool});
+      else if(entry && typeof entry==="object") addObj(entry);
+    }
+  }
+  for(const patchKey of ["patch","patchText","diff"]){
+    if(typeof input[patchKey]==="string" && input[patchKey]){
+      for(const p of extractPatchTextPaths(input[patchKey])) out.push({path:p,tool});
+    }
+  }
+}
+
+function extractCommandStringFromInput(rawInput){
+  if(typeof rawInput==="string") return rawInput;
+  const input=parseMaybeJsonObject(rawInput);
+  if(!input) return "";
+  for(const key of ["command","CommandLine","cmd","script"]){
+    if(typeof input[key]==="string" && input[key].trim()) return input[key];
+  }
+  return "";
+}
+
+function recordToolSignal(tool,input,writePaths,shellCommands){
+  if(isWriteToolName(tool)) collectWritePathsFromInput(input,tool,writePaths);
+  else if(SHELL_TOOL_NAMES.has(tool.toLowerCase())){
+    const cmd=extractCommandStringFromInput(input);
+    if(cmd) shellCommands.push({command:cmd,tool});
+  }
+}
+
+function extractEventWriteSignals(events){
+  const writePaths=[], shellCommands=[];
+  for(const ev of events){
+    if(!isStructuredProtocolEvent(ev)) continue;
+    const blocks=[...(ev.content_block && typeof ev.content_block==="object"?[ev.content_block]:[]),...(Array.isArray(ev.message?.content)?ev.message.content:[]),...(Array.isArray(ev.content)?ev.content:[])];
+    for(const b of blocks){
+      if(b && typeof b==="object" && (b.type==="tool_use" || b.type==="tool" || b.type==="tool-call")){
+        recordToolSignal(String(b.name || b.tool || ""),b.input ?? b.arguments ?? b.args ?? null,writePaths,shellCommands);
+      }
+    }
+    const part=ev.part && typeof ev.part==="object"?ev.part:null;
+    if(ev.type==="tool_use" || ev.type==="tool" || part?.type==="tool" || part?.type==="tool_use"){
+      recordToolSignal(String(part?.tool || ev.tool || ev.name || ""),part?.state?.input ?? ev.state?.input ?? ev.input ?? null,writePaths,shellCommands);
+    }
+    const item=ev.item && typeof ev.item==="object"?ev.item:ev;
+    const itemType=String(item.type||"");
+    if(/file_change/i.test(itemType)) collectWritePathsFromInput(item,"file_change",writePaths);
+    else if(/command_execution/i.test(itemType)){
+      const cmd=typeof item.command==="string"?item.command:extractCommandStringFromInput(item.input ?? item.arguments ?? item.args);
+      if(cmd) shellCommands.push({command:cmd,tool:"command_execution"});
+    }else if(/mcp_tool_call|tool_call/i.test(itemType)){
+      recordToolSignal(String(item.tool || item.name || ""),item.input ?? item.arguments ?? item.args ?? null,writePaths,shellCommands);
+    }
+    const step=ev.step_update && typeof ev.step_update==="object"?ev.step_update:null;
+    if(step && String(step.step_type||"")==="tool"){
+      recordToolSignal(String(step.tool_name || step.tool_info?.name || ""),step.tool_info?.parameters ?? step.tool_info?.input ?? null,writePaths,shellCommands);
+    }
+  }
+  return {writePaths,shellCommands};
+}
+
+function writePathMatchesTouched(candidate,touched,roots){
+  const raw=String(candidate||"").trim().replace(/^["']|["']$/g,"");
+  if(!raw || raw==="/dev/null" || raw==="-") return false;
+  return (roots.length>0?roots:[null]).some(root=>equivalentEventPath(raw,touched,root));
+}
+
+function findMatchingParen(text,openIdx){
+  let depth=1, quote=null;
+  for(let i=openIdx+1;i<text.length;i++){
+    const ch=text[i];
+    if(quote){ if(ch==="\\" && quote==="\"" && i+1<text.length){ i++; continue; } if(ch===quote) quote=null; continue; }
+    if(ch==="\\" && i+1<text.length){ i++; continue; }
+    if(ch==="'" || ch==="\""){ quote=ch; continue; }
+    if(ch==="(") depth++;
+    else if(ch===")" && --depth===0) return i;
+  }
+  return -1;
+}
+
+function extractShellSubstitutions(text){
+  const subs=[];
+  let quote=null;
+  for(let i=0;i<text.length;i++){
+    const ch=text[i];
+    if(quote==="'"){ if(ch==="'") quote=null; continue; }
+    if(ch==="\\" && i+1<text.length){ i++; continue; }
+    if(quote==="\""){
+      if(ch==="\""){ quote=null; continue; }
+    }else{
+      if(ch==="#" && (i===0 || /[\s;|&(]/.test(text[i-1]))){ while(i<text.length && text[i]!=="\n") i++; continue; }
+      if(ch==="'" || ch==="\""){ quote=ch; continue; }
+    }
+    if((ch==="$" || (!quote && (ch==="<" || ch===">"))) && text[i+1]==="("){
+      const end=findMatchingParen(text,i+1);
+      if(end<0) return null;
+      subs.push(text.slice(i+2,end));
+      i=end;
+    }else if(ch==="`"){
+      let j=i+1, inner="";
+      while(j<text.length && text[j]!=="`"){
+        if(text[j]==="\\" && j+1<text.length){ inner+=text[j+1]; j+=2; continue; }
+        inner+=text[j++];
+      }
+      if(j>=text.length) return null;
+      subs.push(inner);
+      i=j;
+    }
+  }
+  return quote===null?subs:null;
+}
+
+function splitShellOutsideQuotes(text,isDelim){
+  const parts=[];
+  let cur="", quote=null, parenDepth=0, inBacktick=false;
+  for(let i=0;i<text.length;i++){
+    const ch=text[i];
+    if(quote){
+      if(ch==="\\" && quote==="\"" && i+1<text.length){ cur+=ch+text[i+1]; i++; continue; }
+      if(ch===quote) quote=null;
+      cur+=ch; continue;
+    }
+    if(inBacktick){
+      if(ch==="\\" && i+1<text.length){ cur+=ch+text[i+1]; i++; continue; }
+      if(ch==="`") inBacktick=false;
+      cur+=ch; continue;
+    }
+    if(ch==="\\" && i+1<text.length){ cur+=ch+text[i+1]; i++; continue; }
+    if(ch==="'" || ch==="\""){ quote=ch; cur+=ch; continue; }
+    if(ch==="`"){ inBacktick=true; cur+=ch; continue; }
+    if(ch==="("){ parenDepth++; cur+=ch; continue; }
+    if(ch===")" && parenDepth>0){ parenDepth--; cur+=ch; continue; }
+    if(parenDepth===0){
+      if(ch==="#" && (i===0 || /[\s;|&(]/.test(text[i-1]))){ while(i<text.length && text[i]!=="\n") i++; continue; }
+      const adv=isDelim(text,i);
+      if(adv>0){ if(cur.trim()) parts.push(cur); cur=""; i+=adv-1; continue; }
+    }
+    cur+=ch;
+  }
+  if(cur.trim()) parts.push(cur);
+  return parts;
+}
+
+function readShellWord(text,start){
+  let j=start, tok="", quote=null, hasDollar=false;
+  while(j<text.length){
+    const c=text[j];
+    if(quote){
+      if(c==="\\" && quote==="\"" && j+1<text.length){ tok+=text[j+1]; j+=2; continue; }
+      if(c===quote){ quote=null; j++; continue; }
+      tok+=c; j++; continue;
+    }
+    if(c==="\\" && j+1<text.length){ tok+=text[j+1]; j+=2; continue; }
+    if(c==="'" || c==="\""){ quote=c; j++; continue; }
+    if(/[\s;|&<>()]/.test(c)) break;
+    if(c==="$") hasDollar=true;
+    tok+=c; j++;
+  }
+  return {tok,nextIdx:j,hasDollar,unclosed:quote!==null};
+}
+
+function stripAndValidateRedirects(stage){
+  let out="", quote=null, parenDepth=0, inBacktick=false;
+  for(let i=0;i<stage.length;i++){
+    const ch=stage[i];
+    if(quote){
+      if(ch==="\\" && quote==="\"" && i+1<stage.length){ out+=ch+stage[i+1]; i++; continue; }
+      if(ch===quote) quote=null;
+      out+=ch; continue;
+    }
+    if(inBacktick){
+      if(ch==="\\" && i+1<stage.length){ out+=ch+stage[i+1]; i++; continue; }
+      if(ch==="`") inBacktick=false;
+      out+=ch; continue;
+    }
+    if(ch==="\\" && i+1<stage.length){ out+=ch+stage[i+1]; i++; continue; }
+    if(ch==="'" || ch==="\""){ quote=ch; out+=ch; continue; }
+    if(ch==="`"){ inBacktick=true; out+=ch; continue; }
+    if((ch==="<" || ch===">") && stage[i+1]==="("){ parenDepth++; out+=ch+"("; i++; continue; }
+    if(ch==="("){ parenDepth++; out+=ch; continue; }
+    if(ch===")" && parenDepth>0){ parenDepth--; out+=ch; continue; }
+    if(parenDepth>0){ out+=ch; continue; }
+    if(ch==="<"){
+      if(stage[i+1]===">") return null;
+      out=out.replace(/(?:^|\s)\d+$/,m=>/\s/.test(m[0])?m[0]:"");
+      let j=i+1;
+      if(stage[j]==="<"){ j++; if(stage[j]==="<") j++; } else if(stage[j]==="&") j++;
+      while(j<stage.length && /\s/.test(stage[j])) j++;
+      const w=readShellWord(stage,j);
+      if(w.unclosed) return null;
+      i=w.nextIdx-1; continue;
+    }
+    if(ch===">"){
+      const isAmp=out.endsWith("&");
+      if(isAmp) out=out.slice(0,-1);
+      else out=out.replace(/(?:^|\s)\d+$/,m=>/\s/.test(m[0])?m[0]:"");
+      let j=i+1;
+      if(!isAmp && stage[j]==="&"){
+        j++;
+        while(j<stage.length && /\s/.test(stage[j])) j++;
+        const w=readShellWord(stage,j);
+        if(w.unclosed || !w.tok || (!/^(?:\d+|-)$/.test(w.tok) && (w.hasDollar || !SAFE_REDIRECT_TARGETS.has(w.tok)))) return null;
+        i=w.nextIdx-1; continue;
+      }
+      if(stage[j]===">" || stage[j]==="|") j++;
+      while(j<stage.length && /\s/.test(stage[j])) j++;
+      const w=readShellWord(stage,j);
+      if(w.unclosed || !w.tok || w.hasDollar || !SAFE_REDIRECT_TARGETS.has(w.tok)) return null;
+      i=w.nextIdx-1; continue;
+    }
+    out+=ch;
+  }
+  return quote===null && parenDepth===0 && !inBacktick?out:null;
+}
+
+function tokenizeShellStage(stage){
+  const tokens=[];
+  let cur="", inTok=false, quote=null;
+  for(let i=0;i<stage.length;i++){
+    const ch=stage[i];
+    if(quote){
+      if(ch==="\\" && quote==="\"" && i+1<stage.length){ cur+=stage[i+1]; i++; continue; }
+      if(ch===quote){ quote=null; continue; }
+      cur+=ch; continue;
+    }
+    if(ch==="\\" && i+1<stage.length){ cur+=stage[i+1]; inTok=true; i++; continue; }
+    if(ch==="'" || ch==="\""){ quote=ch; inTok=true; continue; }
+    if(/\s/.test(ch)){ if(inTok){ tokens.push(cur); cur=""; inTok=false; } continue; }
+    cur+=ch; inTok=true;
+  }
+  if(inTok) tokens.push(cur);
+  return tokens;
+}
+
+function nonOptionArgs(args,flagsWithValue=new Set()){
+  const out=[];
+  let endOpts=false;
+  for(let i=0;i<args.length;i++){
+    const a=args[i];
+    if(!endOpts && a==="--"){ endOpts=true; continue; }
+    if(!endOpts && a.startsWith("-") && a.length>1){ if(flagsWithValue.has(a)) i++; continue; }
+    out.push(a);
+  }
+  return out;
+}
+
+function sedScriptMayWrite(script){
+  const s=String(script||"");
+  if(/(?:^|[;\n{])\s*(?:(?:\d+|\$|\/(?:\\.|[^/\\])*\/)(?:\s*,\s*(?:\d+|\$|\/(?:\\.|[^/\\])*\/))?\s*!?\s*)?[wWe](?:\s|$)/.test(s)) return true;
+  for(let i=0;i<s.length;i++){
+    if(s[i]==="s" && (i===0 || /[;\n{\s!0-9$/]/.test(s[i-1])) && i+1<s.length && !/[\s\w]/.test(s[i+1])){
+      const delim=s[i+1];
+      let j=i+2, seps=0;
+      while(j<s.length && seps<2){ if(s[j]==="\\" && j+1<s.length){ j+=2; continue; } if(s[j]===delim) seps++; j++; }
+      if(seps<2) return true;
+      let flags="";
+      while(j<s.length && !/[;\n}]/.test(s[j])) flags+=s[j++];
+      if(/[wWe]/.test(flags)) return true;
+      i=j;
+    }
+  }
+  return false;
+}
+
+function awkProgramMayWrite(program){
+  const s=String(program||"");
+  return /\bsystem\s*\(/.test(s) || /\|&?\s*getline\b/.test(s) || /\b(?:print|printf)\b[^;\n}]*(?:>>?|\|)/.test(s);
+}
+
+function isTokenizedCommandReadOnly(rawTokens,depth){
+  if(depth>4) return false;
+  let idx=0;
+  while(idx<rawTokens.length){
+    const tok=rawTokens[idx];
+    if(/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)){ idx++; continue; }
+    const base=path.posix.basename(tok.replace(/\\/g,"/")).toLowerCase();
+    if(SAFE_SHELL_WRAPPERS.has(base)){ idx++; while(idx<rawTokens.length && rawTokens[idx].startsWith("-")) idx++; continue; }
+    if(base==="env"){ idx++; if(idx<rawTokens.length && rawTokens[idx].startsWith("-")) return false; continue; }
+    if(base==="timeout"){ idx++; while(idx<rawTokens.length && rawTokens[idx].startsWith("-")) idx++; if(idx<rawTokens.length && /^\d+(?:\.\d+)?[smhd]?$/.test(rawTokens[idx])) idx++; continue; }
+    break;
+  }
+  const tokens=rawTokens.slice(idx);
+  if(tokens.length===0) return true;
+  const cmd=path.posix.basename(tokens[0].replace(/\\/g,"/")).toLowerCase();
+  const args=tokens.slice(1);
+
+  if(SHELL_BINARIES.has(cmd)){
+    for(let i=0;i<args.length;i++){
+      if(args[i]==="-c" || /^-[a-zA-Z]*c$/.test(args[i])) return i+1<args.length && isShellCommandProvablyReadOnly(args[i+1],depth+1);
+      if(!args[i].startsWith("-")) return false;
+    }
+    return false;
+  }
+  if(cmd==="xargs"){
+    let i=0;
+    while(i<args.length && args[i].startsWith("-") && args[i]!=="-"){
+      if(args[i]==="--"){ i++; break; }
+      i+=XARGS_VALUE_FLAGS.has(args[i])?2:1;
+    }
+    return i>=args.length || isTokenizedCommandReadOnly(args.slice(i),depth+1);
+  }
+  if(cmd==="rg") return !args.some(a=>a==="--pre" || a.startsWith("--pre="));
+  if(READ_ONLY_COMMANDS.has(cmd)) return true;
+  if(cmd==="sort"){
+    for(const a of args){
+      if(a==="--") break;
+      if(a==="-o" || a==="--output" || a.startsWith("--output=") || /^-[a-zA-Z]*o/.test(a)) return false;
+    }
+    return true;
+  }
+  if(cmd==="uniq") return nonOptionArgs(args,UNIQ_VALUE_FLAGS).length<=1;
+  if(cmd==="sed"){
+    const scripts=[];
+    let endOpts=false;
+    for(let i=0;i<args.length;i++){
+      const a=args[i];
+      if(!endOpts && a==="--"){ endOpts=true; continue; }
+      if(!endOpts && a.startsWith("-") && a.length>1){
+        if(a==="-i" || a==="--in-place" || a.startsWith("--in-place=") || /^-[a-zA-Z]*i/.test(a)) return false;
+        if(a==="-f" || a==="--file" || a.startsWith("--file=") || /^-[a-zA-Z]*f/.test(a)) return false;
+        if((a==="-e" || a==="--expression") && i+1<args.length){ scripts.push(args[++i]); continue; }
+        if(a.startsWith("--expression=")){ scripts.push(a.slice("--expression=".length)); continue; }
+        if(a.startsWith("-e") && a.length>2){ scripts.push(a.slice(2)); continue; }
+        continue;
+      }
+      if(scripts.length===0) scripts.push(a);
+    }
+    return scripts.length>0 && scripts.every(sc=>!sedScriptMayWrite(sc));
+  }
+  if(cmd==="find"){
+    return !args.some(a=>a==="-delete" || a==="-exec" || a==="-execdir" || a==="-ok" || a==="-okdir" || a==="-fls" || a.startsWith("-fprint"));
+  }
+  if(cmd==="awk" || cmd==="gawk" || cmd==="mawk" || cmd==="nawk"){
+    for(const a of args){
+      if(a==="--") break;
+      if(a.startsWith("-") && a.length>1 && (a.startsWith("-i") || a==="--include" || a.startsWith("--include=") || a.startsWith("-f") || a==="--file" || a.startsWith("--file="))) return false;
+    }
+    const prog=nonOptionArgs(args,AWK_VALUE_FLAGS)[0];
+    return Boolean(prog) && !awkProgramMayWrite(prog);
+  }
+  if(cmd==="git"){
+    let i=0;
+    while(i<args.length && args[i].startsWith("-")) i+=GIT_GLOBAL_VALUE_FLAGS.has(args[i])?2:1;
+    const sub=args[i];
+    if(!sub || !GIT_READ_ONLY_SUBCOMMANDS.has(sub)) return false;
+    return !(sub==="diff" && args.slice(i+1).some(a=>a==="--output" || a.startsWith("--output=")));
+  }
+  return false;
+}
+
+export function isShellCommandProvablyReadOnly(command,depth=0){
+  if(!command || typeof command!=="string" || depth>4) return false;
+  const trimmed=command.trim();
+  if(!trimmed) return true;
+  const subs=extractShellSubstitutions(trimmed);
+  if(subs===null || subs.some(sub=>!isShellCommandProvablyReadOnly(sub,depth+1))) return false;
+  const segments=splitShellOutsideQuotes(trimmed,(s,i)=>{
+    if(s[i]==="\n" || s[i]===";") return 1;
+    if((s[i]==="&" && s[i+1]==="&") || (s[i]==="|" && s[i+1]==="|")) return 2;
+    return (s[i]==="&" && s[i+1]!==">" && s[i-1]!==">" && s[i-1]!=="<" && s[i-1]!=="|")?1:0;
+  });
+  for(const seg of segments){
+    const stages=splitShellOutsideQuotes(seg,(s,i)=>{
+      if(s[i]==="|" && s[i+1]==="&") return 2;
+      return (s[i]==="|" && s[i+1]!=="|" && s[i-1]!==">")?1:0;
+    });
+    for(const rawStage of stages){
+      const cleaned=stripAndValidateRedirects(rawStage);
+      if(cleaned===null) return false;
+      const stage=cleaned.trim();
+      if(!stage) continue;
+      if(stage.startsWith("(")){
+        if(findMatchingParen(stage,0)!==stage.length-1 || !isShellCommandProvablyReadOnly(stage.slice(1,-1),depth+1)) return false;
+        continue;
+      }
+      if(stage.startsWith("{") && stage.endsWith("}")){
+        if(!isShellCommandProvablyReadOnly(stage.slice(1,-1),depth+1)) return false;
+        continue;
+      }
+      if(!isTokenizedCommandReadOnly(tokenizeShellStage(stage),depth)) return false;
+    }
+  }
+  return true;
+}
+
+export function attributeReadOnlyTouchedFiles({adapter=null,events=null,touchedFiles=[],cwd=null,extraRoots=["/workspace/repository"]}={}){
+  const files=Array.isArray(touchedFiles)?touchedFiles.filter(Boolean).map(String):[];
+  if(files.length===0) return {attributionAvailable:false,attributedFiles:[],unattributedFiles:[],evidence:[]};
+  const adapterId=typeof adapter==="string"?adapter.toLowerCase():"";
+  const hasStructuredEvents=ATTRIBUTION_ADAPTER_SET.has(adapterId) && Array.isArray(events) && events.some(isStructuredProtocolEvent);
+  if(!hasStructuredEvents) return {attributionAvailable:false,attributedFiles:[...files],unattributedFiles:[],evidence:[]};
+  const roots=[cwd,...(Array.isArray(extraRoots)?extraRoots:[])].filter(Boolean).map(String);
+  const {writePaths,shellCommands}=extractEventWriteSignals(events);
+  const unsafeShell=shellCommands.find(sc=>!isShellCommandProvablyReadOnly(sc.command))||null;
+  const attributedFiles=[], unattributedFiles=[], evidence=[];
+  for(const rel of files){
+    let match=null;
+    for(const wp of writePaths){
+      if(writePathMatchesTouched(wp.path,rel,roots)){ match={path:rel,source:"tool_write",tool:wp.tool}; break; }
+    }
+    if(!match && unsafeShell){
+      match={path:rel,source:"shell_unproven_readonly",tool:unsafeShell.tool,command:unsafeShell.command.trim().slice(0,200)};
+    }
+    if(match){ attributedFiles.push(rel); evidence.push(match); }
+    else unattributedFiles.push(rel);
+  }
+  return {attributionAvailable:true,attributedFiles,unattributedFiles,evidence};
+}
+
+export function formatUnattributedTouchedWarning(unattributedFiles){
+  const files=Array.isArray(unattributedFiles)?unattributedFiles.filter(Boolean).map(String):[];
+  if(files.length===0) return "";
+  const MAX_LISTED=10;
+  const listed=files.slice(0,MAX_LISTED).join(", ");
+  const extra=files.length>MAX_LISTED?`, +${files.length-MAX_LISTED} more`:"";
+  return `[read-only] ${listed}${extra} changed outside the role during the run — not attributed.`;
 }
 // TASK-28: evidence for `git_commit_detected`. Fixed field order for
 // describeGitStateChange(). makeRelayResult()'s administrative-state

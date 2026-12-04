@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+import {agyTimeoutArgs, timeBudgetReminder, lastTimeCutCommand, timeCutSection, timeCutInstruction, classifyTimeCutContinuation} from "./time-cut.mjs";
+import {resetFixFindingBatch, prepareFixFindingBatch, completeFixFindingBatch} from "./finding-batches.mjs";
+import {recordInfrastructureRetryStall, clearInfrastructureRetryStallsForTask, infrastructureRetryStallMessage} from "./infrastructure-retry-stall.mjs";
+import { gateCommandLines, DOCS_ONLY_SKIP_NOTE } from "./gate-command-report.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import tty from "node:tty";
@@ -10,12 +14,12 @@ import * as speckit from "../adapters/speckit.mjs";
 import * as gsd from "../adapters/gsd.mjs";
 import * as standalone from "../adapters/standalone.mjs";
 import { specKitState, gsdState } from "../adapters/planning-state.mjs";
-import { createGitMutationGuard, appendGuardScopeRoot, writeGuardBeforeSnapshot, guardedEnv, gitSnapshot, assertSupportedTopology, touchedFilesBetween, TOOL_MARKUP_DEBRIS_LABEL, detectToolMarkupDebrisFiles, sessionFromOutput, roleSession, saveRoleSession, clearRoleSession, readGuardLog, describeGitStateChange, redactedGitSnapshot, formatRelayPolicyViolation, parsePorcelainV1ZEntries, keepEntryAfterEolFilter, classifyGitBlocks, looseObjectGrowthHasCommit } from "./relay-guards.mjs";
+import { createGitMutationGuard, appendGuardScopeRoot, writeGuardBeforeSnapshot, guardedEnv, gitSnapshot, assertSupportedTopology, touchedFilesBetween, TOOL_MARKUP_DEBRIS_LABEL, detectToolMarkupDebrisFiles, sessionFromOutput, roleSession, saveRoleSession, clearRoleSession, readGuardLog, describeGitStateChange, redactedGitSnapshot, formatRelayPolicyViolation, attributeReadOnlyTouchedFiles, formatUnattributedTouchedWarning, parsePorcelainV1ZEntries, keepEntryAfterEolFilter, classifyGitBlocks, looseObjectGrowthHasCommit } from "./relay-guards.mjs";
 import { collectSnapshotGuards, decideSnapshotReuse, getCachedSnapshot, getSnapshotCacheKey, setCachedSnapshot, clearSnapshotReuseCache, makeCacheEntry } from "./snapshot-reuse-cache.mjs";
 import { logShellDecision, networkIsolationPrefix } from "./shell-guard.mjs";
 import { runGuardedCommand } from "./guarded-command.mjs";
 import { createGateShell } from "./gate-shell.mjs";
-import { appServerConfig, stopAllAppServersSync } from "./app-server.mjs";
+import { appServerConfig, stopAllAppServersSync, cleanStaleAppServerArtifacts } from "./app-server.mjs";
 import { startAppSession, verifierAppNote } from "./app-net.mjs";
 import { withAutopilotExclude } from "./gate-autopilot-exclude.mjs";
 import { appendNotRunInMissionsToReport, formatNotRunInMissions } from "./command-probe.mjs";
@@ -24,9 +28,10 @@ import {diffConfigPaths, applyConfigReload} from "./config-reload.mjs";
 import {planApprovalRequired, beginPlanApprovalPause, resumePlanApproval, isPlanApprovalPaused, planApprovalPauseLines} from "./plan-approval.mjs";
 import {validateNewConfig} from "./config-validation.mjs";
 import {verifyDenylistFindings, effectiveVerifyDenylist, speckitTaskDenylistFindings, verifyLengthFindings, speckitTaskVerifyLengthFindings, verifyShardFindings, speckitTaskVerifyShardFindings, phaseTaskCountFindings, unrecognizedAnnotationFindings, specContentFindings, specCoverageFindings} from "./verify-denylist.mjs";
-import {taskTextFullSuiteFindings, speckitTaskTextFullSuiteFindings, fullSuiteTaskEntries} from "./verify-denylist.mjs";
+import {taskTextFullSuiteFindings, speckitTaskTextFullSuiteFindings, fullSuiteTaskEntries, mergeTaskFindings} from "./verify-denylist.mjs";
 import {atomicWriteFileSync} from "./atomic-state-write.mjs";
-import {readResetRequests,enqueueResetRequest,removeResetRequest,removeAllResetRequests} from "./reset-request-queue.mjs";
+import {readResetRequests,enqueueResetRequest,removeResetRequest,removeAllResetRequests,applyPendingFallbackReset} from "./reset-request-queue.mjs";
+import {retryAuthFallbackAtRoleStart} from "./role-fallback.mjs";
 import {PLAN_REVISION_RESET_SCOPE,PLAN_REVISION_RESET_KEY,clearPlanRevisionCounter,planRevisionResetRequest,applyPendingPlanRevisionReset} from "./reset-plan-revision.mjs";
 import {resolvePlanRevisionBudget, resolveSpecRevisionBudget} from "./plan-revision-budget.mjs";
 import {ownerPidPath, writeOwnerPid, readOwnerPid, verifyOwnerPid, removeOwnerPid, findRepoLiveRuns} from "./owner-pid.mjs";
@@ -40,6 +45,8 @@ export {stopIfBriefExceedsCap};
 export {
   handleCappedPlanReviewerWithoutVerdict,
   handleCappedPlanReviewerWithoutVerdict as handleCappedPlanReviewerWithoutVerdictForTests,
+  convertCappedPlanReviewerToFailFromNote,
+  convertCappedPlanReviewerToFailFromNote as convertCappedPlanReviewerToFailFromNoteForTests,
   handleCodeReviewerUnchangedNote,
   handleCodeReviewerUnchangedNote as handleCodeReviewerUnchangedNoteForTests,
   readOnlyContinuationNote,
@@ -56,7 +63,7 @@ export {
 export {openCodeSandboxModelWarnings as openCodeSandboxModelWarningsForTests};
 // Exported for offline tests of the live reset-request application path, which
 // otherwise only runs inside a live mission.
-export {applyPendingBudgetReset as applyPendingBudgetResetForTests, noteBudgetEscalationTrigger as noteBudgetEscalationTriggerForTests, maybeSwitchFromUnavailableEscalation as maybeSwitchFromUnavailableEscalationForTests, enforceAttemptFailure as enforceAttemptFailureForTests, resetAdapterRetryBudget as resetAdapterRetryBudgetForTests};
+export {applyPendingBudgetReset as applyPendingBudgetResetForTests, noteBudgetEscalationTrigger as noteBudgetEscalationTriggerForTests, maybeSwitchFromUnavailableEscalation as maybeSwitchFromUnavailableEscalationForTests, enforceAttemptFailure as enforceAttemptFailureForTests, enforceReviewOrVerifierAttemptFailure as enforceReviewOrVerifierAttemptFailureForTests, resetAdapterRetryBudget as resetAdapterRetryBudgetForTests};
 export { stageFilesChangedSinceReview, stageFilesChangedLine, recordReviewFailSnapshot, clearReviewFailSnapshot, speckitStageFilePaths, speckitGateNote, standalonePlanFeedbackNote, standaloneSpecFeedbackNote } from "./revision-files-changed.mjs";
 // F2b #23b: test-callable handler that records an orchestrator_exit event
 // without re-raising the signal. Accepts (signal, repo, state) or an options
@@ -108,14 +115,15 @@ import { changedFilesStat } from "./changed-files-stat.mjs";
 import { guardRelay, relayGuardEnabled } from "./relay-guard.mjs";
 import { nextRunSeq, writeWatchReportFile, noE2eReportNote, appendNoE2eNoteToReport, listRunsOldestNewest, watchRunsDir, staleRunningNote } from "./run-history.mjs";
 import { parseVitestGateLog, parseGateLogProgress } from "./watch-report.mjs";
+import { timeoutRerunPlan, timeoutRerunOutcome, timeoutRerunTemplate } from "./gate-timeout-rerun.mjs";
 import { updateSummary, updateSummaryForRunDir, scopeForRunDir } from "./watch-summary.mjs";
 import { recoverStaleRuns, markInterrupted } from "./run-recovery.mjs";
 import { recordCodeReviewRound, clearCodeReviewHistory, codeReviewerRoundLines, implementerEarlierRoundsText, codeReviewScopeKey, normalizePreviousStatuses, evaluateRereviewPreviousStatuses, buildRereviewPreviousRetryPrompt } from "./code-review-rounds.mjs";
-import { normalizeEscalationModel, scheduleEscalation, pendingEscalationModel, consumeEscalationFor, formatEscalationLog, recordVerifierRound, clearVerifierHistory, verifierRoundLines, scheduleNoProgressEscalation, formatNoProgressEscalationLog, formatNoProgressStopMessage, noProgressDecision, endNoProgressRound, budgetEscalationDecision, formatBudgetEscalationLog, budgetEscalationModel, implementerModelFor, clearBudgetEscalation, markEscalationUnavailable, formatEscalationUnavailableLog } from "./escalation-model.mjs";
+import { normalizeEscalationModel, scheduleEscalation, pendingEscalationModel, consumeEscalationFor, formatEscalationLog, recordVerifierRound, clearVerifierHistory, verifierRoundLines, docFrsOfTasks, verifierRepeatEscalation, formatVerifierRepeatEscalationMessage, verifierWideningEscalation, formatVerifierWideningMessage, scheduleNoProgressEscalation, formatNoProgressEscalationLog, formatNoProgressStopMessage, noProgressDecision, endNoProgressRound, budgetEscalationDecision, formatBudgetEscalationLog, budgetEscalationModel, implementerModelFor, clearBudgetEscalation, markEscalationUnavailable, formatEscalationUnavailableLog } from "./escalation-model.mjs";
 export { formatNoProgressStopMessage };
 import { OPERATOR_DECISIONS_STATE_KEY, OPERATOR_DECISIONS_HEADER, withOperatorDecisions, operatorDecisionsBlock, addOperatorDecision, clearOperatorDecisions, enqueueOperatorDecisionOp, applyOperatorDecisionQueue, removeOperatorDecisionQueue, operatorDecisionList } from "./operator-decisions.mjs";
-import { recordPlanReviewRound, seedPlanReviewHistory, clearPlanReviewHistory, planReviewPassNeedsConfirmation, planReviewConfirmationPending, planReviewConfirmationFailed, markPlanReviewConfirmationPending, markPlanReviewConfirmationFailed, clearPlanReviewConfirmation, planReviewRevisionCount, recordPlanReviewRevision, clearPlanReviewRevisions, planReviewerRoundLines, planReviewerConfirmationLines, plannerEarlierRoundsText, recordPlanReviewNotes, planReviewNotesText, recordPlanPassNotes, planPassNotesText, allPlanPassNotes, firstTaskPassNotes, firstGsdUnitPassNotes, planPassNoteEntries, applyPlanPassNoteMarks, phaseCodeReviewPassNotesText, finalReviewPassNotesText, formatPlanPassNotesLines, PLAN_REVIEW_FULL_LINE, PLAN_REVIEW_SEVERITY_LINE, demoteLowSeverityFindings, STANDALONE_SPEC_ANALYZE_LINE, isFullPlanReviewRound, isFirstPlanReviewRound, coverageTableInstruction, REVIEW_CONTINUATION_LINE, formatReviewBriefForContinuation, hasReviewContinuationSignal, parseTaskBlocks, changedTaskIds, taskSizeConfirmationLine, demoteUnchangedTaskSizeFindings, recordPlanReviewTaskHashes, getPlanReviewTaskHashes, extractSectionIds, sameSectionRedesignLine, PLAN_REVIEW_DEFECT_PATTERN_INSTRUCTION, PLAN_REVIEW_ROOT_FLAW_INSTRUCTION, DEFECT_PATTERN_PLAN_REVIEW_INSTRUCTION, PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION, PLAN_DEFECT_PATTERN_FIX_INSTRUCTION, PLAN_REVIEW_ROOT_FLAW_FIX_INSTRUCTION, PLANNER_DEFECT_PATTERN_FIX_INSTRUCTION, PLANNER_ROOT_FLAW_FIX_INSTRUCTION, previousSpeckitStage, nextSpeckitStage, recordSpeckitGateFindingCount, clearSpeckitGateFindingCounts, canCarryForwardSpeckitGate, evaluateSpeckitGateExhaustion, recordSpeckitCarriedFindings, getSpeckitCarriedFindings, clearSpeckitCarriedFindings, speckitCarriedFindingsPlannerNote, speckitCarriedFindingsReviewerNote, resolveSpeckitResumeFindings, formatSpeckitGateFailLabel, formatSpeckitGateNoVerdictMessage, buildSpeckitVerdictOnlyRetryPrompt } from "./plan-review-rounds.mjs";
-import { saveReviewFeedback, loadReviewFeedback, clearReviewFeedback, clearReviewFeedbackByPrefix, feedbackText, DEFECT_PATTERN_REVIEW_INSTRUCTION, DEFECT_PATTERN_FIX_INSTRUCTION, loadReviewOpenFindings, saveReviewOpenFindings, clearReviewOpenFindings, clearReviewOpenFindingsByPrefix, updateReviewOpenFindings, formatReviewOpenFindingsBrief, matchFinding } from "./review-feedback.mjs";
+import { recordPlanReviewRound, latestPlanReviewRoundReviewer, seedPlanReviewHistory, clearPlanReviewHistory, planReviewPassNeedsConfirmation, planReviewConfirmationPending, planReviewConfirmationFailed, markPlanReviewConfirmationPending, markPlanReviewConfirmationFailed, clearPlanReviewConfirmation, planReviewRevisionCount, recordPlanReviewRevision, clearPlanReviewRevisions, planReviewerRoundLines, planReviewerConfirmationLines, plannerEarlierRoundsText, recordPlanReviewNotes, planReviewNotesText, recordPlanPassNotes, planPassNotesText, allPlanPassNotes, firstTaskPassNotes, firstGsdUnitPassNotes, planPassNoteEntries, applyPlanPassNoteMarks, phaseCodeReviewPassNotesText, finalReviewPassNotesText, formatPlanPassNotesLines, PLAN_REVIEW_FULL_LINE, PLAN_REVIEW_SEVERITY_LINE, demoteLowSeverityFindings, STANDALONE_SPEC_ANALYZE_LINE, isFullPlanReviewRound, isFirstPlanReviewRound, coverageTableInstruction, REVIEW_CONTINUATION_LINE, formatReviewBriefForContinuation, hasReviewContinuationSignal, parseTaskBlocks, changedTaskIds, taskSizeConfirmationLine, demoteUnchangedTaskSizeFindings, recordPlanReviewTaskHashes, getPlanReviewTaskHashes, extractSectionIds, sameSectionRedesignLine, PLAN_REVIEW_DEFECT_PATTERN_INSTRUCTION, PLAN_REVIEW_ROOT_FLAW_INSTRUCTION, DEFECT_PATTERN_PLAN_REVIEW_INSTRUCTION, PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION, PLAN_DEFECT_PATTERN_FIX_INSTRUCTION, PLAN_REVIEW_ROOT_FLAW_FIX_INSTRUCTION, PLANNER_DEFECT_PATTERN_FIX_INSTRUCTION, PLANNER_ROOT_FLAW_FIX_INSTRUCTION, previousSpeckitStage, nextSpeckitStage, recordSpeckitGateFindingCount, clearSpeckitGateFindingCounts, canCarryForwardSpeckitGate, evaluateSpeckitGateExhaustion, recordSpeckitCarriedFindings, getSpeckitCarriedFindings, clearSpeckitCarriedFindings, speckitCarriedFindingsPlannerNote, speckitCarriedFindingsReviewerNote, resolveSpeckitResumeFindings, formatSpeckitGateFailLabel, formatSpeckitGateNoVerdictMessage, buildSpeckitVerdictOnlyRetryPrompt } from "./plan-review-rounds.mjs";
+import { saveReviewFeedback, loadReviewFeedback, loadReviewFeedbackSource, clearReviewFeedback, clearReviewFeedbackByPrefix, feedbackText, DEFECT_PATTERN_REVIEW_INSTRUCTION, DEFECT_PATTERN_FIX_INSTRUCTION, loadReviewOpenFindings, saveReviewOpenFindings, clearReviewOpenFindings, clearReviewOpenFindingsByPrefix, updateReviewOpenFindings, formatReviewOpenFindingsBrief, matchFinding } from "./review-feedback.mjs";
 export {
   DEFECT_PATTERN_REVIEW_INSTRUCTION,
   DEFECT_PATTERN_FIX_INSTRUCTION,
@@ -136,6 +144,7 @@ export const IMPLEMENTER_RETRY_FEEDBACK_HEADING =
 import { taskLabel, recordFindingTasks, loadFindingTasks, carryDecision, findingsForTask, renderHandledFindings, fixPassBriefExcerpts, clearFindingTasks, clearFindingTasksByPrefix, FINDING_TASKS_STATE_KEY, recordTaskOwnership, loadTaskOwnership, clearTaskOwnership, TASK_OWNERSHIP_STATE_KEY, executePendingCrossPhaseRepairs, rebuildTaskOwnership, collectOverlapReverifyBatch, buildCombinedOverlapReverifyBrief, runCombinedOverlapReverify } from "./finding-task-locality.mjs";
 import { runFinalReviewFixRounds, finalReviewNextStep, runCappedFixSessions, parseGateGreenFiles, isNoWorkPerformed, isReviewerFeedbackFixPass, buildNoWorkAnswerSection } from "./final-review-fix-rounds.mjs";
 import { classifyGateFailures, parseGateFailures, taskLinkedTestFiles, formatGateFailureEscalation } from "./gate-failure-locality.mjs";
+import { classifyGateCommandKind, isIndependentPostTestCommand, classifyRedGate, buildRedGateFindings, mergeIsolatedGateFindings, formatRedGateReportLine } from "./red-gate-classifier.mjs";
 import { importsDeltaFile } from "./gate-locality-imports.mjs";
 import { checkGateBaseline, resolveGateTestFile } from "./gate-baseline-locality.mjs";
 import { findUnexpectedScratchFiles, unexpectedNewFilesNote } from "./scratch-file-locality.mjs";
@@ -144,8 +153,9 @@ import {mapPathIntoEnvelope, SANDBOX_HOME} from "./execution-envelope.mjs";
 import {resolveAdapterTransport} from "./adapter-transport.mjs";
 import {findCodexRollout, codexUsageFromRollout, deleteCodexRollout, reconcileLiveCodexRolloutUsage, resolveCodexHomes} from "./codex-rollout.mjs";
 export { resolveCodexHomes };
+import {docsOnlyGateCommands, greenFingerprint, hasNonDocChange, repoFingerprint} from "./gate-docs-only.mjs";
 import {ensureBaseline, hasBaseline, removeBaseline, scopedDelta, scopedDeltaChunks, sanitizeKeySegment, scopedDeltaBeginMarker, SCOPED_DELTA_END_MARKER, listWorktreeEntries, rebaseBaselineOntoHead, headMovedSinceBaseline, boundDeltaChunks, boundDeltaChunksDetail, diffLineCounts, DEFAULT_DELTA_BUDGET_CHARS} from "./implementation-baseline.mjs";
-import {buildStandaloneHandoff, boundedDeltaBody, MISSION_FINAL_SECURITY_LINE, specFrCheckLine, formatOperatorPhaseEdits, parseIncompleteSignal, parsePlanningIncompleteSignal, parseFoundEntries, sanitizeSummary, truncationWarning, reviewTruncationResult, formatGateResult, resolveGateDurations} from "./standalone-handoff.mjs";
+import {buildStandaloneHandoff, boundedDeltaBody, MISSION_FINAL_SECURITY_LINE, MISSION_FINAL_CROSS_PHASE_LINE, specFrCheckLine, formatOperatorPhaseEdits, parseIncompleteSignal, parsePlanningIncompleteSignal, parseFoundEntries, sanitizeSummary, truncationWarning, reviewTruncationResult, formatGateResult, resolveGateDurations} from "./standalone-handoff.mjs";
 import {applyRedGateOverride, persistRedGateOverride} from "./verifier-red-gate-override.mjs";
 import {handlePlanningContinuation, planningNoProgressTouchedFiles, clearPlanningContinuations, clearPlanningContinuationScope, hasSpentPlanningContinuations, PLANNING_CONTINUATION_SCOPES} from "./planning-continuation.mjs";
 import {ensurePhaseBriefForCheckpoint, phaseBriefRelativePath, regenerateAllPhaseBriefs, validateAndReconcilePhaseBriefs} from "./role-progress-brief.mjs";
@@ -154,9 +164,9 @@ import {stableTaskIds} from "./role-progress-ids.mjs";
 import {prepareTaskInvocation, commitTaskResult, evaluateCrashResume} from "./role-progress-commit.mjs";
 import {attributionMap, changedPaths as attributedChangedPaths, detectWorkAhead} from "./task-attribution.mjs";
 import { canReuseFailedReviewOnResume } from "./review-resume-reuse.mjs";
-import { stageFilesChangedSinceReview, stageFilesChangedLine, recordReviewFailSnapshot, clearReviewFailSnapshot, speckitStageFilePaths, speckitGateNote, standalonePlanFeedbackNote, standaloneSpecFeedbackNote, gsdStageFiles } from "./revision-files-changed.mjs";
+import { stageFilesChangedSinceReview, stageFilesChangedLine, recordReviewFailSnapshot, clearReviewFailSnapshot, speckitStageFilePaths, speckitGateNote, standalonePlanFeedbackNote, standaloneSpecFeedbackNote, gsdStageFiles, formatRejectionHeader } from "./revision-files-changed.mjs";
 import {parseTaskResultContract} from "./task-result-contract.mjs";
-import {taskSizingRuleText, taskSizeReviewText, SAME_FILE_SPLIT_RULE, resolveTaskSizeTargetTurns, resolveMaxPhaseTasks, resolveMinPhaseTasks, resolvePerTaskLimits, resolvePerRoleLimits, resolveFinalReviewMaxTurns, checkCapBreach, capUnitLabel, growingTerm, evaluateCapGraceWindow, checkWrapupTrigger, sessionStoreRelDir, sessionStoreSandboxSubpath, wrapUpSessionStoreSubpath, copyWrapUpSessionStore, consumeContinuation, clearContinuationRound, clearTaskContinuation, recordRolloverDeadEnd, readRolloverDeadEnds, clearRolloverDeadEnds, deadEndTail, sessionWorkDigest, resolveHandoffMaxChars, resolveHandoffNoteMaxChars, resolveHandoffWrapupTokens, handoffNoteRelPath, continuationBudgetKey, CONTINUATION_BUDGET_KEY_PREFIX, resolveContinuationAllowance, RELAY_TIMEOUT_DEFAULT_MS, HANDOFF_WRAPUP_TOKENS_DEFAULT, PER_ROLE_WRAPUP_TOKENS_DEFAULT, WRAPUP_MAX_TURNS, WRAPUP_TIMEOUT_MS, SESSION_STORE_WARN_BYTES, recordGenerationProgress, resolveNoProgressGenerations, clearNoProgress, noProgressDisplayLabel, handoffNoteCitedExcerpts, resolveIdleHangMs, resolveFirstOutputMs, resolveMaxSilenceMs, isHandoffNoteFresh, buildOrchestratorFallbackNote, scratchHandoffNotePath, SCRATCH_HANDOFF_NOTE_DEFAULT_DIR, pickFresherHandoffNote, handoffBudgetReminder, mergeFallbackWithPreviousNote, resolveBackstopRawTokens, evaluateBackstopBreach, recordBackstopFiring, readBackstopFirings, clearBackstopFirings, backstopLedgerKey, evaluateBackstopEscalation, handleRoleBackstopFiring, resolveSessionNumber, carriedScratchDir, copyCarriedScratch, seedPreviousScratch, deleteCarriedScratch, noteSaysOnlyGateLeft, noteSaysRevisionDone, noteSaysReviewComplete, buildWrapUpPrompt, runModelWrapUpTurn, readCarriedScratchReportText, reviewSessionProgress, extractBlockingFindingsFromReviewNote, isReviewHandoffRole, appendReviewBackstopFallbackSection} from "./per-task-budget.mjs";
+import {taskSizingRuleText, taskSizeReviewText, SAME_FILE_SPLIT_RULE, resolveTaskSizeTargetTurns, resolveMaxPhaseTasks, resolveMinPhaseTasks, resolvePerTaskLimits, resolvePerRoleLimits, resolveFinalReviewMaxTurns, checkCapBreach, capUnitLabel, growingTerm, evaluateCapGraceWindow, checkWrapupTrigger, sessionStoreRelDir, sessionStoreSandboxSubpath, wrapUpSessionStoreSubpath, copyWrapUpSessionStore, consumeContinuation, clearContinuationRound, clearTaskContinuation, recordRolloverDeadEnd, readRolloverDeadEnds, clearRolloverDeadEnds, deadEndTail, sessionWorkDigest, resolveHandoffMaxChars, resolveHandoffNoteMaxChars, resolveHandoffWrapupTokens, handoffNoteRelPath, continuationBudgetKey, CONTINUATION_BUDGET_KEY_PREFIX, resolveContinuationAllowance, RELAY_TIMEOUT_DEFAULT_MS, HANDOFF_WRAPUP_TOKENS_DEFAULT, PER_ROLE_WRAPUP_TOKENS_DEFAULT, WRAPUP_MAX_TURNS, WRAPUP_TIMEOUT_MS, SESSION_STORE_WARN_BYTES, recordGenerationProgress, resolveNoProgressGenerations, clearNoProgress, noProgressDisplayLabel, handoffNoteCitedExcerpts, resolveIdleHangMs, resolveFirstOutputMs, resolveMaxSilenceMs, isHandoffNoteFresh, buildOrchestratorFallbackNote, scratchHandoffNotePath, SCRATCH_HANDOFF_NOTE_DEFAULT_DIR, pickFresherHandoffNote, handoffBudgetReminder, mergeFallbackWithPreviousNote, resolveBackstopRawTokens, evaluateBackstopBreach, recordBackstopFiring, readBackstopFirings, clearBackstopFirings, backstopLedgerKey, evaluateBackstopEscalation, handleRoleBackstopFiring, resolveSessionNumber, carriedScratchDir, copyCarriedScratch, seedPreviousScratch, deleteCarriedScratch, noteSaysOnlyGateLeft, noteSaysRevisionDone, noteSaysReviewComplete, buildWrapUpPrompt, runModelWrapUpTurn, readCarriedScratchReportText, reviewSessionProgress, reviewSessionHasInitialProgress, extractBlockingFindingsFromReviewNote, extractRemainingSection, isReviewHandoffRole, appendReviewBackstopFallbackSection, buildCarriedReviewFallbackNote} from "./per-task-budget.mjs";
 import {createIdleWatch, noteIdleOutput, noteIdleStdoutChunk, noteIdleStderrText, evaluateIdleWatch, formatIdleHangMessage, formatRateLimitedMessage, adapterMarkerFor, extractSessionIdFromChunk, noteIdleSessionId, killStuckPagers, IDLE_HANG_KILL_GRACE_MS, FREE_QUOTA_REASON, PROVIDER_BALANCE_REASON} from "./idle-hang-watchdog.mjs";
 import {deriveRoleDeadline, deriveFinalReviewDeadline, collectRoleSamples, ROLE_DEADLINE_FLOOR_MS} from "./role-deadline.mjs";
 import {assembleAdapterLaunchPlan} from "./launch-plan.mjs";
@@ -176,10 +186,10 @@ import {
 } from "./opencode-credentials.mjs";
 import {runFailedBeforeFirstStep, isSessionNotFound, storedSessionMatches} from "./session-reset.mjs";
 import {failedRunDidWork, appendFailureHandoff} from "./failure-handoff.mjs";
-import {decideRoleFallback, resolveEffectiveRoleModel, formatRoleFallbackLog, decideRoleFallbackRetry, stampStickyFallback, staleStickyFallback, markExhausted, isExhausted, pruneExhausted, skipExhaustedRoleModel, canonicalModelId, extractExhaustedUntilIso} from "./role-fallback.mjs";
+import {decideRoleFallback, resolveEffectiveRoleModel, formatRoleFallbackLog, formatExhaustedSkipLog, describeModel, decideRoleFallbackRetry, stampStickyFallback, staleStickyFallback, markExhausted, isExhausted, pruneExhausted, skipExhaustedRoleModel, canonicalModelId, extractExhaustedUntilIso} from "./role-fallback.mjs";
 import {detectModelNotFoundFailure, formatPrimaryModelFallbackLine, primaryModelFallbackEntries} from "./primary-model-fallback.mjs";
 import {setTaskCheckboxes, applyTaskCheckboxStates} from "./speckit-task-state.mjs";
-import {CHECKPOINT_STATE_KEY, createCheckpoint, validateCheckpoint, isCheckpointForPhase, resumeStage, isApprovalReuseStage, phaseTaskDigest, deltaDigest, evaluatePlanningGate, decideTransition, emptyRoleProgress, retryPauseStageOf, shouldRetryPause, getCachedGateResult, setCachedGateResult, recordContinuationGateResult, takeContinuationGateResult, clearContinuationGateResult, getLastGateResult, recordLastGateResult, skipCheckpointStage} from "./phase-stage-checkpoint.mjs";
+import {CHECKPOINT_STATE_KEY, createCheckpoint, validateCheckpoint, isCheckpointForPhase, resumeStage, isApprovalReuseStage, phaseTaskDigest, deltaDigest, evaluatePlanningGate, decideTransition, decideFunctionalRestartTransition, emptyRoleProgress, retryPauseStageOf, shouldRetryPause, getCachedGateResult, setCachedGateResult, recordContinuationGateResult, takeContinuationGateResult, clearContinuationGateResult, getLastGateResult, recordLastGateResult, skipCheckpointStage} from "./phase-stage-checkpoint.mjs";
 import {validatePendingCheckboxSnapshot} from "./pending-checkbox-snapshot.mjs";
 import {rebasePhaseCheckpointDrift} from "./phase-delta-rebase.mjs";
 import {buildSecurityChecklistSection} from "./security-checklist.mjs";
@@ -191,6 +201,7 @@ import {guardStage} from "./stage-guards.mjs";
 import {findAnchoredTests, formatAnchoredTestsSection} from "./anchored-tests.mjs";
 import {shouldWaitRateLimitReset, __rateLimitWaitHooks, parseRateLimitResetMs} from "./rate-limit-wait.mjs";
 import {waitForNetworkRecovery, applyNetworkWaitExhaustedEvidence, __networkWaitHooks} from "./network-wait.mjs";
+import {runPrecheckCommands} from "./phase-precheck.mjs";
 
 export {__rateLimitWaitHooks, parseRateLimitResetMs, __networkWaitHooks};
 
@@ -403,6 +414,48 @@ export function reportManualTasks(s, { reportFile = null, repoRoot = repo } = {}
     }
   }catch{}
 }
+export function recordAcceptedOfflineLimitFindings(s, scope, previous){
+  if(!s || typeof s!=="object") return [];
+  const entries=normalizePreviousStatuses(previous).filter(p=>p.status==="accepted_offline_limit");
+  if(!entries.length) return [];
+  if(!Array.isArray(s.acceptedOfflineLimitFindings)) s.acceptedOfflineLimitFindings=[];
+  const seen=new Set(s.acceptedOfflineLimitFindings.map(e=>String(e?.finding??e??"").toLowerCase().replace(/\s+/g," ").trim()));
+  for(const entry of entries){
+    const text=String(entry.finding||"").replace(/\s+/g," ").trim();
+    if(!text) continue;
+    const key=text.toLowerCase();
+    if(seen.has(key)) continue;
+    seen.add(key);
+    s.acceptedOfflineLimitFindings.push({finding:text,...(scope?{scope}:{})});
+  }
+  return s.acceptedOfflineLimitFindings;
+}
+export function reportAcceptedOfflineLimitFindings(s, { reportFile = null, repoRoot = repo } = {}){
+  try{
+    const list=Array.isArray(s?.acceptedOfflineLimitFindings)?s.acceptedOfflineLimitFindings.filter(e=>e&&typeof e.finding==="string"&&e.finding.trim()):[];
+    if(!list.length) return;
+    const lines=list.map(e=>`- ${e.scope?`[${e.scope}] `:""}${e.finding.trim()} — accepted (offline limit)`);
+    const text=`Findings accepted (offline limit):\n${lines.join("\n")}`;
+    console.log(`\n${text}`);
+    const mission=missionDirFor(repoRoot,s);
+    const targetFile=reportFile || (mission ? path.join(repoRoot,".autopilot","missions",mission,"REPORT.md") : null);
+    if(!targetFile) return;
+    if(fs.existsSync(targetFile)){
+      const cur=fs.readFileSync(targetFile,"utf8");
+      const sectionRegex=/(?:^|\n\n)(?:Findings accepted \(offline limit\):|=== Findings accepted \(offline limit\) ===)\n[\s\S]*?(?=(?:\r?\n\r?\n[^\n]|$))/;
+      const match=cur.match(sectionRegex);
+      if(match){
+        const isAtStart=match.index===0;
+        const replacement=isAtStart?text:`\n\n${text}`;
+        fs.writeFileSync(targetFile,cur.replace(sectionRegex,replacement));
+      }else{
+        fs.writeFileSync(targetFile,`${cur.replace(/\n+$/,"")}\n\n${text}\n`);
+      }
+    }else if(reportFile){
+      fs.writeFileSync(targetFile,`${text}\n`);
+    }
+  }catch{}
+}
 export function skipManualTasksInPhase(phaseTasks, s, { phaseName = "", phaseIndex = null, markCheckboxes = setTaskCheckboxes, save = saveState, refresh = refreshWatchReport, log = console.log } = {}){
   const {manual, automated}=splitManualTasks(phaseTasks);
   if(!manual.length) return {manual, automated};
@@ -452,6 +505,8 @@ function finalizeMissionComplete(s){
   // function, so their counters and failure evidence are preserved.
   delete s.finalReviewFixRoundsUsed;
   delete s.finalReviewStarted;
+  delete s.finalGate;
+  delete s.finalGateFixRounds;
   // Mission 062 task 1.3: gate-green evidence (s.gateGreenFiles, sorted
   // array + s.gateGreenMission tie, see recordGateGreenFiles below) is
   // this mission's property too — never inherited by the next mission.
@@ -464,6 +519,7 @@ function finalizeMissionComplete(s){
   reportNotRunInMissions(s);
   reportPlanPassNotes(s);
   reportManualTasks(s);
+  reportAcceptedOfflineLimitFindings(s);
   s.phase="complete";s.step="human_commit";
   saveState(s);
   // Success-only: free this mission's per-run scratch dirs. Never fails the mission.
@@ -539,7 +595,7 @@ const MISSION_SCOPED_STATE_KEYS=Object.freeze([
   TASK_OWNERSHIP_STATE_KEY,
   // TASK-39 follow-up: the fixture-git-block warning is THIS mission's
   // property — shown in the next brief/WATCH-REPORT, never inherited.
-  "fixtureGitBlockWarning","fixtureGitBlockWarningPhaseIndex","gitGuardWarning",
+  "fixtureGitBlockWarning","fixtureGitBlockWarningPhaseIndex","gitGuardWarning","unattributedTouchedFiles",
   // Mission 087 task 2.1: sticky per-role fallback model. Roles start on
   // their primary; a RATE_LIMITED run switches s.activeRoleModels[role] to
   // the next fallback (see the choke point after the idleBreach override
@@ -550,6 +606,8 @@ const MISSION_SCOPED_STATE_KEYS=Object.freeze([
   "finalReviewSkipped",
   // Backlog #9: mission-final review started for THIS mission only.
   "finalReviewStarted",
+  "finalGate",
+  "finalGateFixRounds",
   // Pending #22: one-round escalation model bookkeeping + verifier round history.
   "escalationSwitches","escalationPending","verifierHistory","noProgressEscalations","budgetEscalations","escalationUnavailable",
   // Backlog #8: manual check notes already recorded this run (per phase)
@@ -571,6 +629,8 @@ const MISSION_SCOPED_STATE_KEYS=Object.freeze([
   "operatorPhaseEdits",
   // Backlog #6: single verdict-only review turns run on cap when only gate left.
   "verdictOnlyTurns",
+  // Backlog #4: findings accepted under the offline-tool limit.
+  "acceptedOfflineLimitFindings",
   // Backlog #9(d): consecutive capped plan_reviewer sessions without a verdict
   // on the same scope. THIS mission's stop decision; never inherited.
   "planReviewCappedNoVerdict",
@@ -1539,6 +1599,11 @@ function noteCommand(args=[]){
     // Apply anything an earlier live run left queued first, so order holds.
     applyOperatorDecisionQueue(s,repo);
     if(clear) clearOperatorDecisions(s); else addOperatorDecision(s,text,at);
+    // A new binding decision starts a fresh widening streak after this stop.
+    if(!clear && s.step==="verifier_widening_finding") {
+      for(const rounds of Object.values(s.verifierHistory||{}))
+        if(Array.isArray(rounds)) for(const round of rounds) delete round.identities;
+    }
     saveState(s);
     console.log(clear?"Operator decisions cleared.":"Decision recorded; the next planner/reviewer/implementer brief carries it.");
   }
@@ -1619,6 +1684,7 @@ function findingCommand(args=[]){
           removed+=round.findings.length-kept.length;
           round.findings=kept;
         }
+        if(Array.isArray(round.identities)) round.identities=round.identities.filter((entry)=>!match(entry?.text));
         if(Array.isArray(round.previous)){
           const kept=round.previous.filter((p)=>!match(p?.finding));
           removed+=round.previous.length-kept.length;
@@ -1878,13 +1944,18 @@ function resetPlanRevisionCommand(s, {dryRun = false} = {}){
   return 0;
 }
 // Backlog #17: `ap reset --scope fallback:<role>` clears that role's sticky
-// fallback and tried-free list. Offline only: a live run would overwrite it.
+// fallback and tried-free list. A live run applies the request itself.
 function resetFallbackCommand(s,role){
   const dryRun=Boolean(arguments[2]?.dryRun);
+  if(!role){ console.error("ap reset: fallback scope requires a role."); return 1; }
   const found=stopLivePid();
   if(found.pid||(Array.isArray(found.ambiguous)&&found.ambiguous.length)){
-    console.error(`ap reset: a run is alive — stop it first (\`ap stop\`), then \`ap reset --scope fallback:${role}\` (or a bare \`ap reset\`, which a live run applies itself).`);
-    return 1;
+    if(!dryRun){
+      fs.mkdirSync(path.dirname(pendingResetPath()),{recursive:true});
+      enqueueResetRequest(pendingResetPath(),{key:`fallback:${role}`,scope:`fallback:${role}`,at:now(),requestedBy:"ap reset",requestedPid:process.pid});
+    }
+    console.log(`Reset 'fallback:${role}' ${dryRun?"would be queued":"queued"}; it applies at the next start of ${role}.${dryRun?" dry run — nothing changed":""}`);
+    return 0;
   }
   const had=s.activeRoleModels?.[role]; const tried=s.triedFreeModels?.[role];
   // Backlog #18: only the entries THIS role marked exhausted are cleared.
@@ -2702,6 +2773,19 @@ function recordAttemptFailure(c,s,taskScope,results,gate,{persist=true}={}){
   if(!observedFailure) observedFailure=failure("INTERNAL_CONTRACT_ERROR","orchestrator",false,[{source:"attempt",message:"Attempt failed without a classified cause."}]);
   const sourceResult=results.find(result=>result?.failure===observedFailure)||null;
   observedFailure={...observedFailure,sourceRole:sourceResult?.role||null,adapter:sourceResult?.adapter||null};
+  const retryTaskKey=`${taskScope}:${sourceResult?.role||"unknown"}:${sourceResult?.taskRef||"phase"}`;
+  const retryNote=readHandoffNote(s?.mission,sourceResult?.taskRef);
+  const stalled=recordInfrastructureRetryStall(s,{failure:observedFailure,taskKey:retryTaskKey,note:retryNote});
+  if(stalled.stop){
+    const budget={allowed:false,budget:"identicalInfrastructureRetryLimit",used:stalled.retries,limit:stalled.retries,scope:retryTaskKey};
+    s.lastFailure=observedFailure;
+    s.lastFailureBudget=budget;
+    s.phase="escalated";
+    s.step="identical_infrastructure_retries";
+    s.phaseCheckpointError={code:"IDENTICAL_INFRASTRUCTURE_RETRIES",evidence:{task:retryTaskKey,failureClass:observedFailure.class,noteHash:stalled.noteHash,retries:stalled.retries}};
+    if(persist) saveState(s);
+    return {failure:observedFailure,budget,scope:retryTaskKey,stalled};
+  }
   const scope=failureBudgetScope(observedFailure,taskScope,sourceResult);
   // A live `ap reset` request is honoured HERE, at the one decision point every
   // role's failure passes through, for the scope about to be recorded — so the
@@ -2720,6 +2804,12 @@ function recordAttemptFailure(c,s,taskScope,results,gate,{persist=true}={}){
 function enforceAttemptFailure(c,s,taskScope,results,gate,{returnEscalation=false}={}){
   const recorded=recordAttemptFailure(c,s,taskScope,results,gate);
   if(recorded.budget.allowed) return recorded;
+  if(recorded.stalled?.stop){
+    const message=infrastructureRetryStallMessage({failure:recorded.failure,scope:recorded.scope,retries:recorded.stalled.retries});
+    if(returnEscalation) return {...recorded,escalate:{step:"identical_infrastructure_retries",message}};
+    saveState(s);
+    die(message);
+  }
   // Backlog #11: when an adapter/infrastructure error exhausts retry budget on an
   // escalation model, do not die — the implementation loop switches back to the normal model.
   const sourceResult = results?.find(r => r?.failure === recorded.failure) || results?.[results.length - 1] || null;
@@ -2755,6 +2845,29 @@ function enforceAttemptFailure(c,s,taskScope,results,gate,{returnEscalation=fals
   s.step=naming.step;
   saveState(s);
   die(message);
+}
+// Backlog #7: shared by all 4 code-review / verifier FAIL sites (standalone + SpecKit).
+// When a functional failure (implementation/verification domain) exhausts its budget,
+// persist the restart -> implementer checkpoint (revision + 1, approvals cleared) BEFORE
+// setting phase="escalated" and dying, so `ap reset` -> `ap run` resumes at Implementer
+// with the saved findings instead of re-running the reviewer/verifier.
+function enforceReviewOrVerifierAttemptFailure({c,s,taskScope,results,gate,checkpoint,applyTransition,persistState=saveState,fail=die}){
+  const recorded=enforceAttemptFailure(c,s,taskScope,results,gate,{returnEscalation:true});
+  if(!recorded.escalate){
+    noteBudgetEscalationTrigger(s,c,taskScope,recorded.budget);
+    const nextCheckpoint=applyTransition(decideTransition(checkpoint,recorded));
+    s[CHECKPOINT_STATE_KEY]=nextCheckpoint;persistState(s);
+    return nextCheckpoint;
+  }
+  const domain=recorded.failure?.domain;
+  if(domain==="implementation"||domain==="verification"){
+    const nextCheckpoint=applyTransition(decideFunctionalRestartTransition(checkpoint,recorded.failure));
+    s[CHECKPOINT_STATE_KEY]=nextCheckpoint;
+  }
+  s.phase="escalated";
+  s.step=recorded.escalate.step;
+  persistState(s);
+  fail(recorded.escalate.message);
 }
 // TASK-14 (planning-review infra/functional split), call sites 1-2:
 // classify-then-record-then-decide for a non-PASS `plan_reviewer` outcome.
@@ -3321,12 +3434,21 @@ function roleNameForBuild(state){return state.__relayRoleName||"implementer";}
 function checkLoose(cwd,before,after,refsChanged,changedFields){
   return before.head===after.head && !refsChanged && changedFields.length===1 && changedFields[0]==="objects"?looseObjectGrowthHasCommit(cwd,before,after):null;
 }
-function makeRelayResult({roleName,role,a,p,args,invocationVerification,output,sessionId=null,before,after,guard,started,finished,reviewContract,cwd,readOnly,observations,envelopeApplied=false,usage=null,resolvedBinary,modelResolution=null,snapshotBeforeStartedAt=null,snapshotBeforeAt=null,snapshotAfterStartedAt=null,snapshotAfterAt=null,sessionNumber=null,planRevision=null,carriedForwardTasks=null}){
+export function makeRelayResult({roleName,role,a,p,args,invocationVerification,output,sessionId=null,before,after,guard,started,finished,reviewContract,cwd,readOnly,observations,events=null,envelopeApplied=false,usage=null,resolvedBinary,taskRef=null,modelResolution=null,snapshotBeforeStartedAt=null,snapshotBeforeAt=null,snapshotAfterStartedAt=null,snapshotAfterAt=null,sessionNumber=null,planRevision=null,carriedForwardTasks=null}){
   let guardEvents;
   let guardLogReadable=true;
   try{ guardEvents=readGuardLog(guard.logFile); }
   catch{ guardEvents=[]; guardLogReadable=false; }
-  const touchedFiles=touchedFilesBetween(before,after,cwd);
+  const rawTouchedFiles=touchedFilesBetween(before,after,cwd);
+  // Backlog #3: for read-only roles, leave a touched path unattributed only
+  // when structured event attribution is available AND every shell command the
+  // role ran is provably read-only (and no write/edit tool targeted that path).
+  // Otherwise fail closed and keep all touched paths attributed (strict).
+  const readOnlyAttribution=(readOnly && before.fingerprint!==after.fingerprint && rawTouchedFiles.length>0)
+    ? attributeReadOnlyTouchedFiles({adapter:role?.adapter,events,touchedFiles:rawTouchedFiles,cwd})
+    : {attributionAvailable:false,attributedFiles:rawTouchedFiles,unattributedFiles:[],evidence:[]};
+  const touchedFiles=readOnly?readOnlyAttribution.attributedFiles:rawTouchedFiles;
+  const unattributedTouchedFiles=readOnly?readOnlyAttribution.unattributedFiles:[];
   const toolMarkupDebrisFiles=(roleName==="implementer"&&!readOnly)?detectToolMarkupDebrisFiles(touchedFiles,before?.files):[];
   const readOnlyViolation=!!(readOnly && before.fingerprint!==after.fingerprint && touchedFiles.length>0);
   // Refs are the primary mutation signal: a commit, tag, branch move, or
@@ -3414,13 +3536,15 @@ function makeRelayResult({roleName,role,a,p,args,invocationVerification,output,s
     ...buildRuntimeResult({
       roleName, role, adapterId: role.adapter, adapter: a, processResult: p, output, invocation,
       startedAt: started, finishedAt: finished, sessionId,
-      touchedFiles, policy: { violation: policyViolation, warning: gitGuardWarning, gitMutationAttempted, commitDetected, readOnlyViolation, guardLogUnavailable, fixtureGitBlocksOnlyUnproven: fixtureGitBlocksOnlyUnproven, blockedNoMutation },
+      touchedFiles, policy: { violation: policyViolation, warning: gitGuardWarning, gitMutationAttempted, commitDetected, readOnlyViolation, guardLogUnavailable, fixtureGitBlocksOnlyUnproven: fixtureGitBlocksOnlyUnproven, blockedNoMutation, ...(unattributedTouchedFiles.length?{unattributedTouchedFiles}:{}) },
       contract,verdict,failure:relayFailure,observations,usage
     }),
+    ...(unattributedTouchedFiles.length?{unattributedTouchedFiles}:{}),
     ...(toolMarkupDebrisFiles.length?{toolMarkupDebrisFiles}:{}),
     model:role.model||null,
     reasoning:role.reasoning||null,
     variant:role.variant||null,
+    taskRef:taskRef||null,
     // Backlog #6(b): true only when the CLI's own diagnostic named a missing
     // model. Additive; false/absent on every ordinary run.
     ...(modelNotFound?{modelNotFound:true}:{}),
@@ -3710,6 +3834,10 @@ export function combineOwnNoteWithFallbackDigest(ownNote, fallbackNote, maxChars
   return combined.length > bound ? combined.slice(0, bound) : combined;
 }
 
+export function isRevisionRelayTask(roleName, readOnly, relayTask, planRevision) {
+  return (roleName==="planner" || roleName==="implementer") && !readOnly && ((typeof relayTask==="string" && (relayTask.includes("REJECTED the previous attempt") || relayTask.includes("This is a REVISION round") || relayTask.includes("Reviewer feedback from the previous attempt that MUST be addressed") || relayTask.includes("reviewer findings that MUST be addressed") || relayTask.includes("Plan reviewer feedback that MUST be addressed") || relayTask.includes("review FAIL (fix round"))) || (Number.isInteger(planRevision)&&planRevision>0));
+}
+
 async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,review=false,persistState=true,alwaysSave=false,fatal,includeError=true,requirements=[],taskFacts={},timeoutMs=null,taskRef=null,isWrapUp=false,runNote=null,capEnabled=false,contScope=null,planRevision=null,carriedForwardTasks=null,resultExtra=null,wrapUpScratchCopyTo=null,__fallbackDepth=0,__sessionRetry=false,__testCapBreach=null,__testEvents=null,__networkWaitState=null,wrapUpSessionStoreDir=null}={}){
   reloadConfigIfChanged(c);
   const fail=(m)=>{ if(fatal) return fatal(m); throw new Error(m); };
@@ -3728,6 +3856,16 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
   // effort/variant flags validated only against the primary adapter.
   let role=rawRole;
   try{
+    if(!__fallbackDepth&&!__sessionRetry&&!isWrapUp){
+      const reset=applyPendingFallbackReset(pendingResetPath(),s,roleName,now());
+      const authRetry=retryAuthFallbackAtRoleStart(s,roleName);
+      if(reset||authRetry){
+        clearRoleSession(s,roleName);
+        resume=false;
+        console.log(`fallback cleared: ${roleName} retrying configured primary (${reset?"operator reset":"authentication re-probe"})`);
+        if(persistState){ try{ saveState(s); }catch{} }
+      }
+    }
     if(syncStickyFallback(s,c,roleName)&&persistState){ try{ saveState(s); }catch{} }
     let effective=resolveEffectiveRoleModel(rawRole,s.activeRoleModels?.[roleName]??null);
     // Backlog #18: never spend a run on a model another role already found
@@ -3747,7 +3885,7 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
           const spent=s.exhaustedModels?.[canonicalModelId(effective)];
           const at=Date.parse(spent?.at);
           const ago=Number.isFinite(at)?Math.max(0,Math.floor((nowMs-at)/60000)):0;
-          console.log(`${formatRoleFallbackLog({role:roleName,from:effective,to:decision.next,reason:decision.autoDiscovered?"RATE_LIMITED, auto-discovered free model":"RATE_LIMITED"})} — skipped, exhausted by ${spent?.by??"unknown"} ${ago} min ago`);
+          console.log(formatExhaustedSkipLog({role:roleName,from:effective,to:decision.next,reason:decision.autoDiscovered?"RATE_LIMITED, auto-discovered free model":"RATE_LIMITED",by:spent?.by??"unknown",ago}));
           if(persistState){ try{ saveState(s); }catch{} }
           effective=resolveEffectiveRoleModel(rawRole,s.activeRoleModels?.[roleName]??null);
         }
@@ -4114,9 +4252,16 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
   if(typeof relayTask === "string"){
     relayTask = resolveHandoffPathsInBrief(relayTask, {repoRoot: promptRepository, scratchDir: promptScratch, useSandboxPaths: Boolean(attemptEnvelope)});
   }
+  const effectiveTimeoutMs=Number(timeoutMs)>0?Number(timeoutMs):(Number(c.policy?.relay_timeout_ms)>0?Number(c.policy.relay_timeout_ms):RELAY_TIMEOUT_DEFAULT_MS);
+  const priorTimeCut=mission && taskRef ? timeCutInstruction(readHandoffNote(mission,taskRef)) : "";
+  const timeBudgetBlock=[
+    (!isWrapUp && capEnabled ? timeBudgetReminder(effectiveTimeoutMs) : null),
+    priorTimeCut||null,
+  ].filter(Boolean).join("\n");
   const rawRelayTaskText=[
     `ROLE=${roleName}`,`REPOSITORY=${promptRepository}`,
     mission?`MISSION=${mission}`:null,
+    (typeof timeBudgetBlock === "string" && timeBudgetBlock) || null,
     (role?.adapter === "antigravity" && !(typeof relayTask === "string" && relayTask.includes("never build paths relative to your own brain/")))
       ? (typeof agyPathInstruction === "function" ? agyPathInstruction(promptRepository) : `Write files only with absolute paths inside ${promptRepository}; never build paths relative to your own brain/ or app-data directory.`)
       : null,
@@ -4175,7 +4320,8 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
   // inside buildRelayArgs and land the framed line in this sink; every other
   // adapter sends the raw prompt text on stdin unchanged.
   const relayStdin={text:null};
-  const args=buildRelayArgs(role,a,readOnly,resume,stateForRelay,{trustedEnvelope:attemptEnvelope, promptText: relayTaskText, stdinSink:relayStdin, forceResume:isWrapUp, scratchPath:promptScratch});
+  let args=buildRelayArgs(role,a,readOnly,resume,stateForRelay,{trustedEnvelope:attemptEnvelope, promptText: relayTaskText, stdinSink:relayStdin, forceResume:isWrapUp, scratchPath:promptScratch});
+  if(role.adapter==="antigravity") args=agyTimeoutArgs(args,effectiveTimeoutMs);
   // Backlog #7: an agy write role gets its own per-run `--settings` file with
   // command(...) grants for its role (read/search; plus test/build for the
   // implementer). Lives in this run's dir; read-only agy runs get none.
@@ -4276,6 +4422,7 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
       }
     }
     const permissionFiles=resolvePermissionFiles(effectiveCwd,a.permission_files);
+    const credentialFiles=resolvePermissionFiles(effectiveCwd,a.credential_files);
     const runtimeFiles=resolveRuntimeFiles(missionTransportGate.invocation.binary,a.runtime_siblings);
     // Task 15.4C3B: forward the already-discovered, unmutated
     // playwrightRuntimeForVerifier local (computed above against the
@@ -4308,7 +4455,7 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
       adapterProviderProfile:null,
       launchRequest:{binary:a.binary,args,stdin:relayStdinText},
       config:c,repo:effectiveCwd,scratchDir,readOnly:true,
-      permissionFiles,runtimeFiles,
+      permissionFiles,credentialFiles,runtimeFiles,
       playwrightRuntime: roleName==="verifier" ? playwrightRuntimeForVerifier : null,
       sharedCacheMount,sharedCacheCompanionMount,extraEnv:sharedCacheExtraEnv,
       // Backlog #26 Step B: implementer session-store bind (read-only roles
@@ -5064,8 +5211,7 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
   // driver-less adapter has no structured events to scan, so its only
   // option is the regex fallback over the full raw output.
   const sessionId=sessionIdFromEvents(events)||(driver?null:sessionFromOutput(out));
-  const result=makeRelayResult({roleName,role,a,p,args:missionTransport.invocation.args,invocationVerification,output:normalizedOutput,sessionId,before,after,guard,started,finished,reviewContract,cwd,readOnly,observations,envelopeApplied:executionEnvelope?.available===true,usage,resolvedBinary:missionTransport.invocation.binary,modelResolution,snapshotBeforeStartedAt,snapshotBeforeAt,snapshotAfterStartedAt,snapshotAfterAt,sessionNumber,planRevision:planRevisionValue,carriedForwardTasks:carriedForwardTasksValue});
-  result.workDigest=workDigest||null;
+  const result=makeRelayResult({roleName,role,a,p,args:missionTransport.invocation.args,invocationVerification,output:normalizedOutput,sessionId,before,after,guard,started,finished,reviewContract,cwd,readOnly,observations,events,envelopeApplied:executionEnvelope?.available===true,usage,resolvedBinary:missionTransport.invocation.binary,taskRef,modelResolution,snapshotBeforeStartedAt,snapshotBeforeAt,snapshotAfterStartedAt,snapshotAfterAt,sessionNumber,planRevision:planRevisionValue,carriedForwardTasks:carriedForwardTasksValue});
   // Mission 084 Phase 2 task 2.2 — snapshot reuse cache after-site: store
   // the fresh after-snapshot only on clean relays. A policy violation or
   // read-only breach clears the cache with a logged reason and stores
@@ -5097,6 +5243,18 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
     s.gitGuardWarning={...warning,at:new Date().toISOString()};
     const names=warning.subcommands?.length?` (${warning.subcommands.join(", ")})`:"";
     console.warn(`[git-guard] blocked ${warning.count} git command(s)${names} but the repository is unchanged — recorded as a warning, not a policy violation.`);
+  }
+  // Backlog #3: files changed outside a read-only role during the run are not
+  // attributed to the role. Warn once naming the path(s), record on mission
+  // state for the watch report, and keep the post-run baseline (after-snapshot
+  // is already cached above; also advance expectedWorkingFingerprint when it
+  // matched the pre-run baseline) so the next run does not re-report them.
+  if(Array.isArray(result.unattributedTouchedFiles)&&result.unattributedTouchedFiles.length>0){
+    console.warn(formatUnattributedTouchedWarning(result.unattributedTouchedFiles));
+    s.unattributedTouchedFiles={role:roleName,files:result.unattributedTouchedFiles,at:new Date().toISOString()};
+    if(!result.policyViolation && s.expectedWorkingFingerprint && s.expectedWorkingFingerprint===before.fingerprint && cwd===repo){
+      s.expectedWorkingFingerprint=after.fingerprint;
+    }
   }
   // Backlog #22: decoded-events digest for the rollover handoff (cap sites
   // below). Plain property — result.json carries it, finalMessage untouched.
@@ -5209,7 +5367,7 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
         decision=await extendFallbackWithFree({decision,role:roleName,roleConfig:c.roles?.[roleName]??null,activeModel:s.activeRoleModels?.[roleName]??null,failureClass:fallbackClass,noOutput:result?.idleHang?.noOutput===true,tried:s.triedFreeModels?.[roleName]??[],enabled:c.freeModelAutoFallback!==false,adapters:agents,discover:(a)=>agents[a]?discoverModelCatalog(agents[a]):[],exhausted:s.exhaustedModels,policy:c.policy,exclude:c.freeModelExclude??[],nowMs});
         if(decision?.action==="switch"&&decision.next){
           const fromPrimary=from.adapter===rawRole.adapter&&from.model===rawRole.model;
-          const stickyReason=(fromPrimary&&(freeQuotaExhausted||exhaustedUntilIso))
+          const stickyReason=fromPrimary&&fallbackClass==="AUTH_REQUIRED" ? "AUTH_REQUIRED" : (fromPrimary&&(freeQuotaExhausted||exhaustedUntilIso))
             ? (exhaustedUntilIso ? {...(freeQuotaExhausted?{reason:FREE_QUOTA_REASON}:{}),until:exhaustedUntilIso} : FREE_QUOTA_REASON)
             : undefined;
           s.activeRoleModels={...(s.activeRoleModels||{}),[roleName]:stampStickyFallback(decision.next,c.roles?.[roleName]??null,now(),stickyReason)};
@@ -5232,6 +5390,10 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
         }
       }
     }catch{}
+  }
+  const configuredTimeCap=roleName==="implementer" ? Number(c.policy?.per_task_timeout_ms) : Number(c.policy?.relay_timeout_ms);
+  if(!isWrapUp && capEnabled && !capBreach && configuredTimeCap>0 && effectiveTimeoutMs>=configuredTimeCap){
+    capBreach=classifyTimeCutContinuation(result,{timedOut:p.timedOut,adapter:role.adapter,elapsedMs:Date.parse(finished)-Date.parse(started),limitMs:effectiveTimeoutMs,failed:result.status!=="completed" || result.failure?.class==="STRUCTURED_OUTPUT_MISSING" || (roleName==="implementer" && !parseTaskResultContract(result.finalMessage??"").ok),hasResult:Boolean(result.verdict?.decision || (roleName==="implementer" && parseTaskResultContract(result.finalMessage??"").ok)),idle:idleBreach,policyViolation:result.policyViolation});
   }
   if(__testCapBreach) capBreach=__testCapBreach;
   if(capBreach){
@@ -5427,6 +5589,21 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
         });
       }else if(ownScratchNote){
         fallbackNote=combineOwnNoteWithFallbackDigest(ownScratchNote,fallbackNote,resolveHandoffNoteMaxChars(c?.policy));
+      }else if(isReviewHandoffRole(roleName)){
+        try{
+          let previousNoteText=null;
+          try{ previousNoteText=fs.readFileSync(path.join(repo,noteRel),"utf8"); }catch{ previousNoteText=null; }
+          if(previousNoteText && previousNoteText.trim()){
+            fallbackNote=buildCarriedReviewFallbackNote(previousNoteText,{
+              taskRef,
+              events,
+              adapterId:role.adapter,
+              repoRoot:repo,
+              capBreach,
+              maxChars:resolveHandoffNoteMaxChars(c?.policy),
+            });
+          }
+        }catch{}
       }else{
         try{
           let previousNoteText=null;
@@ -5516,6 +5693,19 @@ async function runRelay(roleName,task,c,s,{cwd=repo,readOnly=false,resume=false,
       }
     }
   }catch{}
+  if(capBreach?.type==="time" && (mission||s.mission) && taskRef){
+    const target=path.join(repo,handoffNoteRelPath(mission||s.mission,taskRef));
+    const command=lastTimeCutCommand(events);
+    let files=[];
+    try{ files=touchedFilesBetween(before,after,cwd); }catch{}
+    try{
+      fs.mkdirSync(path.dirname(target),{recursive:true});
+      fs.appendFileSync(target,`\n\n${timeCutSection({elapsedMs:Date.parse(finished)-Date.parse(started),command,files})}`);
+    }catch(error){ return failClosingWorkspace(`Could not write time-cut hand-off: ${error?.message||error}`); }
+  }
+  if(!capBreach && result.status==="completed" && taskRef && (result.verdict?.decision || parseTaskResultContract(result.finalMessage??"").ok)){
+    clearInfrastructureRetryStallsForTask(s,taskRef);
+  }
   result.executionPlaneSafety={
     envelopeAttempted:attemptEnvelope,
     envelopeApplied:executionEnvelope?.available===true,
@@ -5892,15 +6082,15 @@ function readGateGreenFilesSet(s, mission) {
 // Mission 093 Part 1 task 3.2 — resolve the per-mission watch-events target
 // and emit the gate_start event before any gate command runs. Kept out of
 // gates() so the pre-command prologue stays short.
-function gateWatchStart(repo,s){
+function gateWatchStart(repo,s,commands=[],opts={}){
   const missionDir = getMissionWatchDir(s);
-  const phase = s?.phaseIndex != null ? s.phaseIndex + 1 : null;
+  const phase = opts.phase !== undefined ? opts.phase : (s?.phaseIndex != null ? s.phaseIndex + 1 : null);
   if (missionDir) {
-    try { appendWatchEvent(missionDir, { type: "gate_start", phase, command: null, durationMs: null, ok: null }); } catch {}
+    try { appendWatchEvent(missionDir, { type: "gate_start", phase, ...(opts.label ? { label: opts.label } : {}), commands, command: null, durationMs: null, ok: null }); } catch {}
   }
   return {missionDir,phase};
 }
-async function gates(c,s,opts={}){
+export async function gates(c,s,opts={}){
   // Mission 084 Phase 2 task 2.4 (fix round 2/2) — the standalone and
   // SpecKit loops run gates(c,s) right before the read-only verifier relay.
   // Gate commands may mutate tracked files (scenario a: ignored or
@@ -5917,34 +6107,38 @@ async function gates(c,s,opts={}){
   // Backlog #4: a session kept for an earlier verifier run is never reused
   // across gate runs (the tree changed); release it first.
   await releasePhaseApp();
-  if(!(c.gates?.commands||[]).length) return {ok:true};
+  const commands=Array.isArray(opts.commands)?opts.commands:(c.gates?.commands||[]);
+  if(!commands.length) return {ok:true};
   const mission=missionDirFor(repo,s);
   const gatesDir=mission
     ? path.join(repo,".autopilot","missions",mission,"gates")
     : path.join(repo,".autopilot","runs",`gates-${randomUUID()}`);
   fs.mkdirSync(gatesDir,{recursive:true});
   const appCfg=appServerConfig(c);
-  if(!appCfg) return gateCommandsRun(c,s,mission,gatesDir,null);
+  cleanStaleAppServerArtifacts(repo, appCfg, (m)=>console.log(m));
+  if(!appCfg) return gateCommandsRun(c,s,mission,gatesDir,null,opts.docsOnlySkip,opts);
   // Backlog #3/#4: start the configured app server inside the phase's
   // isolated network namespace, run the gate commands in that same namespace
   // with APP_BASE_URL/PORT. A passing gate that is followed by the verifier
   // (opts.keepForVerifier) leaves the session up for that run; every other
   // outcome stops it here.
   const t0=Date.now();
-  const startLog=path.join(gatesDir,`phase-${s?.phaseIndex!=null?s.phaseIndex+1:"na"}-${t0}-app-server.log`);
+  const logPrefix=opts.logPrefix||`phase-${s?.phaseIndex!=null?s.phaseIndex+1:"na"}`;
+  const startLog=path.join(gatesDir,`${logPrefix}-${t0}-app-server.log`);
   const started=await startAppSession({cfg:appCfg,repo,baseEnv:process.env,log:(m)=>console.log(m),networkIsolation:c.gates?.network_isolation!==false});
   if(!started.ok){
     try{ fs.writeFileSync(startLog,started.tail+"\n"); }catch{}
-    const {missionDir:md,phase:ph}=gateWatchStart(repo,s);
+    const {missionDir:md,phase:ph}=gateWatchStart(repo,s,["app_server.start_command",...commands],opts);
     const durationMs=Date.now()-t0;
-    const result={ok:false,command:"app_server.start_command",shellBlocked:false,reason:"app-server-start-failed",exitCode:1,durationMs,logFile:startLog,tail:started.tail,results:[{command:"app_server.start_command",ok:false,exitCode:1,durationMs,logFile:startLog,tail:started.tail,shellBlocked:false}]};
-    if(md){ try{ appendWatchEvent(md,{type:"gate_result",phase:ph,command:null,durationMs,ok:false}); }catch{} }
+    const result={ok:false,commands:["app_server.start_command",...commands],command:"app_server.start_command",shellBlocked:false,reason:"app-server-start-failed",exitCode:1,durationMs,logFile:startLog,tail:started.tail,results:[{command:"app_server.start_command",ok:false,exitCode:1,durationMs,logFile:startLog,tail:started.tail,shellBlocked:false}]};
+    if(md){ try{ appendWatchEvent(md,{type:"gate_progress",phase:ph,...result.results[0]}); appendWatchEvent(md,{type:"gate_result",phase:ph,...(opts.label?{label:opts.label}:{}),commands:result.commands,results:result.results,command:null,durationMs,ok:false}); }catch{} }
+    console.log(`[${opts.label||"gate"}] ${gateCommandLines(result.commands,result.results).join(" · ")}`);
     console.log(`[app-server] gate failed: ${started.message}`);
     return result;
   }
   let keep=false;
   try{
-    const result=await gateCommandsRun(c,s,mission,gatesDir,started.session);
+    const result=await gateCommandsRun(c,s,mission,gatesDir,started.session,opts.docsOnlySkip,opts);
     keep=opts.keepForVerifier===true&&result?.ok===true;
     return result;
   }finally{
@@ -6032,7 +6226,13 @@ async function relayVerifierWithApp(task,c,s,options={},relayFn=relayAsync){
     await releasePhaseApp();
   }
 }
-async function gateCommandsRun(c,s,mission,gatesDir,appServer){
+export async function gateCommandsRun(c,s,mission,gatesDir,appServer,docsOnlySkip=null,opts={}){
+  const commands=Array.isArray(opts.commands)?opts.commands:(c.gates?.commands||[]);
+  const commandLabel=opts.commandLabel||"gates.commands";
+  const logPrefix=opts.logPrefix||`phase-${s?.phaseIndex!=null?s.phaseIndex+1:"na"}`;
+  const watchLabel=opts.label||null;
+  const skipFields=docsOnlySkip?{docsOnlySkip:true,greenRef:docsOnlySkip.greenRef}:{};
+  if(docsOnlySkip) console.log(`[gate] ${DOCS_ONLY_SKIP_NOTE} (green ref ${docsOnlySkip.greenRef})`);
   const {env:baseGateEnv,shellGuard}=guardedShell(repo,c.gates?.network_isolation!==false,c.gates?.env_allowlist||[]);
   let env=baseGateEnv;
   if(appServer){
@@ -6042,67 +6242,61 @@ async function gateCommandsRun(c,s,mission,gatesDir,appServer){
     // isolation is off by config (mode "host") is there nothing to join.
     if(appServer.joinPrefix) shellGuard.netnsJoinPrefix=appServer.joinPrefix;
   }
-  const {missionDir,phase}=gateWatchStart(repo,s);
+  const {missionDir,phase}=gateWatchStart(repo,s,commands,{phase:opts.phase,label:watchLabel});
   const results=[];
-  for(const command of c.gates.commands){
+  let firstFailure=null;
+  for(const command of commands){
+    if(firstFailure && !isIndependentPostTestCommand(command)) break;
     const t0=Date.now();
-    const logFile=path.join(gatesDir,`phase-${s?.phaseIndex!=null?s.phaseIndex+1:"na"}-${t0}.log`);
-    const p=await runGuardedCommand(repo,withAutopilotExclude(command),env,shellGuard,{label:"gates.commands",capture:true,logFile});
+    const logFile=path.join(gatesDir,`${logPrefix}-${t0}.log`);
+    let p=await runGuardedCommand(repo,withAutopilotExclude(command),env,shellGuard,{label:commandLabel,capture:true,logFile});
+    let resultLog=logFile, slowFiles=[];
+    if(p.status!==0&&!p.shellBlocked){
+      let original=""; try{original=fs.readFileSync(logFile,"utf8");}catch{}
+      const plan=timeoutRerunPlan(command,c.gates?.timeout_rerun_command,original);
+      if(plan){
+        const passed=[];
+        for(const [i,file] of plan.files.entries()){
+          const rerunLog=`${logFile}.timeout-rerun-${i}`;
+          const retry=await runGuardedCommand(repo,withAutopilotExclude(plan.commandFor(file)),env,shellGuard,{label:"gates.timeout_rerun",capture:true,logFile:rerunLog});
+          if(retry.status===0) passed.push(file);
+        }
+        const outcome=timeoutRerunOutcome(plan,passed);
+        slowFiles=outcome.slowFiles;
+        resultLog=`${logFile}.classified`;
+        fs.writeFileSync(resultLog,outcome.text);
+        p={...p,status:outcome.ok?0:p.status,tail:outcome.text};
+        for(const file of slowFiles) console.log(`${file}: slow under load (passed on isolated rerun)`);
+        if(mission && slowFiles.length){
+          try{fs.appendFileSync(path.join(repo,".autopilot","missions",mission,"REPORT.md"),`\n${slowFiles.map(file=>`- ${file}: slow under load (passed on isolated rerun)`).join("\n")}\n`);}catch{}
+        }
+      }else if(c.gates?.timeout_rerun_command==null&&!timeoutRerunTemplate(command,null)&&parseVitestGateLog(original)?.timeoutFiles?.length){
+        console.log(`[gate] timeout rerun disabled: could not derive rerun template for "${command}"; set tests.timeout_rerun_command to enable isolated reruns`);
+      }
+    }
     // Prefer the guarded-command measured durationMs (spawn-to-close wall
     // time); fall back to the local wall clock when it is missing (e.g. a
     // sync buffered result in tests).
     const wallMs=Date.now()-t0;
     const durationMs=(typeof p?.durationMs === "number" && Number.isFinite(p.durationMs) && p.durationMs>=0)?p.durationMs:wallMs;
     const ok = p.status===0;
-    results.push({command,ok,exitCode:p.status,durationMs,logFile,tail:p.tail,shellBlocked:!!p.shellBlocked,reason:p.shellBlockReason||undefined});
+    results.push({command,ok,exitCode:p.status,durationMs,logFile:resultLog,originalLogFile:resultLog!==logFile?logFile:undefined,slowFiles,tail:p.tail,shellBlocked:!!p.shellBlocked,reason:p.shellBlockReason||undefined});
     if (missionDir) {
-      try { appendWatchEvent(missionDir, { type: "gate_progress", phase, command, durationMs, ok }); } catch {}
+      try { appendWatchEvent(missionDir, { type: "gate_progress", phase, ...results[results.length-1] }); } catch {}
     }
-    if(p.status!==0){ recordGateDurations(s,results); recordGateGreenFiles(s,results,mission); 
-      let __gateCounts = null;
-      try {
-        let vf = null, vt = null, anyProgress = false, ap = 0, af = 0, at = 0;
-        let vitestSeen = false;
-        for (const r of results) {
-          let text = "";
-          try { if (r?.logFile) text = fs.readFileSync(r.logFile, "utf8"); } catch { text = ""; }
-          if (!text && r?.tail) text = r.tail;
-          const v = parseVitestGateLog(text);
-          if (v && v.summary) {
-            vitestSeen = true;
-            if (!vf) { vf = {passed:0,failed:0,skipped:0,total:0}; vt = {passed:0,failed:0,skipped:0,total:0}; }
-            vf.passed += v.summary.files.passed || 0;
-            vf.failed += v.summary.files.failed || 0;
-            vf.skipped += v.summary.files.skipped || 0;
-            vf.total += v.summary.files.total || 0;
-            vt.passed += v.summary.tests.passed || 0;
-            vt.failed += v.summary.tests.failed || 0;
-            vt.skipped += v.summary.tests.skipped || 0;
-            vt.total += v.summary.tests.total || 0;
-          } else {
-            const pg = parseGateLogProgress(text);
-            if (pg) { anyProgress = true; ap += pg.passed || 0; af += pg.failed || 0; at = Math.max(at, pg.total || 0); }
-          }
-        }
-        if (vitestSeen && vf) __gateCounts = { files: vf, tests: vt };
-        else if (anyProgress) __gateCounts = { passed: ap, failed: af, total: at, skipped: 0 };
-      } catch {}
-      if (missionDir) {
-        try { appendWatchEvent(missionDir, { type: "gate_result", phase, command: null, durationMs: results.reduce((sum, r) => sum + (r.durationMs || 0), 0), ok: false, ...(__gateCounts ? { counts: __gateCounts, files: __gateCounts.files, tests: __gateCounts.tests } : {}) }); } catch {}
-        // Mission 093 Part 1 task 3.4: capture git diff --stat at phase gate (failure)
-        let diffStat = null;
-        try { diffStat = changedFilesStat(repo); } catch { diffStat = null; }
-        const checkpoint = s[CHECKPOINT_STATE_KEY];
-        const attempt = checkpoint?.attempts?.implementer ?? null;
-        try { appendWatchEvent(missionDir, { type: "diff_stat", phase, attempt, taskRef: null, stat: diffStat }); } catch {}
+    if(p.status!==0){
+      if(!firstFailure){
+        firstFailure={command,shellBlocked:!!p.shellBlocked,reason:p.shellBlockReason,exitCode:p.status,durationMs,logFile:resultLog,tail:p.tail};
+        if(p.shellBlocked || classifyGateCommandKind(command)!=="test") break;
       }
-      return {ok:false,command,shellBlocked:!!p.shellBlocked,reason:p.shellBlockReason,exitCode:p.status,durationMs,logFile,tail:p.tail,results}; }
+    }
   }
   const last=results[results.length-1];
+  console.log(`[${watchLabel||"gate"}] ${gateCommandLines(commands,results).join(" · ")}`);
   recordGateDurations(s,results);
   recordGateGreenFiles(s,results,mission);
   const totalDurationMs = results.reduce((sum, r) => sum + (r.durationMs || 0), 0);
-  let __gateCounts2 = null;
+  let __gateCounts = null;
   try {
     let vf = null, vt = null, anyProgress = false, ap = 0, af = 0, at = 0;
     let vitestSeen = false;
@@ -6127,11 +6321,11 @@ async function gateCommandsRun(c,s,mission,gatesDir,appServer){
         if (pg) { anyProgress = true; ap += pg.passed || 0; af += pg.failed || 0; at = Math.max(at, pg.total || 0); }
       }
     }
-    if (vitestSeen && vf) __gateCounts2 = { files: vf, tests: vt };
-    else if (anyProgress) __gateCounts2 = { passed: ap, failed: af, total: at, skipped: 0 };
+    if (vitestSeen && vf) __gateCounts = { files: vf, tests: vt };
+    else if (anyProgress) __gateCounts = { passed: ap, failed: af, total: at, skipped: 0 };
   } catch {}
   if (missionDir) {
-    try { appendWatchEvent(missionDir, { type: "gate_result", phase, command: null, durationMs: totalDurationMs, ok: true, ...(__gateCounts2 ? { counts: __gateCounts2, files: __gateCounts2.files, tests: __gateCounts2.tests } : {}) }); } catch {}
+    try { appendWatchEvent(missionDir, { type: "gate_result", phase, ...(watchLabel ? { label: watchLabel } : {}), commands, results, command: null, durationMs: totalDurationMs, ok: !firstFailure, ...skipFields, ...(__gateCounts ? { counts: __gateCounts, files: __gateCounts.files, tests: __gateCounts.tests } : {}) }); } catch {}
     // Mission 093 Part 1 task 3.4: capture git diff --stat at phase gate
     let diffStat = null;
     try { diffStat = changedFilesStat(repo); } catch { diffStat = null; }
@@ -6139,12 +6333,137 @@ async function gateCommandsRun(c,s,mission,gatesDir,appServer){
     const attempt = checkpoint?.attempts?.implementer ?? null;
     try { appendWatchEvent(missionDir, { type: "diff_stat", phase, attempt, taskRef: null, stat: diffStat }); } catch {}
   }
-  return {ok:true,exitCode:last?last.exitCode:0,durationMs:last?last.durationMs:0,logFile:last?.logFile??null,tail:last?.tail??"",results};
+  if (firstFailure) {
+    return {ok:false,commands,command:firstFailure.command,shellBlocked:firstFailure.shellBlocked,reason:firstFailure.reason,exitCode:firstFailure.exitCode,durationMs:firstFailure.durationMs,logFile:firstFailure.logFile,tail:firstFailure.tail,slowFiles:results.flatMap(r=>r.slowFiles||[]),results,...skipFields};
+  }
+  return {ok:true,commands,exitCode:last?last.exitCode:0,durationMs:last?last.durationMs:0,logFile:last?.logFile??null,tail:last?.tail??"",slowFiles:results.flatMap(r=>r.slowFiles||[]),results,...skipFields};
+}
+// Backlog #4: run the phase gate, skipping the full suite when only docs changed
+// since the last green full-suite run (kept in the checkpoint, or — on a phase's
+// first gate — the previous phase's green run on exactly the same non-doc tree,
+// kept in state). On a skip only the changed doc tests and the phase's verify
+// commands run; a green full run records the new references. Shared by the
+// standalone and SpecKit loops.
+function readRepoFiles(){
+  const paths=gitRawOutput(repo,["ls-files","-z","--cached","--others","--exclude-standard"]).split("\0").filter(Boolean);
+  return [...new Set(paths)].filter(p=>fs.lstatSync(path.join(repo,p),{throwIfNoEntry:false})?.isFile()).map(p=>({path:p,text:fs.readFileSync(path.join(repo,p),"utf8")}));
+}
+export async function gatesSkippingDocsOnly(c,s,checkpoint,phaseTasks,readChunks){
+  const commandsDigest=deltaDigest(JSON.stringify(c.gates?.commands||[]));
+  let green=checkpoint.greenFullSuite??null;
+  const last=s.lastGreenFullSuite;
+  if(!green&&last?.gateCommandsDigest===commandsDigest&&!hasNonDocChange(readChunks(),phaseTasks)&&repoFingerprint(readRepoFiles(),phaseTasks)===last.repoFingerprint){
+    green={fingerprint:greenFingerprint(readChunks(),phaseTasks),ref:last.ref};
+  }
+  const commands=c.gates?.docs_only_skip===false?null:docsOnlyGateCommands({chunks:readChunks(),green:green?.fingerprint??null,phaseTasks,gateCommands:c.gates?.commands||[],timeoutRerunCommand:c.gates?.timeout_rerun_command});
+  if(commands){
+    return gates({...c,gates:{...c.gates,commands}},s,{keepForVerifier:true,docsOnlySkip:{greenRef:green.ref}});
+  }
+  const g=await gates(c,s,{keepForVerifier:true});
+  if(g.ok===true&&(c.gates?.commands||[]).length){
+    const fingerprint=greenFingerprint(readChunks(),phaseTasks);
+    const ref=`${fingerprint.slice(0,19)}@${now()}`;
+    checkpoint.greenFullSuite={fingerprint,ref};
+    s.lastGreenFullSuite={repoFingerprint:repoFingerprint(readRepoFiles(),phaseTasks),gateCommandsDigest:commandsDigest,ref,phase:(s.phaseIndex??0)+1};
+  }
+  return g;
+}
+// Backlog #6: shared red-gate classification + baseline attribution helper for
+// both standalone and SpecKit verifier stages. Runs after timeout reruns and
+// before launching the verifier so baseline-exonerated failures escalate on
+// their existing path and BLOCKING red gates skip the verifier completely.
+async function evaluateRedGateForVerifier({g,c,s,phase,phaseTasks,phaseBaselineKey,mission,missionDir,declaredPaths,allowBaselineEscalation=false}){
+  if(!(g&&g.ok===false)) return null;
+  if(allowBaselineEscalation){
+    // Mission 073 Phase 1 task 1.3: escalate once when a RED gate's
+    // failing files are all outside the phase delta instead of
+    // dispatching an implementer fix round. Parse the full g.logFile
+    // (fallback: concatenated results logFiles plus tails) and union
+    // the phase delta paths with the phase tasks' linked test files
+    // (phaseTasks only — gate commands never count as inside). Mixed,
+    // inside, task-linked, truncated, and empty cases fall through to
+    // the normal classification below. No checkpoint state is touched here.
+    let gateLogText="";
+    try{
+      if(g&&typeof g.logFile==="string"&&g.logFile) gateLogText+=`\n${fs.readFileSync(g.logFile,"utf8")}`;
+    }catch{}
+    if(!gateLogText.trim()){
+      try{
+        for(const r of (Array.isArray(g.results)?g.results:[])){
+          if(r&&typeof r.logFile==="string"&&r.logFile){
+            try{ gateLogText+=`\n${fs.readFileSync(r.logFile,"utf8")}`; }catch{}
+          }
+          if(r&&typeof r.tail==="string"&&r.tail) gateLogText+=`\n${r.tail}`;
+        }
+      }catch{}
+    }
+    if(!gateLogText.trim()&&typeof g.tail==="string"&&g.tail) gateLogText=g.tail;
+    const parsed=parseGateFailures(gateLogText);
+    const gateFailures=parsed.failures.map(f=>({...f,file:resolveGateTestFile({repo,file:f.file})}));
+    let phaseDeltaFiles=[];
+    try{
+      phaseDeltaFiles=scopedDeltaChunks(repo,phaseBaselineKey,{mission,declaredPaths}).map(c=>c.path);
+    }catch{}
+    const phaseDeltaChangedFiles=[...phaseDeltaFiles];
+    phaseDeltaFiles=[...phaseDeltaFiles,...taskLinkedTestFiles(phaseTasks)];
+    const gateTestSources={};
+    for(const f of gateFailures){
+      try{ gateTestSources[f.file]=fs.readFileSync(path.resolve(repo,f.file),"utf8"); }catch{}
+    }
+    const locality=classifyGateFailures({failingFiles:gateFailures.map(f=>f.file),phaseDeltaFiles,truncated:parsed.truncated,testSources:gateTestSources,failureText:gateLogText});
+    let importLocality=null;
+    if(locality.allOutsideDelta){
+      for(const f of gateFailures){
+        const found=importsDeltaFile({
+          testPath:f.file,
+          deltaPaths:phaseDeltaChangedFiles,
+          maxDepth:2,
+          readFile:(filePath)=>{
+            try{ return fs.readFileSync(path.resolve(repo,filePath),"utf8"); }catch{ return null; }
+          },
+        });
+        if(found.inside){ importLocality={test:f.file,via:found.via}; break; }
+      }
+      if(importLocality) console.log(`gate locality: ${importLocality.test} imports ${importLocality.via} → fix round`);
+    }
+    if(locality.allOutsideDelta&&!importLocality){
+      let baselineCheck=null;
+      try{
+        baselineCheck=await checkGateBaseline({
+          repo,
+          baselineKey:phaseBaselineKey,
+          failures:gateFailures,
+        });
+      }catch(error){
+        baselineCheck={outcome:"error",error:String(error?.message??error)};
+      }
+      if(baselineCheck?.outcome==="pass"){
+        console.log(`gate locality: ${baselineCheck.passingFile} passes on the baseline → fix round`);
+      }else if(baselineCheck?.outcome==="all-fail"){
+        s.phase="escalated";s.step="standalone_gate_unrelated_failures";saveState(s);
+        die(formatGateFailureEscalation({failures:parsed.failures,phaseName:phase.name,mission}));
+      }else{
+        console.log(`gate locality: baseline re-run could not prove the failures are outside the delta (${baselineCheck?.error||"unknown error"}) → fix round`);
+      }
+    }
+  }
+  const redGate=classifyRedGate({gate:g});
+  const gateFindings=buildRedGateFindings({gate:g,classification:redGate,phaseTasks});
+  const commands=g.commands??c.gates?.commands??[];
+  const results=Array.isArray(g.results)?g.results:[];
+  const reportLine=formatRedGateReportLine({classification:redGate.classification,reason:redGate.reason,commands,results});
+  console.log(`[gate] ${reportLine}`);
+  const targetMissionDir=missionDir||getMissionWatchDir(s);
+  if(targetMissionDir){
+    try{ fs.appendFileSync(path.join(targetMissionDir,"REPORT.md"),`\n- ${reportLine}\n`); }catch{}
+    try{ appendWatchEvent(targetMissionDir,{type:"gate_classification",phase:s?.phaseIndex!=null?s.phaseIndex+1:null,classification:redGate.classification,reason:redGate.reason??null,commands,results}); }catch{}
+  }
+  return {...redGate,gateFindings,reportLine};
 }
 // Backlog #105: the recorded-gate key adds every gate execution setting beyond
 // the commands (already in the digest key): env allowlist and network isolation.
 function lastGateKeyOf(baseKey,c){
-  return baseKey+"|"+deltaDigest(JSON.stringify({env:c.gates?.env_allowlist||[],net:c.gates?.network_isolation!==false,...(appServerConfig(c)?{app:c.gates.app_server}:{})}));
+  return baseKey+"|"+deltaDigest(JSON.stringify({env:c.gates?.env_allowlist||[],net:c.gates?.network_isolation!==false,timeoutRerun:c.gates?.timeout_rerun_command??null,...(appServerConfig(c)?{app:c.gates.app_server}:{})}));
 }
 // Keep the WATCH-REPORT gate data complete when a recorded/cached gate result is reused.
 function noteGateReused(s,g){
@@ -6152,7 +6471,8 @@ function noteGateReused(s,g){
     const missionDir=getMissionWatchDir(s);
     if(!missionDir) return;
     const phase=s?.phaseIndex!=null?s.phaseIndex+1:null;
-    appendWatchEvent(missionDir,{type:"gate_start",phase,command:null,durationMs:null,ok:null,reused:true});
+    appendWatchEvent(missionDir,{type:"gate_start",phase,commands:g?.commands || (g?.results || []).map(r=>r.command),command:null,durationMs:null,ok:null,reused:true});
+    for(const r of g?.results || []) appendWatchEvent(missionDir,{type:"gate_progress",phase,...r});
     let counts=null;
     try{
       const results=Array.isArray(g?.results)?g.results:[];
@@ -6175,7 +6495,7 @@ function noteGateReused(s,g){
       if(vitestSeen && vf) counts={files:vf,tests:vt};
       else if(anyProgress) counts={passed:ap,failed:af,total:at,skipped:0};
     }catch{}
-    appendWatchEvent(missionDir,{type:"gate_result",phase,command:null,durationMs:0,ok:g?.ok===true,reused:true,...(counts?{counts,files:counts.files,tests:counts.tests}:{})});
+    appendWatchEvent(missionDir,{type:"gate_result",phase,commands:g?.commands,results:g?.results,command:null,durationMs:0,ok:g?.ok===true,reused:true,...(counts?{counts,files:counts.files,tests:counts.tests}:{})});
   }catch{}
 }
 // Pending #22: after a FAIL round was recorded, schedule the one-round
@@ -6195,6 +6515,39 @@ function noteEscalationTrigger(s,c,fixer,scopeKey,source,previous){
     try{ saveState(s); }catch{}
     return r;
   }catch{ return null; }
+}
+// Backlog #3: when the verifier reports the same finding as not_fixed in
+// retries.escalate_after_not_fixed + VERIFIER_REPEAT_STOP_EXTRA_ROUNDS
+// consecutive verify rounds (default 3 + 2 = 5), escalate to the operator
+// with a short summary instead of another fix round. Below that stop
+// threshold, noteEscalationTrigger still runs at escalate_after_not_fixed.
+function checkVerifierRepeatEscalation(s,c,scopeKey,previous,{step="verifier_repeated_not_fixed",phaseName=null}={}){
+  const history=Array.isArray(s?.verifierHistory?.[scopeKey])?s.verifierHistory[scopeKey]:[];
+  const minConsecutiveNotFixed=Number.isInteger(c?.policy?.escalate_after_not_fixed)?c.policy.escalate_after_not_fixed:3;
+  const decision=verifierRepeatEscalation({previous,history,minConsecutiveNotFixed});
+  if(!decision.escalate) return null;
+  const msg=formatVerifierRepeatEscalationMessage({finding:decision.finding,count:decision.count,threshold:decision.threshold,phaseName});
+  s.phase="escalated";
+  s.step=step;
+  saveState(s);
+  try{
+    const missionDir=getMissionWatchDir(s);
+    if(missionDir) appendWatchEvent(missionDir,{type:"escalation",reason:"verifier_repeated_not_fixed",scope:scopeKey,finding:decision.finding,count:decision.count,threshold:decision.threshold,phase:s?.phaseIndex!=null?s.phaseIndex+1:null});
+  }catch{}
+  die(msg);
+}
+function checkVerifierWideningEscalation(s,c,scopeKey,{phaseName=null,applyTransition}={}){
+  const history=s?.verifierHistory?.[scopeKey]||[];
+  const threshold=c?.policy?.verifier_widening_rounds ?? 3;
+  const decision=verifierWideningEscalation({history,threshold});
+  if(!decision.escalate) return;
+  // Persist the normal functional-failure checkpoint without spending an
+  // additional failure budget, so resumption starts with the implementer.
+  const transition=decideTransition(s[CHECKPOINT_STATE_KEY],{failure:{domain:"verification",sourceRole:"verifier"},budget:{allowed:true}});
+  s[CHECKPOINT_STATE_KEY]=applyTransition(transition);
+  s.phase="escalated";s.step="verifier_widening_finding";saveState(s);
+  try{const dir=getMissionWatchDir(s);if(dir) appendWatchEvent(dir,{type:"escalation",reason:"verifier_widening_finding",scope:scopeKey,...decision});}catch{}
+  die(formatVerifierWideningMessage({...decision,phaseName}));
 }
 // Backlog #8j: after an implementation/verification failure budget record,
 // switch the fixing role (implementer) to its escalation model when the
@@ -6614,7 +6967,54 @@ function stopIfBriefExceedsCap({result, subject, role, contScope = null, s = nul
 // the no-verdict cap and stop after two in a row on this scope. Used by both
 // handleCappedPlanningResult (SpecKit/GSD/reviewExistingPlanning) and the
 // standalone planning/spec loops, which handle caps themselves.
-function handleCappedPlanReviewerWithoutVerdict({s,framework,result,subject,contScope,taskRef,mission,fatal=null,noteText:explicitNote=null,reportText:explicitReport=null}){
+function convertCappedPlanReviewerToFailFromNote({s,result,subject,contScope,taskRef,mission,reason="",noteText:explicitNote=null,clearAllowance=false}){
+  if(!s||!contScope||!result) return {convertedToFail:false};
+  const missionName=mission||s.mission||null;
+  let noteText=explicitNote ?? result?.noteText ?? "";
+  if(!noteText && missionName && taskRef){
+    try{ noteText=readHandoffNote(missionName,taskRef)||""; }catch{ noteText=""; }
+  }
+  const trimmedNoteText=String(noteText || "").trim();
+  const prevArtifacts=s.planReviewCappedArtifacts?.[contScope]||null;
+
+  let blockingFindings=extractBlockingFindingsFromReviewNote(trimmedNoteText);
+  if(blockingFindings.length===0 && prevArtifacts?.noteText){
+    blockingFindings=extractBlockingFindingsFromReviewNote(prevArtifacts.noteText);
+  }
+  if(blockingFindings.length===0 && prevArtifacts?.lastBlockingNoteText){
+    blockingFindings=extractBlockingFindingsFromReviewNote(prevArtifacts.lastBlockingNoteText);
+  }
+  if(blockingFindings.length===0) return {convertedToFail:false};
+
+  let remainingItems=extractRemainingSection(trimmedNoteText).items;
+  if(remainingItems.length===0 && prevArtifacts?.noteText){
+    remainingItems=extractRemainingSection(prevArtifacts.noteText).items;
+  }
+  if(remainingItems.length===0 && prevArtifacts?.lastRemainingNoteText){
+    remainingItems=extractRemainingSection(prevArtifacts.lastRemainingNoteText).items;
+  }
+  const remainingNotes=remainingItems.length>0
+    ? [`Unchecked remaining items when review stopped: ${remainingItems.join("; ")}`]
+    : [];
+
+  clearPlanReviewCappedNoVerdict(s,contScope);
+  clearPlanReviewVerdictOnly(s,contScope);
+  if(clearAllowance) clearPlanningContinuationScope(s,contScope);
+  result.status="completed";
+  result.cappedFailFromNote=true;
+  result.review={decision:"FAIL",findings:blockingFindings,notes:remainingNotes};
+  result.failure=verdictFailure("plan_reviewer",{status:"available",decision:"FAIL",findings:blockingFindings,notes:remainingNotes});
+  if(remainingItems.length>0 && result.failure && typeof result.failure==="object"){
+    result.failure.remaining=remainingItems;
+    result.failure.notes=remainingNotes;
+  }
+  delete result.capped;
+  saveState(s);
+  const why=reason||"stopped without completing the review";
+  console.log(`${subject} ${why}; returning FAIL with ${blockingFindings.length} BLOCKING finding(s) from the hand-off note${remainingItems.length>0?` (${remainingItems.length} unchecked remaining item(s) noted)`:""}.`);
+  return {convertedToFail:true,findings:blockingFindings,remaining:remainingItems,notes:remainingNotes};
+}
+function handleCappedPlanReviewerWithoutVerdict({s,framework,result,subject,contScope,taskRef,mission,fatal=null,noteText:explicitNote=null,reportText:explicitReport=null,allowanceExhausted=false}){
   if(!s||!contScope||!result?.capped) return;
   const dieFn = fatal ?? die;
   const missionName=mission||s.mission||null;
@@ -6624,17 +7024,45 @@ function handleCappedPlanReviewerWithoutVerdict({s,framework,result,subject,cont
   }
   let noteFresh=false;
   try{ noteFresh=Boolean(missionName&&taskRef)&&handoffNoteFreshnessForWrapUp(missionName,taskRef)?.fresh===true; }catch{ noteFresh=false; }
-  const reviewComplete=noteFresh&&noteSaysReviewComplete(noteText);
+  const trimmedNoteText=String(noteText || "").trim();
+  const isFallbackNote=Boolean(
+    result?.wrapUp?.status==="orchestrator_fallback"
+    || result?.wrapUp?.fallbackNote===true
+    || /^#\s+Handoff Note\s+—[^\n]*\(orchestrator fallback/i.test(trimmedNoteText)
+  );
+  const currentHasOwnNote=Boolean(trimmedNoteText) && !isFallbackNote && (explicitNote!==null || noteFresh);
+  const reviewComplete=noteFresh && !isFallbackNote && noteSaysReviewComplete(trimmedNoteText);
   const streakBefore=planReviewCappedStreak(s,contScope);
 
   const carriedDest=(repo&&missionName&&taskRef)?carriedScratchDir(repo,missionName,taskRef):null;
   const currentArtifacts={
     reportText: explicitReport ?? result?.reportText ?? (carriedDest ? readCarriedScratchReportText(carriedDest) : ""),
-    noteText: String(noteText || "").trim(),
+    noteText: trimmedNoteText,
     workDigest: String(result?.workDigest || "").trim(),
   };
   s.planReviewCappedArtifacts=s.planReviewCappedArtifacts&&typeof s.planReviewCappedArtifacts==="object"?s.planReviewCappedArtifacts:{};
   const prevArtifacts=s.planReviewCappedArtifacts[contScope]||null;
+
+  // Backlog #3: preserve the last note in the chain that contained BLOCKING
+  // findings or Remaining items whenever the current session wrote no fresh
+  // note of its own, so a last-resort stop turns into FAIL with those findings
+  // and unchecked Remaining instead of STOP.
+  const currentBlockingFindings=extractBlockingFindingsFromReviewNote(currentArtifacts.noteText);
+  const prevChainBlockingNote=prevArtifacts?.lastBlockingNoteText
+    || (extractBlockingFindingsFromReviewNote(prevArtifacts?.noteText).length>0 ? prevArtifacts.noteText : "");
+  if(currentBlockingFindings.length>0){
+    currentArtifacts.lastBlockingNoteText=currentArtifacts.noteText;
+  }else if(!currentHasOwnNote && prevChainBlockingNote){
+    currentArtifacts.lastBlockingNoteText=prevChainBlockingNote;
+  }
+  const currentRemainingItems=extractRemainingSection(currentArtifacts.noteText).items;
+  const prevChainRemainingNote=prevArtifacts?.lastRemainingNoteText
+    || (extractRemainingSection(prevArtifacts?.noteText).items.length>0 ? prevArtifacts.noteText : "");
+  if(currentRemainingItems.length>0){
+    currentArtifacts.lastRemainingNoteText=currentArtifacts.noteText;
+  }else if(!currentHasOwnNote && prevChainRemainingNote){
+    currentArtifacts.lastRemainingNoteText=prevChainRemainingNote;
+  }
 
   // Arm the single verdict-only continuation only on the FIRST capped
   // no-verdict session whose note says the review is complete. Record that
@@ -6648,39 +7076,37 @@ function handleCappedPlanReviewerWithoutVerdict({s,framework,result,subject,cont
     s.verdictOnlyTurns[contScope]=PLAN_REVIEW_VERDICT_ONLY_LINE;
     saveState(s);
     console.log(`${subject} capped after its hand-off note reported a decided verdict; continuing for one ${PLAN_REVIEW_VERDICT_ONLY_TURNS}-turn verdict-only session.`);
-    return;
+    return {convertedToFail:false};
   }
 
-  // Backlog #8: progress-aware stop. If the reviewer made progress over the
-  // previous session (updated carried scratch report, new findings or files in note,
-  // or different workDigest), allow the next session (still bounded by extra_sessions).
-  if(streakBefore>0 && prevArtifacts){
-    const madeProgress=reviewSessionProgress(prevArtifacts,currentArtifacts);
-    if(madeProgress){
-      s.planReviewCappedArtifacts[contScope]=currentArtifacts;
-      s.planReviewCappedNoVerdict[contScope]=1;
-      saveState(s);
-      console.log(`${subject} capped without a verdict but made progress over the previous session; continuing.`);
-      return;
-    }
-  }
+  // Backlog #3 (operator design): the no-progress streak counts ONLY capped
+  // sessions that made no progress. A capped session that wrote checked ranges,
+  // findings, remaining, or read new files resets/keeps the streak at 0 and
+  // continues (still bounded by extra_sessions).
+  const madeProgress=prevArtifacts
+    ? reviewSessionProgress(prevArtifacts,currentArtifacts)
+    : reviewSessionHasInitialProgress(currentArtifacts);
 
   s.planReviewCappedArtifacts[contScope]=currentArtifacts;
-  const streak=recordPlanReviewCappedNoVerdict(s,contScope);
-  if(streak>=2){
-    const blockingFindings=extractBlockingFindingsFromReviewNote(currentArtifacts.noteText);
-    if(blockingFindings.length>0){
-      clearPlanReviewCappedNoVerdict(s,contScope);
-      clearPlanReviewVerdictOnly(s,contScope);
-      result.status="completed";
-      result.cappedFailFromNote=true;
-      result.review={decision:"FAIL",findings:blockingFindings,notes:[]};
-      result.failure=verdictFailure("plan_reviewer",{status:"available",decision:"FAIL",findings:blockingFindings});
-      delete result.capped;
-      saveState(s);
-      console.log(`${subject} stopped without progress in ${streak} capped sessions; returning FAIL with ${blockingFindings.length} BLOCKING finding(s) from the hand-off note.`);
-      return {convertedToFail:true,findings:blockingFindings};
-    }
+  if(madeProgress && !allowanceExhausted){
+    s.planReviewCappedNoVerdict=s.planReviewCappedNoVerdict&&typeof s.planReviewCappedNoVerdict==="object"?s.planReviewCappedNoVerdict:{};
+    s.planReviewCappedNoVerdict[contScope]=0;
+    saveState(s);
+    console.log(`${subject} capped without a verdict but made progress; continuing.`);
+    return {convertedToFail:false};
+  }
+
+  const streak=madeProgress ? streakBefore : recordPlanReviewCappedNoVerdict(s,contScope);
+  if(streak>=2 || allowanceExhausted){
+    const reason=allowanceExhausted
+      ? "exhausted extra_sessions without a final verdict"
+      : `stopped without progress in ${streak} capped sessions`;
+    const failOutcome=convertCappedPlanReviewerToFailFromNote({
+      s,result,subject,contScope,taskRef,mission,reason,
+      noteText:currentHasOwnNote ? currentArtifacts.noteText : (currentArtifacts.noteText || prevArtifacts?.noteText || prevChainBlockingNote),
+      clearAllowance:Boolean(allowanceExhausted),
+    });
+    if(failOutcome?.convertedToFail) return failOutcome;
     const step=`${framework||s.framework||"plan"}_planning_not_converging`;
     s.phase="escalated";
     s.step=step;
@@ -6688,6 +7114,7 @@ function handleCappedPlanReviewerWithoutVerdict({s,framework,result,subject,cont
     saveState(s);
     dieFn(`${subject} ended capped in ${streak} sessions in a row without a verdict and without a review-complete hand-off note, so another identical review would repeat the same work. STOP — human intervention required. Raise caps.plan_reviewer.max_turns or shrink this review stage, then resume.\nResume: ap reset --scope ${contScope} then ap run`);
   }
+  saveState(s);
   return {convertedToFail:false};
 }
 const unchangedReviewWorkDigests=new Map();
@@ -6823,6 +7250,10 @@ function handleCappedPlanningResult({c,s,framework,role,result,subject,touchedFi
   stopIfBriefExceedsCap({result, subject, role, contScope, s, c, mission, taskRef, step: `${framework}_planning_no_progress`});
   const cont=handlePlanningContinuation(s,role,result,contScope,c.policy,'capped');
   if(!cont.allowed){
+    if(role==="plan_reviewer"){
+      const failOutcome=convertCappedPlanReviewerToFailFromNote({s,result,subject,contScope,taskRef,mission,reason:`exhausted extra_sessions after ${cont.used} capped sessions`,clearAllowance:true});
+      if(failOutcome?.convertedToFail) return true;
+    }
     recordLastContinuation(s,{contScope,taskId:null,missionName:mission,taskRef});
     die(`${subject} did not converge after ${cont.used} capped generations (${result.capped.type} cap ${result.capped.used}/${result.capped.limit}). STOP — human intervention required.\nResume: ap reset --scope ${contScope} then ap run`);
   }
@@ -7231,6 +7662,17 @@ async function ensurePlanningReady(c,s,request){
     && RECOVERABLE_PLANNING_CHECKPOINT_REASONS.has(s.speckitPlanningCheckpoint?.reason)
     && SPECKIT_PLANNING_STAGES.has(s.speckitPlanningCheckpoint.step)
     && state.framework==="speckit";
+  // Backlog #3: a same-request resume after a SpecKit planning write-boundary
+  // escalation must re-enter the failed planning stage (specify/plan/tasks)
+  // rather than falling into the one-shot reviewExistingPlanning() path
+  // (whose FAIL dies without running the stage planner). Applies even after
+  // earlier failed resumes left step="existing-planning-review-failed".
+  const writeBoundaryResumeStage=!startNewPlanning
+    && state.framework==="speckit"
+    && Boolean(s.speckitFeatureDir)
+    && SPECKIT_PLANNING_STAGES.has(s.planningWriteBoundaryViolation?.step)
+    ? s.planningWriteBoundaryViolation.step
+    : null;
   if(startNewPlanning){
     // Preserve existing framework artifacts; the new planner pass is responsible
     // for creating/continuing the correct artifacts for the newly requested work.
@@ -7241,6 +7683,7 @@ async function ensurePlanningReady(c,s,request){
     s.phaseIndex=0;
     s.attempt=0;
     delete s.speckitPlanningCheckpoint;
+    delete s.planningWriteBoundaryViolation;
     // A new request is a new mission: the previous one's reviewer findings
     // describe artifacts and decisions this planning pass has not made yet.
     // Both records must go together — leaving standalonePlanReview behind
@@ -7283,6 +7726,8 @@ async function ensurePlanningReady(c,s,request){
     s.mission=null;
     delete s.fixtureGitBlockWarning; delete s.fixtureGitBlockWarningPhaseIndex;
     delete s.finalReviewStarted;
+    delete s.finalGate;
+    delete s.finalGateFixRounds;
     // TASK-36: only THIS new-request site filters to reusable folders. The
     // reuse exists solely for a provisional folder that a WATCH-REPORT
     // refresh created moments earlier in this SAME run; adopting any folder
@@ -7360,7 +7805,7 @@ async function ensurePlanningReady(c,s,request){
   }
   // !startNewPlanning keeps the original `} else if` semantics: a new
   // request never takes the artifacts-complete shortcut.
-  if(!startNewPlanning && state.status==="complete" && !recoverableCheckpointResume && !standaloneReviewResume && !speckitGateReviewResume && !hasPendingStandalonePlan && !pendingSpeckitStage) {
+  if(!startNewPlanning && state.status==="complete" && !recoverableCheckpointResume && !writeBoundaryResumeStage && !standaloneReviewResume && !speckitGateReviewResume && !hasPendingStandalonePlan && !pendingSpeckitStage) {
     if(resumeDecision!=="final_review") await reviewExistingPlanning(c,s,state,effectiveRequest,{allowSkip:true});
     // Mission 099 task 2.4: the pre-existing complete-planning shortcut is the
     // same approval boundary as a freshly planned pass. Standalone and SpecKit
@@ -7397,6 +7842,12 @@ async function ensurePlanningReady(c,s,request){
       const resumeIdx=resumeSteps.findIndex(st=>st && st.type!=="gate" && st.command && String(st.id||"").includes(recoverableStageCheckpoint.step));
       if(resumeIdx>=0 && resumeIdx<resumeSteps.length) s.planningStepIndex=resumeIdx;
     }
+    if(writeBoundaryResumeStage){
+      const resumeSteps=(speckit.inspect(repo).steps||[]);
+      const resumeIdx=resumeSteps.findIndex(st=>st && st.type!=="gate" && st.command && String(st.id||"").includes(writeBoundaryResumeStage));
+      if(resumeIdx>=0 && resumeIdx<resumeSteps.length) s.planningStepIndex=resumeIdx;
+      if(s.step==="existing-planning-review-failed") delete s.planningStateReview;
+    }
     // When resuming after a gate failure, the checkpoint indicates an
     // in-progress planning session that should continue from the failed
     // step — not be reviewed as "existing planning" (which would fail on
@@ -7407,7 +7858,7 @@ async function ensurePlanningReady(c,s,request){
     // session too — it must resume at its own gate, never be handed to
     // reviewExistingPlanning() (which would review "existing planning" and then
     // continue from the generic detection-based entry point instead).
-    const hasActiveCheckpoint=(s.speckitPlanningCheckpoint && s.speckitFeatureDir && !startNewPlanning) || recoverableCheckpointResume || !!speckitGateReviewResume;
+    const hasActiveCheckpoint=(s.speckitPlanningCheckpoint && s.speckitFeatureDir && !startNewPlanning) || recoverableCheckpointResume || !!writeBoundaryResumeStage || !!speckitGateReviewResume;
     if(state.status!=="missing" && !startNewPlanning && !hasActiveCheckpoint && !pendingSpeckitStage && resumeDecision!=="final_review") await reviewExistingPlanning(c,s,state,effectiveRequest);
     // The gate the checkpoint names wins over detection's entry index: that is
     // what makes a crash during review-tasks resume at review-tasks instead of
@@ -7655,15 +8106,22 @@ async function runPlanningPhase(c, step, request, s, planRevision=null){
   );
   const gateChangedLine=stageFilesChangedLine(gateStageChanged);
   const stageFeedbackKey=speckitStageFeedbackKey(step);
+  const stageFeedbackPersisted=loadReviewFeedback(s,stageFeedbackKey);
   const stageFeedbackFindings=(planRevision || s.speckitGateReviewCheckpoint?.substage===SPECKIT_PLANNER_REVISION)
-    ? resolveSpeckitResumeFindings(s,stageFeedbackKey,loadReviewFeedback(s,stageFeedbackKey))
-    : loadReviewFeedback(s,stageFeedbackKey);
+    ? resolveSpeckitResumeFindings(s,stageFeedbackKey,stageFeedbackPersisted)
+    : stageFeedbackPersisted;
+  const stageFeedbackSource=stageFeedbackPersisted.length
+    ? loadReviewFeedbackSource(s,stageFeedbackKey)
+    : (latestPlanReviewRoundReviewer(s,stageFeedbackKey)===false ? "automatic" : "reviewer");
   const gateFindings=feedbackText(stageFeedbackFindings);
   const gateEarlierRounds=plannerEarlierRoundsText(s,speckitStageFeedbackKey(step),c.workflow?.plan_review_convergence!==false);
   const gateNotes=planReviewNotesText(s,speckitStageFeedbackKey(step));
   const redesignLine=sameSectionRedesignLine(s,speckitStageFeedbackKey(step));
+  const gateHeader=stageFeedbackSource==="automatic"
+    ? `The automatic task check REJECTED the previous attempt at this stage (no reviewer ran). Address every finding (${PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION}); do not repeat the same output:`
+    : `The plan reviewer REJECTED the previous attempt at this stage. Address every finding (${PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION}); do not repeat the same output:`;
   const gateNote=gateFindings
-    ? `\n\n${gateChangedLine ? `${gateChangedLine}\n\n` : ""}${redesignLine ? `${redesignLine}\n\n` : ""}The plan reviewer REJECTED the previous attempt at this stage. Address every finding (${PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION}); do not repeat the same output:\n${gateFindings}${gateEarlierRounds ? `\n\n${gateEarlierRounds}` : ""}${gateNotes ? `\n\n${gateNotes}` : ""}`
+    ? `\n\n${gateChangedLine ? `${gateChangedLine}\n\n` : ""}${redesignLine ? `${redesignLine}\n\n` : ""}${gateHeader}\n${gateFindings}${gateEarlierRounds ? `\n\n${gateEarlierRounds}` : ""}${gateNotes ? `\n\n${gateNotes}` : ""}`
     : "";
   const speckitEnvText=[request,readPlanningTextSafe(speckitSpecAbs),readPlanningTextSafe(speckitPlanAbs),readPlanningTextSafe(speckitTasksAbs)].filter(Boolean).join("\n");
   const speckitEnvNote=envToolsNoteForPlanning({text:speckitEnvText,config:c,role:"planner"});
@@ -7708,6 +8166,10 @@ ${request}`;
   if(r.status!=="completed" || r.policyViolation) die(`Planner failed or violated relay policy in phase ${step}.`);
   resetAdapterRetryBudget(s, r?.adapter, "planner");
   enforcePlanningWriteBoundary(s,step,r.touchedFiles||[],{revision:!!planRevision,allowCarriedEarlierStage:hasCarriedFindings});
+  if(s.planningWriteBoundaryViolation?.step===step){
+    delete s.planningWriteBoundaryViolation;
+    saveState(s);
+  }
   // Record which earlier-stage artifacts a revision (or carried-findings pass)
   // actually edited, so the next review re-checks them.
   if((!!planRevision || hasCarriedFindings) && s.speckitFeatureDir){
@@ -7758,7 +8220,7 @@ function boundaryNoteFor(step,featureDir,{revision=false,allowCarriedEarlierStag
   if(step==="tasks") {
     let note=`\nFeature '${featureDir||"<new-feature>"}'. Write only: ${feature}tasks.md. Do not create any implementation deliverable.`;
     if(revision) note += ` Revision mode: you may also edit an earlier-stage artifact cited by a finding (spec.md, plan.md, research.md, data-model.md, quickstart.md, contracts/** during tasks) in the same feature dir, in addition to this stage's files. Never edit feature.json or CLAUDE.md. Record which earlier-stage artifacts you edited in your hand-off note.`;
-    else if(allowCarriedEarlierStage) note += ` Carried-findings mode: you may also edit plan-stage artifacts (plan.md, research.md, data-model.md, quickstart.md, contracts/**) in the same feature dir to fix the carried plan-review findings listed below, in addition to this stage's files. Never edit feature.json or CLAUDE.md.`;
+    else if(allowCarriedEarlierStage) note += ` Carried-findings mode: you may also edit plan-stage artifacts (plan.md, research.md, data-model.md, quickstart.md, contracts/**) and any spec-stage artifact a finding cites (spec.md, checklists/**) in the same feature dir to fix the carried plan-review findings listed below, in addition to this stage's files. Never edit feature.json or CLAUDE.md.`;
     return note;
   }
   return "";
@@ -8147,7 +8609,7 @@ async function runStandaloneSpecStage(c, s, request, mission, specFile, codemapF
         plannerHandoffNoteText,
         `Project request/context: ${request}`,
         `Keep a hand-off note at ${handoffNoteRelPath(mission, 'standalone-spec-planner')}. OVERWRITE it (never append) at each milestone — after every important finding, before writing SPEC.md/CODEMAP.md — with: 1. Done — files changed (names only; details are in the worktree). 2. Found — facts the next session needs: exact file:line, function names, how the code works there. 3. Next — the exact next edit: file, line, what to change. 4. Dead ends — what you tried that did not work, and why. If your session is stopped, the next session starts from this note.${plannerBudgetReminder ? ` ${plannerBudgetReminder}` : ""}`,
-        feedback ? `${specChangedLine ? `${specChangedLine}\n\n` : ""}${specRedesignLine ? `${specRedesignLine}\n\n` : ""}Spec reviewer feedback that MUST be addressed (${PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION}):\n${feedback}` : ""
+        feedback ? `${specChangedLine ? `${specChangedLine}\n\n` : ""}${specRedesignLine ? `${specRedesignLine}\n\n` : ""}${loadReviewFeedbackSource(s, STANDALONE_SPEC_FEEDBACK_KEY) === "automatic" ? formatRejectionHeader({ source: "automatic", kind: "standalone-spec", fixRule: PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION }) : `Spec reviewer feedback that MUST be addressed (${PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION}):`}\n${feedback}` : ""
       ].filter(Boolean).join("\n\n");
       const specMtimeBefore = fs.existsSync(specFile) ? fs.statSync(specFile).mtimeMs : 0;
       const codemapMtimeBefore = fs.existsSync(codemapFile) ? fs.statSync(codemapFile).mtimeMs : 0;
@@ -8280,12 +8742,16 @@ async function runStandaloneSpecStage(c, s, request, mission, specFile, codemapF
         if (!capOutcome?.convertedToFail) {
           const cont = handlePlanningContinuation(s, 'plan_reviewer', reviewResult, 'task:standalone:spec:plan_reviewer', c.policy, 'capped');
           if (!cont.allowed) {
-            recordLastContinuation(s, { contScope, taskId: null, missionName: mission, taskRef: 'standalone-spec-plan_reviewer' });
-            die(`Standalone spec review did not converge after ${cont.used} capped generations (${reviewResult.capped.type} cap ${reviewResult.capped.used}/${reviewResult.capped.limit}). STOP — human intervention required.\nResume: ap reset --scope ${contScope} then ap run`);
+            const failOutcome = convertCappedPlanReviewerToFailFromNote({ s, result: reviewResult, subject: "Standalone spec review", contScope, taskRef: 'standalone-spec-plan_reviewer', mission, reason: `exhausted extra_sessions after ${cont.used} capped sessions`, clearAllowance: true });
+            if (!failOutcome?.convertedToFail) {
+              recordLastContinuation(s, { contScope, taskId: null, missionName: mission, taskRef: 'standalone-spec-plan_reviewer' });
+              die(`Standalone spec review did not converge after ${cont.used} capped generations (${reviewResult.capped.type} cap ${reviewResult.capped.used}/${reviewResult.capped.limit}). STOP — human intervention required.\nResume: ap reset --scope ${contScope} then ap run`);
+            }
+          } else {
+            console.log(`Standalone spec review hit the ${reviewResult.capped.type} cap (${reviewResult.capped.used}/${reviewResult.capped.limit} ${capUnitLabel(reviewResult.capped.type)}); continuing as session ${cont.used + 1} of ${cont.limit + 1}.`);
+            position = "reviewer";
+            continue;
           }
-          console.log(`Standalone spec review hit the ${reviewResult.capped.type} cap (${reviewResult.capped.used}/${reviewResult.capped.limit} ${capUnitLabel(reviewResult.capped.type)}); continuing as session ${cont.used + 1} of ${cont.limit + 1}.`);
-          position = "reviewer";
-          continue;
         }
       }
       clearBackstopFirings(s, 'task:standalone:spec:plan_reviewer');
@@ -8333,12 +8799,16 @@ async function runStandaloneSpecStage(c, s, request, mission, specFile, codemapF
         if (!capOutcome?.convertedToFail) {
           const cont = handlePlanningContinuation(s, 'plan_reviewer', reviewResult, 'task:standalone:spec:plan_reviewer', c.policy, 'capped');
           if (!cont.allowed) {
-            recordLastContinuation(s, { contScope, taskId: null, missionName: mission, taskRef: 'standalone-spec-plan_reviewer' });
-            die(`Standalone spec review did not converge after ${cont.used} capped generations (${reviewResult.capped.type} cap ${reviewResult.capped.used}/${reviewResult.capped.limit}). STOP — human intervention required.\nResume: ap reset --scope ${contScope} then ap run`);
+            const failOutcome = convertCappedPlanReviewerToFailFromNote({ s, result: reviewResult, subject: "Standalone spec review", contScope, taskRef: 'standalone-spec-plan_reviewer', mission, reason: `exhausted extra_sessions after ${cont.used} capped sessions`, clearAllowance: true });
+            if (!failOutcome?.convertedToFail) {
+              recordLastContinuation(s, { contScope, taskId: null, missionName: mission, taskRef: 'standalone-spec-plan_reviewer' });
+              die(`Standalone spec review did not converge after ${cont.used} capped generations (${reviewResult.capped.type} cap ${reviewResult.capped.used}/${reviewResult.capped.limit}). STOP — human intervention required.\nResume: ap reset --scope ${contScope} then ap run`);
+            }
+          } else {
+            console.log(`Standalone spec review hit the ${reviewResult.capped.type} cap (${reviewResult.capped.used}/${reviewResult.capped.limit} ${capUnitLabel(reviewResult.capped.type)}); continuing as session ${cont.used + 1} of ${cont.limit + 1}.`);
+            position = "reviewer";
+            continue;
           }
-          console.log(`Standalone spec review hit the ${reviewResult.capped.type} cap (${reviewResult.capped.used}/${reviewResult.capped.limit} ${capUnitLabel(reviewResult.capped.type)}); continuing as session ${cont.used + 1} of ${cont.limit + 1}.`);
-          position = "reviewer";
-          continue;
         }
       }
       clearBackstopFirings(s, 'task:standalone:spec:plan_reviewer');
@@ -8356,9 +8826,9 @@ async function runStandaloneSpecStage(c, s, request, mission, specFile, codemapF
       rawFindings = reviewResult.review?.findings || [];
     }
     revision++;
-    const specFindings = saveReviewFeedback(s, STANDALONE_SPEC_FEEDBACK_KEY, rawFindings);
+    const specFindings = saveReviewFeedback(s, STANDALONE_SPEC_FEEDBACK_KEY, rawFindings, { reviewer: !gateFindings.length });
     recordReviewFailSnapshot(s, STANDALONE_SPEC_FEEDBACK_KEY, [specFile], repo);
-    recordPlanReviewRound(s, STANDALONE_SPEC_FEEDBACK_KEY, specFindings, reviewResult?.review?.previous);
+    recordPlanReviewRound(s, STANDALONE_SPEC_FEEDBACK_KEY, specFindings, reviewResult?.review?.previous, { reviewer: !gateFindings.length });
     feedback = feedbackText(specFindings) || "Spec reviewer returned FAIL without findings.";
     position = "planner";
     s.standaloneSpecReview = { revision, position };
@@ -8565,7 +9035,7 @@ async function runStandalonePlanning(c,s,request,opts={}){
       `Keep a hand-off note at ${handoffNoteRelPath(mission, 'standalone-planning-planner')}. OVERWRITE it (never append) at each milestone — after every important finding, before writing PLAN.md/TASKS.md — with: 1. Done — files changed (names only; details are in the worktree). 2. Found — facts the next session needs: exact file:line, function names, how the code works there. 3. Next — the exact next edit: file, line, what to change. 4. Dead ends — what you tried that did not work, and why. If your session is stopped, the next session starts from this note.${plannerBudgetReminder ? ` ${plannerBudgetReminder}` : ""}`,
       planReviewNotesText(s,STANDALONE_PLAN_FEEDBACK_KEY),
       plannerEarlierRoundsText(s,STANDALONE_PLAN_FEEDBACK_KEY,c.workflow?.plan_review_convergence!==false),
-      `${planChangedLine ? `${planChangedLine}\n\n` : ""}${sameSectionRedesignLine(s,STANDALONE_PLAN_FEEDBACK_KEY) ? `${sameSectionRedesignLine(s,STANDALONE_PLAN_FEEDBACK_KEY)}\n\n` : ""}Plan reviewer feedback that MUST be addressed (${PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION}):\n${feedback}`
+      `${planChangedLine ? `${planChangedLine}\n\n` : ""}${sameSectionRedesignLine(s,STANDALONE_PLAN_FEEDBACK_KEY) ? `${sameSectionRedesignLine(s,STANDALONE_PLAN_FEEDBACK_KEY)}\n\n` : ""}${loadReviewFeedbackSource(s,STANDALONE_PLAN_FEEDBACK_KEY)==="automatic"?formatRejectionHeader({source:"automatic",kind:"standalone-plan",fixRule:PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION}):`Plan reviewer feedback that MUST be addressed (${PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION}):`}\n${feedback}`
     ].filter(Boolean).join("\n\n"):[
       "Create or continue an implementation plan for this project without relying on SpecKit or GSD.",
       `Write the narrative plan to exactly: ${file}`,
@@ -8797,15 +9267,14 @@ async function runStandalonePlanning(c,s,request,opts={}){
     // verifyDenylistFindings; GSD is covered in runGsdPlanning.
     const standaloneVerifyEntries=standaloneTaskVerifyEntries(tasksFile);
     const standaloneTasksText=fs.existsSync(tasksFile)?fs.readFileSync(tasksFile,"utf8"):"";
-    const denied=[...verifyDenylistFindings(standaloneVerifyEntries,effectiveVerifyDenylist(c)),...verifyLengthFindings(standaloneVerifyEntries),...verifyShardFindings(standaloneVerifyEntries),...phaseTaskCountFindings(standaloneTasksText, resolveMaxPhaseTasks(c.policy)),...unrecognizedAnnotationFindings(standaloneTasksText),...(specOn?specCoverageFindings(fs.existsSync(specFile)?fs.readFileSync(specFile,"utf8"):"",standaloneTasksText):[])];
-    denied.push(...taskTextFullSuiteFindings(standaloneVerifyEntries,fullSuiteTaskEntries(c)));
+    const denied=mergeTaskFindings([...verifyDenylistFindings(standaloneVerifyEntries,effectiveVerifyDenylist(c)),...verifyLengthFindings(standaloneVerifyEntries),...verifyShardFindings(standaloneVerifyEntries),...phaseTaskCountFindings(standaloneTasksText, resolveMaxPhaseTasks(c.policy)),...unrecognizedAnnotationFindings(standaloneTasksText),...(specOn?specCoverageFindings(fs.existsSync(specFile)?fs.readFileSync(specFile,"utf8"):"",standaloneTasksText):[]),...taskTextFullSuiteFindings(standaloneVerifyEntries,fullSuiteTaskEntries(c))]);
     if(denied.length){
       // A deterministic verify-denylist FAIL during the confirmation round is
       // still a failed confirmation: the next review must be a full round
       // (backlog #8), not another scoped re-review.
       if(confirming) markPlanReviewConfirmationFailed(s,STANDALONE_PLAN_FEEDBACK_KEY);
       revision++;
-      const planFindings=saveReviewFeedback(s,STANDALONE_PLAN_FEEDBACK_KEY,denied);
+      const planFindings=saveReviewFeedback(s,STANDALONE_PLAN_FEEDBACK_KEY,denied,{reviewer:false});
       recordReviewFailSnapshot(s,STANDALONE_PLAN_FEEDBACK_KEY,[file,tasksFile],repo);
       recordPlanReviewRound(s,STANDALONE_PLAN_FEEDBACK_KEY,planFindings,[],{reviewer:false});
       feedback=feedbackText(planFindings)||"Plan reviewer returned FAIL without findings.";
@@ -8873,16 +9342,20 @@ async function runStandalonePlanning(c,s,request,opts={}){
       if(!capOutcome?.convertedToFail){
         const cont=handlePlanningContinuation(s,'plan_reviewer',reviewResult,'task:standalone:planning:plan_reviewer',c.policy,'capped');
         if(!cont.allowed){
-          recordLastContinuation(s,{contScope,taskId:null,missionName:mission,taskRef:'standalone-planning-plan_reviewer'});
-          die(`Standalone planning did not converge after ${cont.used} capped generations (${reviewResult.capped.type} cap ${reviewResult.capped.used}/${reviewResult.capped.limit}). STOP — human intervention required.\nResume: ap reset --scope ${contScope} then ap run`);
+          const failOutcome=convertCappedPlanReviewerToFailFromNote({s,result:reviewResult,subject:"Plan reviewer",contScope,taskRef:'standalone-planning-plan_reviewer',mission,reason:`exhausted extra_sessions after ${cont.used} capped sessions`,clearAllowance:true});
+          if(!failOutcome?.convertedToFail){
+            recordLastContinuation(s,{contScope,taskId:null,missionName:mission,taskRef:'standalone-planning-plan_reviewer'});
+            die(`Standalone planning did not converge after ${cont.used} capped generations (${reviewResult.capped.type} cap ${reviewResult.capped.used}/${reviewResult.capped.limit}). STOP — human intervention required.\nResume: ap reset --scope ${contScope} then ap run`);
+          }
+        }else{
+          console.log(`Plan reviewer hit the ${reviewResult.capped.type} cap (${reviewResult.capped.used}/${reviewResult.capped.limit} ${capUnitLabel(reviewResult.capped.type)}); continuing as session ${cont.used+1} of ${cont.limit+1}.`);
+          // Resume at the reviewer: the planner output is unchanged and the
+          // reviewer-pending checkpoint (written after the planner) is still
+          // current, so skip the planner next iteration and re-invoke only the
+          // reviewer with the wrap-up note quoted into its prompt above.
+          skipPlannerFirst=true;
+          continue;
         }
-        console.log(`Plan reviewer hit the ${reviewResult.capped.type} cap (${reviewResult.capped.used}/${reviewResult.capped.limit} ${capUnitLabel(reviewResult.capped.type)}); continuing as session ${cont.used+1} of ${cont.limit+1}.`);
-        // Resume at the reviewer: the planner output is unchanged and the
-        // reviewer-pending checkpoint (written after the planner) is still
-        // current, so skip the planner next iteration and re-invoke only the
-        // reviewer with the wrap-up note quoted into its prompt above.
-        skipPlannerFirst=true;
-        continue;
       }
     }
     // Backlog #59 part (a): the plan_reviewer run ended WITHOUT a backstop
@@ -8967,13 +9440,17 @@ async function runStandalonePlanning(c,s,request,opts={}){
       if(!capOutcome?.convertedToFail){
         const cont=handlePlanningContinuation(s,'plan_reviewer',reviewResult,'task:standalone:planning:plan_reviewer',c.policy,'capped');
         if(!cont.allowed){
-          recordLastContinuation(s,{contScope,taskId:null,missionName:mission,taskRef:'standalone-planning-plan_reviewer'});
-          die(`Standalone planning did not converge after ${cont.used} capped generations (${reviewResult.capped.type} cap ${reviewResult.capped.used}/${reviewResult.capped.limit}). STOP — human intervention required.\nResume: ap reset --scope ${contScope} then ap run`);
+          const failOutcome=convertCappedPlanReviewerToFailFromNote({s,result:reviewResult,subject:"Plan reviewer",contScope,taskRef:'standalone-planning-plan_reviewer',mission,reason:`exhausted extra_sessions after ${cont.used} capped sessions`,clearAllowance:true});
+          if(!failOutcome?.convertedToFail){
+            recordLastContinuation(s,{contScope,taskId:null,missionName:mission,taskRef:'standalone-planning-plan_reviewer'});
+            die(`Standalone planning did not converge after ${cont.used} capped generations (${reviewResult.capped.type} cap ${reviewResult.capped.used}/${reviewResult.capped.limit}). STOP — human intervention required.\nResume: ap reset --scope ${contScope} then ap run`);
+          }
+        }else{
+          console.log(`Plan reviewer hit the ${reviewResult.capped.type} cap (${reviewResult.capped.used}/${reviewResult.capped.limit} ${capUnitLabel(reviewResult.capped.type)}); continuing as session ${cont.used+1} of ${cont.limit+1}.`);
+          // Resume at the reviewer (same as the pre-helper branch above).
+          skipPlannerFirst=true;
+          continue;
         }
-        console.log(`Plan reviewer hit the ${reviewResult.capped.type} cap (${reviewResult.capped.used}/${reviewResult.capped.limit} ${capUnitLabel(reviewResult.capped.type)}); continuing as session ${cont.used+1} of ${cont.limit+1}.`);
-        // Resume at the reviewer (same as the pre-helper branch above).
-        skipPlannerFirst=true;
-        continue;
       }
     }
     // Backlog #59 part (a): the retried plan_reviewer run ended WITHOUT a
@@ -9381,8 +9858,7 @@ Return PASS or FAIL with findings.`;
         if(gateStage==="tasks" && s.speckitFeatureDir){
           let tasksMdText="";
           try{ tasksMdText=fs.readFileSync(path.join(repo,"specs",s.speckitFeatureDir,"tasks.md"),"utf8"); }catch{ tasksMdText=""; }
-          const denied=[...speckitTaskDenylistFindings(tasksMdText,effectiveVerifyDenylist(c)),...speckitTaskVerifyLengthFindings(tasksMdText),...speckitTaskVerifyShardFindings(tasksMdText)];
-          denied.push(...speckitTaskTextFullSuiteFindings(tasksMdText,fullSuiteTaskEntries(c)));
+          const denied=mergeTaskFindings([...speckitTaskDenylistFindings(tasksMdText,effectiveVerifyDenylist(c)),...speckitTaskVerifyLengthFindings(tasksMdText),...speckitTaskVerifyShardFindings(tasksMdText),...speckitTaskTextFullSuiteFindings(tasksMdText,fullSuiteTaskEntries(c))]);
           if(denied.length){
             // Render to strings here: reReviewPrompt below joins
             // rr.review.findings, and raw objects would reach the
@@ -9462,7 +9938,7 @@ Return PASS or FAIL with findings.`;
             escalateIfRateLimited(c,s,"speckit-gate-review",rr,{fatal:die,saveState,escalatePrefix:`SpecKit gate ${step.id} plan review`});
             // Persist the findings against the stage about to be revised, so
             // runPlanningPhase() quotes them and a resume mid-revision has them.
-            savedFindings=saveReviewFeedback(s,speckitStageFeedbackKey(gateStage),rr.review?.findings||[]);
+            savedFindings=saveReviewFeedback(s,speckitStageFeedbackKey(gateStage),rr.review?.findings||[],{reviewer:rr.deterministic!==true});
             recordReviewFailSnapshot(s,speckitStageFeedbackKey(gateStage),speckitStageFilePaths(repo,s,gateStage),repo);
             if(rr.deterministic!==true) recordPlanReviewNotes(s,speckitStageFeedbackKey(gateStage),rr.review?.notes);
             // Record finding count BEFORE recordPlanReviewRound so the first-round
@@ -9534,7 +10010,7 @@ Return PASS or FAIL with findings.`;
           const revisionAllowed=failedVerdict && revisionsUsed<maxPlanRevisions;
           const reFindings=rr.review?.findings||[];
           console.log(formatSpeckitGateFailLabel({label,revisionAllowed,failedVerdict,revisionsUsed,maxPlanRevisions}));
-          const savedFindings=saveReviewFeedback(s,speckitStageFeedbackKey(gateStage),reFindings);
+          const savedFindings=saveReviewFeedback(s,speckitStageFeedbackKey(gateStage),reFindings,{reviewer:rr.deterministic!==true});
           recordReviewFailSnapshot(s,speckitStageFeedbackKey(gateStage),speckitStageFilePaths(repo,s,gateStage),repo);
           if(rr.deterministic!==true) recordPlanReviewNotes(s,speckitStageFeedbackKey(gateStage),rr.review?.notes);
           if(failedVerdict) recordSpeckitGateFindingCount(s,gateKey,savedFindings.length);
@@ -9582,8 +10058,7 @@ Return PASS or FAIL with findings.`;
         if(gateStage==="tasks" && s.speckitFeatureDir){
           let revisedText="";
           try{ revisedText=fs.readFileSync(path.join(repo,"specs",s.speckitFeatureDir,"tasks.md"),"utf8"); }catch{ revisedText=""; }
-          const stillDenied=[...speckitTaskDenylistFindings(revisedText,effectiveVerifyDenylist(c)),...speckitTaskVerifyLengthFindings(revisedText),...speckitTaskVerifyShardFindings(revisedText)];
-          stillDenied.push(...speckitTaskTextFullSuiteFindings(revisedText,fullSuiteTaskEntries(c)));
+          const stillDenied=mergeTaskFindings([...speckitTaskDenylistFindings(revisedText,effectiveVerifyDenylist(c)),...speckitTaskVerifyLengthFindings(revisedText),...speckitTaskVerifyShardFindings(revisedText),...speckitTaskTextFullSuiteFindings(revisedText,fullSuiteTaskEntries(c))]);
           if(stillDenied.length){
             const stillDeniedText=stillDenied.map(f=>`${f.location}: ${f.problem} — ${f.correction}`);
             deterministicRetry={status:"completed",review:{decision:"FAIL",findings:stillDeniedText},failure:failure("PLANNING_REJECTED","planning",true,stillDeniedText),deterministic:true};
@@ -9849,8 +10324,7 @@ async function runGsdPlanning(c,s,request){
       if(stage==="plan"){
         const gsdEntries=gsd.phasePlans(repo,phase,gsdPhaseRoot(c))
           .flatMap(plan=>plan.tasks.map((task,idx)=>({file:plan.file,taskLabel:task.name||`task-${idx+1}`,verify:task.verify,text:task.action})));
-        const gsdDenied=verifyDenylistFindings(gsdEntries,effectiveVerifyDenylist(c));
-        gsdDenied.push(...taskTextFullSuiteFindings(gsdEntries,fullSuiteTaskEntries(c)));
+        const gsdDenied=mergeTaskFindings([...verifyDenylistFindings(gsdEntries,effectiveVerifyDenylist(c)),...taskTextFullSuiteFindings(gsdEntries,fullSuiteTaskEntries(c))]);
         if(gsdDenied.length){
           revision++;
           lastFindings=gsdDenied.map(f=>`${f.location}: ${f.problem} — ${f.correction}`).join("\n");
@@ -9866,7 +10340,7 @@ async function runGsdPlanning(c,s,request){
             gsdStageFiles(repo,phase,stage,c)
           );
           const gsdDeniedChangedLine=stageFilesChangedLine(gsdDeniedChanged);
-          request=`${request}\n\n${gsdDeniedChangedLine?`${gsdDeniedChangedLine}\n\n`:""}GSD ${stage} reviewer findings that MUST be addressed on the next revision:\n${lastFindings}`;
+          request=`${request}\n\n${gsdDeniedChangedLine?`${gsdDeniedChangedLine}\n\n`:""}The automatic task check REJECTED the previous attempt at this stage (no reviewer ran). Address every finding on the next revision:\n${lastFindings}`;
           continue;
         }
       }
@@ -10489,7 +10963,7 @@ async function runGsdPlanUnit(c,s,phase,u,waveBaseSha,snapshot,isFirstOfPhase=fa
 function runCommandInCwd(cwd,command,env,shellGuard,options={label:"task.verify"}){
   return runGuardedCommand(cwd,command,env,shellGuard,options);
 }
-function runGatesInCwd(c,cwd,env,shellGuard){
+export function runGatesInCwd(c,cwd,env,shellGuard){
   // Mission 084 Phase 2 task 2.4 — gates invalidate the snapshot reuse
   // cache: gate commands may mutate tracked files (scenario a). Cleared
   // up front: no cache store happens while gates run, so entry-clear is
@@ -10500,11 +10974,68 @@ function runGatesInCwd(c,cwd,env,shellGuard){
   }catch(error){
     console.log(`[snapshot-reuse] cache clear skipped (${error?.message||error})`);
   }
+  cleanStaleAppServerArtifacts(cwd, appServerConfig(c), (m)=>console.log(m));
   for(const command of c.gates?.commands||[]){
-    const p=runCommandInCwd(cwd,withAutopilotExclude(command),env,shellGuard,{label:"gates.commands",untrusted:false});
-    if(p.status!==0)return {ok:false,command,shellBlocked:!!p.shellBlocked,reason:p.shellBlockReason};
+    const p=runCommandInCwd(cwd,withAutopilotExclude(command),env,shellGuard,{label:"gates.commands",untrusted:false,pipe:true});
+    if(p.stdout) process.stdout.write(p.stdout); if(p.stderr) process.stderr.write(p.stderr);
+    if(p.status!==0){
+      const plan=!p.shellBlocked&&timeoutRerunPlan(command,c.gates?.timeout_rerun_command,(p.stdout||"")+"\n"+(p.stderr||""));
+      if(!plan) return {ok:false,command,shellBlocked:!!p.shellBlocked,reason:p.shellBlockReason};
+      const passed=[];
+      for(const file of plan.files){
+        const retry=runCommandInCwd(cwd,withAutopilotExclude(plan.commandFor(file)),env,shellGuard,{label:"gates.timeout_rerun",untrusted:false,pipe:true});
+        if(retry.status===0) passed.push(file);
+      }
+      const outcome=timeoutRerunOutcome(plan,passed);
+      console.log(outcome.text);
+      if(!outcome.ok) return {ok:false,command,...outcome};
+    }
   }
   return {ok:true};
+}
+export function runPhasePrecheck(c, s, { changedFiles = [], cwd = repo, env = null, shellGuard = null, runCommand = runCommandInCwd, emitWatch = true } = {}){
+  const commands=Array.isArray(c?.gates?.precheck_commands)?c.gates.precheck_commands:[];
+  if(!commands.length) return {ok:true,skippedAll:true,changedTests:[],results:[]};
+  cleanStaleAppServerArtifacts(cwd, appServerConfig(c), (m)=>console.log(m));
+  let effectiveEnv=env;
+  let effectiveGuard=shellGuard;
+  if(!effectiveEnv||!effectiveGuard){
+    const guarded=guardedShell(cwd,c?.gates?.network_isolation!==false,c?.gates?.env_allowlist||[]);
+    effectiveEnv=effectiveEnv||guarded.env;
+    effectiveGuard=effectiveGuard||guarded.shellGuard;
+  }
+  const result=runPrecheckCommands({
+    commands,
+    cwd,
+    env:effectiveEnv,
+    shellGuard:effectiveGuard,
+    changedFiles,
+    runCommand,
+    excludeFn:withAutopilotExclude,
+    onClearCache:(reason)=>{
+      clearSnapshotReuseCache(reason);
+      console.log(`[snapshot-reuse] cache cleared: ${reason}`);
+    },
+  });
+  if(!result.skippedAll){
+    const statusLabel=result.ok?"pass":"fail";
+    console.log(`PRECHECK ${statusLabel}${result.ok?"":`: ${result.command}`}`);
+    if(!result.ok&&result.output)console.log(result.output);
+    if(emitWatch){
+      try{
+        const missionDir=getMissionWatchDir(s);
+        if(missionDir){
+          appendWatchEvent(missionDir,{
+            type:"precheck",
+            phase:s?.phaseIndex!=null?s.phaseIndex+1:null,
+            ok:result.ok,
+            command:result.ok?null:result.command,
+          });
+        }
+      }catch{}
+    }
+  }
+  return result;
 }
 async function validateWavePatches(patches,baseSha,snapshot){
   const wt=createWorktree(`validation-${randomUUID()}`,baseSha);
@@ -10906,6 +11437,90 @@ async function runCappedFinalFixImplementer(c,s,{framework,round,prompt,requirem
     clearHandoffNote(s?.mission,taskRef);
   }
 }
+export async function runFinalGateBeforeReview(c,s,{framework,missionBaselineKey,mission=null,declaredPaths=null,phaseList=[],missionRequirements=[],runImplementer=null,failFn=die}={}){
+  const finalCommands=Array.isArray(c?.gates?.final_commands)?c.gates.final_commands:[];
+  if(!finalCommands.length) return;
+  const deltaOpts=declaredPaths?{mission,declaredPaths}:{};
+  const computeDigest=()=>deltaDigest(scopedDelta(repo,missionBaselineKey,deltaOpts))+"|"+deltaDigest(JSON.stringify(finalCommands));
+  const lastPhase=phaseList.length?phaseList[phaseList.length-1]:null;
+  const lastPhaseTasks=Array.isArray(lastPhase?.tasks)?lastPhase.tasks:[];
+  const taskScope=`${framework}:final-gate`;
+  const enforceOrFail=(results,g)=>{
+    const rec=enforceAttemptFailure(c,s,taskScope,results,g,{returnEscalation:true});
+    if(rec?.escalate){
+      s.phase="escalated";
+      s.step=rec.escalate.step;
+      saveState(s);
+      failFn(rec.escalate.message);
+    }
+    return rec;
+  };
+  while(true){
+    const preDigest=computeDigest();
+    if(s.finalGate?.ok===true&&s.finalGate?.digest===preDigest){
+      console.log("[final gate] result reused (digest unchanged)");
+      return;
+    }
+    const g=await gates(c,s,{
+      commands:finalCommands,
+      label:"final gate",
+      commandLabel:"gates.final_commands",
+      logPrefix:"final-gate",
+      phase:null,
+    });
+    if(g.ok===true){
+      const postDigest=computeDigest();
+      s.finalGate={ok:true,digest:postDigest};
+      delete s.finalGateFixRounds;
+      saveState(s);
+      return;
+    }
+    s.finalGate={ok:false,digest:preDigest};
+    saveState(s);
+    if(g.reason==="app-server-start-failed"){
+      const infraResult={
+        role:"verifier",
+        failure:failure("SERVER_UNAVAILABLE","infrastructure",true,[{
+          type:"server_unavailable",
+          source:"trusted_gate",
+          command:g.command||"app_server.start_command",
+          reason:g.reason||"app-server-start-failed",
+        }]),
+      };
+      const rec=enforceOrFail([infraResult],g);
+      s.attempt=(typeof s.attempt==="number"?s.attempt:1)+1;
+      saveState(s);
+      await retryDelay(c,rec?.budget?.used?rec.budget.used+1:s.attempt,s.lastFailure?.class??null);
+      continue;
+    }
+    enforceOrFail([],g);
+    const findings=buildRedGateFindings({gate:g,phaseTasks:lastPhaseTasks});
+    const gateSection=formatGateResult(g);
+    const prompt=[
+      `Final gate FAIL: \`${g.command||"unknown"}\` failed after the last phase. Fix the issue causing the failure so the final gate passes; do not declare the work complete while the final gate is red.`,
+      findings.length?`Findings:\n${findings.map((f)=>`- ${f}`).join("\n")}`:"",
+      gateSection,
+    ].filter(Boolean).join("\n\n");
+    const round=(s.finalGateFixRounds||0)+1;
+    s.finalGateFixRounds=round;
+    saveState(s);
+    const fix=runImplementer
+      ? await runImplementer({framework,round,prompt,requirements:missionRequirements,gate:g})
+      : await runCappedFinalFixImplementer(c,s,{framework,round,prompt,requirements:missionRequirements});
+    if(fix?.policyViolation){
+      s.phase="escalated";
+      s.step="relay_policy_violation";
+      s.relayPolicyViolation=fix.policyViolation;
+      saveState(s);
+      failFn(formatRelayPolicyViolation(fix.policyViolation,fix.touchedFiles));
+    }
+    if(fix?.status!=="completed"){
+      enforceOrFail([fix],g);
+    }
+    s.attempt=(typeof s.attempt==="number"?s.attempt:1)+1;
+    saveState(s);
+  }
+}
 async function runStandaloneFinalReviewFixRounds({c,s,site,initialReview,mission,phaseList,missionRequirements,declaredPaths,missionBaselineKey}){
   const allTasks=phaseList.flatMap(p=>p.tasks);
   const linkedCommands=linkedVerifyCommandsForPhase(allTasks,c?.gates?.commands);
@@ -10994,6 +11609,8 @@ async function runPhaseCrossPhaseRepairs({
   perTaskLimits,
   feedback,
   relay,
+  findingRecord,
+  reviewFindings,
 }) {
   return executePendingCrossPhaseRepairs({
     state,
@@ -11005,6 +11622,8 @@ async function runPhaseCrossPhaseRepairs({
     phaseRequirements,
     perTaskLimits,
     feedback,
+    findingRecord,
+    reviewFindings,
     saveState: () => {
       state[CHECKPOINT_STATE_KEY] = checkpoint;
       saveState(state);
@@ -11117,6 +11736,7 @@ async function runStandaloneImplementation(c,s){
     // deletion lands here with a stale active checkpoint still bound to the
     // last phase — it must not survive its completed mission.
     if(Object.hasOwn(s,CHECKPOINT_STATE_KEY)){ delete s[CHECKPOINT_STATE_KEY];saveState(s); }
+    await runFinalGateBeforeReview(c,s,{framework:"standalone",missionBaselineKey,mission,declaredPaths,phaseList,missionRequirements});
     s.phase="final_review";s.step="final_review";s.finalReviewStarted=true;saveState(s);
     if(c.workflow?.finalReview===false){
       // Backlog #13: workflow.final_review=false skips the whole-mission
@@ -11288,6 +11908,7 @@ async function runStandaloneImplementation(c,s){
         carryAllowed,
         taskOwnership:loadTaskOwnership(s),
       });
+      resetFixFindingBatch(s,key,rec?.entries?.length??0);
       const openList=loadReviewOpenFindings(s,key);
       if(openList.length&&rec?.entries?.length){
         let changed=false;
@@ -11413,6 +12034,13 @@ async function runStandaloneImplementation(c,s){
         const perTaskLimits=resolvePerTaskLimits(c.policy, Number(c.policy?.relay_timeout_ms)>0?Number(c.policy.relay_timeout_ms):RELAY_TIMEOUT_DEFAULT_MS);
         const phaseTaskIds=stableTaskIds({framework:"standalone",mission,phaseIndex:s.phaseIndex,phaseNumber:s.phaseIndex+1,phaseName:phase.name,tasks:taskIdentities(),repoRoot:repo});
         const phaseTaskDigestValue=phaseTaskDigest({framework:"standalone",mission,phaseIndex:s.phaseIndex,phaseName:phase.name,tasks:taskIdentities(),repoRoot:repo});
+        const allRetryFindings=loadReviewFeedback(s,phaseKey);
+        const fullFindingRecord=loadFindingTasks(s,phaseKey,{phaseTaskDigest:phaseTaskDigestValue});
+        const fixBatchContext=prepareFixFindingBatch({state:s,key:phaseKey,findings:allRetryFindings,record:fullFindingRecord,policy:c.policy});
+        const activeRetryFindings=fixBatchContext.findings;
+        const activeFindingRecord=fixBatchContext.record;
+        const gateRetryFeedback=feedbackText(loadReviewFeedback(s,`${phaseKey}:gate`));
+        const activeFeedback=feedbackText(activeRetryFindings)||(allRetryFindings.length||gateRetryFeedback?"":feedback);
         const expectedRunId=`${mission}:phase-${s.phaseIndex}`;
         let impl=null;
         // Mission 093 Part 1 task 2.5: this loop's carry layout — the task
@@ -11433,8 +12061,10 @@ async function runStandaloneImplementation(c,s){
           config: c,
           phaseRequirements,
           perTaskLimits,
-          feedback,
+          feedback:[activeFeedback,gateRetryFeedback].filter(Boolean).join("\n"),
           relay,
+          findingRecord:activeFindingRecord,
+          reviewFindings:activeRetryFindings,
         });
         const combinedFallbackTaskIds=new Set();
         for(;;){
@@ -11478,7 +12108,7 @@ async function runStandaloneImplementation(c,s){
           // persist above and the carry commit below leaves currentTaskId
           // on this task, and the restart re-evaluates carryDecision to
           // the same result — no extra state needed.
-          const findingRecord=loadFindingTasks(s,phaseKey,{phaseTaskDigest:phaseTaskDigestValue});
+          const findingRecord=activeFindingRecord;
           const carried=carryDecision({record:findingRecord,taskId,progress:checkpoint.roleProgress,revision:checkpoint.revision,phaseTaskDigest:phaseTaskDigestValue});
           if(carried.carry){
             maybeInjectCarryCrash(taskId);
@@ -11526,8 +12156,8 @@ async function runStandaloneImplementation(c,s){
           // findings, not local-check-failed), run ONE combined re-verify session
           // instead of one implementer session per task. On failure, fall back to
           // today's per-task re-runs for those tasks.
-          if(feedback&&carried.reason==="overlap"&&carried.overlap&&!combinedFallbackTaskIds.has(taskId)){
-            const phaseTaskFindings=loadReviewFeedback(s,phaseKey);
+          if(activeFeedback&&carried.reason==="overlap"&&carried.overlap&&!combinedFallbackTaskIds.has(taskId)){
+            const phaseTaskFindings=activeRetryFindings;
             const overlapBatch=collectOverlapReverifyBatch({
               phaseTaskIds,
               startIndex:taskIndex,
@@ -11699,14 +12329,14 @@ async function runStandaloneImplementation(c,s){
           // non-mapped cases; the reviewer still gets the full `feedback`
           // as FEEDBACK TO ADDRESS (see the review() call below).
           let taskRetryFindings="";
-          if(feedback){
-            const taskFindings=loadReviewFeedback(s,phaseKey);
+          if(activeFeedback){
+            const taskFindings=activeRetryFindings;
             if(taskFindings.length===0){
-              taskRetryFindings=`\n\n${IMPLEMENTER_RETRY_FEEDBACK_HEADING}\n${feedback}`;
+              taskRetryFindings=`\n\n${IMPLEMENTER_RETRY_FEEDBACK_HEADING}\n${activeFeedback}`;
             }else{
               const grouped=findingsForTask({findings:taskFindings,record:findingRecord,taskId,revision:checkpoint.revision});
               if(grouped.fallback){
-                taskRetryFindings=`\n\n${IMPLEMENTER_RETRY_FEEDBACK_HEADING}\n${feedback}`;
+                taskRetryFindings=`\n\n${IMPLEMENTER_RETRY_FEEDBACK_HEADING}\n${activeFeedback}`;
               }else{
                 const sections=[];
                 if(grouped.own.length) sections.push(`Findings for this task:\n${feedbackText(grouped.own)}`);
@@ -11741,7 +12371,7 @@ async function runStandaloneImplementation(c,s){
            // session number (continuation-budget used at launch + 1).
 const operatorNote=operatorPhaseNoteLine(s);
 const passNotes=firstTaskPassNotes(s,{taskIndex,attempts:checkpoint?.attempts?.implementer??0,completedTaskIds:checkpoint?.roleProgress?.implementer?.completedTaskIds});
-const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings}${resumeNote}${autoRejectNote}${anchoredTestsNote?`\n\n${anchoredTestsNote}`:""}${operatorNote?`\n\n${operatorNote}`:""}${passNotes?`\n\n${passNotes}`:""}`,c,s,{resume:false,requirements:phaseRequirements,timeoutMs:perTaskLimits.perTaskTimeoutMs,taskRef:taskDisplayRef(phaseTasks[taskIndex],taskIndex),capEnabled:true,contScope:`task:standalone:phase-${s.phaseIndex}:${taskId}`,carriedForwardTasks:[...carriedTasks]});
+const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings}${resumeNote}${autoRejectNote}${gateRetryFeedback?`\n\nVerification gate feedback:\n${gateRetryFeedback}`:""}${anchoredTestsNote?`\n\n${anchoredTestsNote}`:""}${operatorNote?`\n\n${operatorNote}`:""}${passNotes?`\n\n${passNotes}`:""}`,c,s,{resume:false,requirements:phaseRequirements,timeoutMs:perTaskLimits.perTaskTimeoutMs,taskRef:taskDisplayRef(phaseTasks[taskIndex],taskIndex),capEnabled:true,contScope:`task:standalone:phase-${s.phaseIndex}:${taskId}`,carriedForwardTasks:[...carriedTasks]});
             impl=taskImpl;
             // Mission 093 Part 1 task 3.4: capture git diff --stat after implementer attempt
             if (missionDir) {
@@ -12026,6 +12656,13 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
           continue;
         }
 
+        const batchCompletion=completeFixFindingBatch({state:s,key:phaseKey,context:fixBatchContext,checkpoint,emptyProgress:emptyRoleProgress});
+        if(batchCompletion.continueImplementation){
+          s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
+          console.log(`  Finding batch complete — ${batchCompletion.remaining} finding(s) remain before review resumes.`);
+          continue;
+        }
+
         // Git-invisible phase guard: worktree changed but scoped delta is empty.
         {
           let phaseDeltaEmpty=false;
@@ -12047,13 +12684,29 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
         // evidence (bounded summary, run ID, full delta digest) and advance
         // to Code Reviewer.
         let fullDelta;
+        let phaseChangedFiles=[];
         try{
           fullDelta=scopedDelta(repo,phaseBaselineKey,{mission,declaredPaths});
+          try{ phaseChangedFiles=scopedDeltaChunks(repo,phaseBaselineKey,{mission,declaredPaths}).map(ch=>ch.path); }catch{ phaseChangedFiles=[]; }
         }catch(e){
           s.phase="escalated";s.step="standalone_delta_mismatch";
           s.phaseCheckpointError={code:e?.code||"DELTA_COMPUTATION_FAILED",evidence:{message:e?.message||String(e)}};
           saveState(s);
           die(`Standalone phase delta could not be computed after implementation: ${e?.message||e}. STOP — human intervention required.`);
+        }
+        {
+          const precheck=runPhasePrecheck(c,s,{changedFiles:phaseChangedFiles,cwd:repo});
+          if(!precheck.ok){
+            const precheckMsg=precheck.output?`Pre-check failed (${precheck.command}):\n${precheck.output}`:`Pre-check failed: ${precheck.command}`;
+            feedback=precheckMsg;
+            saveReviewFeedback(s,phaseKey,[precheckMsg]);
+            const failResult={...(impl||{}),role:"implementer",status:"failed",failure:failure("IMPLEMENTATION_REJECTED","implementation",true,[precheckMsg])};
+            const recorded=enforceAttemptFailure(c,s,`standalone:phase-${s.phaseIndex}`,[failResult],{ok:false,command:precheck.command});
+            noteBudgetEscalationTrigger(s,c,`standalone:phase-${s.phaseIndex}`,recorded.budget);
+            checkpoint=applyCheckpointTransition(decideTransition(checkpoint,recorded));
+            s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
+            continue;
+          }
         }
         {
           const transition=decideTransition(checkpoint,{stage:"implementer",status:"completed",runId:impl?.sessionId??null,summary:sanitizeSummary(impl?.finalMessage??checkpoint.implementer?.summary??""),deltaDigest:deltaDigest(fullDelta)});
@@ -12370,6 +13023,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
             s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
             continue;
           }
+          recordAcceptedOfflineLimitFindings(s,codeReviewScopeKey("standalone-phase",s.phaseIndex),rv.review?.previous);
           clearReviewOpenFindings(s,phaseKey);clearCodeReviewHistory(s,codeReviewScopeKey("standalone-phase",s.phaseIndex));const transition=decideTransition(checkpoint,{stage:"code_reviewer",status:"completed",decision:"PASS",runId:rv.sessionId??null,findings:rv.review?.findings??[]});
           checkpoint=applyCheckpointTransition(transition);
           checkpoint.codeReviewer={runId:rv.sessionId??null,decision:"PASS",findings:rv.review?.findings??[]};
@@ -12407,13 +13061,9 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
         }
         // Infrastructure interruption or functional rejection: the split is
         // read off enforceAttemptFailure()'s return value — retry only the
-        // Reviewer on infra, return to the Implementer on rejection.
-        {
-          const recorded=enforceAttemptFailure(c,s,`standalone:phase-${s.phaseIndex}`,lastImpl?[lastImpl,rv]:[rv],{ok:true});
-          noteBudgetEscalationTrigger(s,c,`standalone:phase-${s.phaseIndex}`,recorded.budget);
-          checkpoint=applyCheckpointTransition(decideTransition(checkpoint,recorded));
-          s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
-        }
+        // Reviewer on infra, return to the Implementer on rejection (including
+        // when budget is exhausted, so `ap reset` resumes at Implementer).
+        checkpoint=enforceReviewOrVerifierAttemptFailure({c,s,taskScope:`standalone:phase-${s.phaseIndex}`,results:lastImpl?[lastImpl,rv]:[rv],gate:{ok:true},checkpoint,applyTransition:applyCheckpointTransition});
         continue;
       }
 
@@ -12445,7 +13095,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
             g=cached;
             console.log("gate result reused (digest unchanged)");noteGateReused(s,g);
           }else{
-            g=await gates(c,s,{keepForVerifier:true});
+            g=await gatesSkippingDocsOnly(c,s,checkpoint,phaseTasks,()=>scopedDeltaChunks(repo,phaseBaselineKey,{mission,declaredPaths}));
             if(g.ok===true){
               setCachedGateResult(checkpoint,preGateCacheKey,g);
               s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
@@ -12453,6 +13103,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
           }
           }
         }
+        if(g.ok===true) clearReviewFeedback(s,`${phaseKey}:gate`);
         // Gates run before the Verifier and may write files (coverage
         // reports, markers): re-record the full delta AFTER gates pass so
         // the Verifier reviews — and the checkpoint records — the same tree
@@ -12467,13 +13118,39 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
           if(g.ok===true){
             setCachedGateResult(checkpoint,checkpoint.deltaDigest+"|"+deltaDigest(JSON.stringify(c.gates.commands||[])),g);
           }
-          recordLastGateResult(checkpoint,lastGateKeyOf(checkpoint.deltaDigest+"|"+deltaDigest(JSON.stringify(c.gates.commands||[])),c),g);
+          if(g?.reason!=="app-server-start-failed"){
+            recordLastGateResult(checkpoint,lastGateKeyOf(checkpoint.deltaDigest+"|"+deltaDigest(JSON.stringify(c.gates.commands||[])),c),g);
+          }
           s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
         }catch(e){
           s.phase="escalated";s.step="standalone_delta_mismatch";
           s.phaseCheckpointError={code:e?.code||"DELTA_COMPUTATION_FAILED",evidence:{message:e?.message||String(e)}};
           saveState(s);
           die(`Standalone phase delta could not be recomputed after gates: ${e?.message||e}. STOP — human intervention required.`);
+        }
+        // Backlog #6: classify red gate before launching verifier.
+        // BLOCKING skips the verifier: infrastructure failures (app-server-start)
+        // route to the existing infrastructure retry/escalation path without
+        // invoking the implementer; code/gate failures send parsed findings
+        // straight to the implementer. ISOLATED attaches gate findings so the
+        // verifier performs a full review.
+        const redGate=await evaluateRedGateForVerifier({g,c,s,phase,phaseTasks,phaseBaselineKey,mission,missionDir,declaredPaths,allowBaselineEscalation:true});
+        if(redGate?.classification==="BLOCKING"){
+          try{ await releasePhaseApp(); }catch{}
+          try{ cleanAllMissionsBrowserArtifacts(repo); }catch{}
+          if(redGate.infrastructure===true){
+            const infraResult={role:"verifier",failure:failure("SERVER_UNAVAILABLE","infrastructure",true,[{type:"server_unavailable",source:"trusted_gate",command:g.command||"app_server.start_command",reason:g.reason||"app-server-start-failed"}])};
+            checkpoint=enforceReviewOrVerifierAttemptFailure({c,s,taskScope:`standalone:phase-${s.phaseIndex}`,results:[infraResult],gate:g,checkpoint,applyTransition:applyCheckpointTransition});
+            continue;
+          }
+          feedback=feedbackText(saveReviewFeedback(s,phaseKey,redGate.gateFindings))||`Verification gate failed: ${g.command||"unknown"}`;
+          saveReviewFeedback(s,`${phaseKey}:gate`,[`Verification gate failed: ${g.command||"unknown"}`],{reviewer:false});
+          recordPhaseFindingTasks(phaseKey,redGate.gateFindings,true);
+          checkpoint=enforceReviewOrVerifierAttemptFailure({c,s,taskScope:`standalone:phase-${s.phaseIndex}`,results:[],gate:g,checkpoint,applyTransition:applyCheckpointTransition});
+          continue;
+        }
+        if(redGate?.classification==="ISOLATED"){
+          g={...g,redGateFindings:redGate.gateFindings};
         }
         const verifyChunks=scopedDeltaChunks(repo,phaseBaselineKey,{mission,declaredPaths});
         const verifyDetail=boundDeltaChunksDetail(verifyChunks,{repo,mission,kind:"PHASE",emptyPlaceholder:"(empty — no repository changes in scope)",role:"verifier"});
@@ -12501,7 +13178,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
         const verifyHandoffNote=readHandoffNote(mission, verifyRef);
         const verifyDeadEndsText=verifyDeadEnds.length?`Prior dead ends (continuation context — do not retry blindly):\n${verifyDeadEnds.map((d)=>`- Generation ${d.generation} (${d.reason} ${d.used}/${d.limit}): ${d.tail}`).join("\n")}`:"";
         const verifyHandoffNoteText=readOnlyContinuationNote(verifyHandoffNote,repo,mission,verifyRef,"verifier");
-        const vv=await relayVerifierWithApp(`${verifyHandoff.text}\n\n${verifyDeadEndsText}\n\n${verifyHandoffNoteText}\n\n${verifyBudget.note}${browserVerifierNote(phaseTaskFacts)?`\n${browserVerifierNote(phaseTaskFacts)}`:""}\n${verifierRoundLines(s,codeReviewScopeKey("standalone-phase",s.phaseIndex)).join("\n")}\n${readOnlyHandoffNoteReminder({mission, ref: verifyRef, noteLimit: resolveHandoffNoteMaxChars(c.policy)})}${verdictOnlyLine}`,
+        const vv=await relayVerifierWithApp(`${verifyHandoff.text}\n\n${verifyDeadEndsText}\n\n${verifyHandoffNoteText}\n\n${verifyBudget.note}${browserVerifierNote(phaseTaskFacts)?`\n${browserVerifierNote(phaseTaskFacts)}`:""}\n${verifierRoundLines(s,codeReviewScopeKey("standalone-phase",s.phaseIndex),{docFrs:docFrsOfTasks(phaseTasks)}).join("\n")}\n${readOnlyHandoffNoteReminder({mission, ref: verifyRef, noteLimit: resolveHandoffNoteMaxChars(c.policy)})}${verdictOnlyLine}`,
           cVerify,s,{readOnly:true,review:true,requirements:phaseRequirements,taskFacts:phaseTaskFacts,taskRef:verifyRef,timeoutMs:verifyBudget.timeoutMs,capEnabled:true,deltaPaths:effectiveVerifyChunks.map((ch)=>ch.path)});
         noteRoleDeadlineOutcome(s,"verifier",vv,verifyBudget.derived);
         {
@@ -12634,6 +13311,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
           deleteCarriedScratch(repo,mission,verifyRef);
           resetAdapterRetryBudget(s, vv?.adapter, "verifier");
         }
+        recordAcceptedOfflineLimitFindings(s,codeReviewScopeKey("standalone-phase",s.phaseIndex),vv.review?.previous);
         if(g.ok&&vv.status==="completed"&&vv.review?.decision==="PASS"){
           { const bn=filterUnrecordedManualChecks(s,phase?.name||String(s.phaseIndex),browserCheckNotes(vv.review)); if(bn.length){ const mdir=missionDir; if(appendManualChecks(mdir,{phaseName:phase?.name||String(s.phaseIndex),notes:bn,at:new Date().toISOString()})) console.log(`Manual UI check recorded in MANUAL-CHECKS.md (${bn.length} note(s)).`); } }
           { const nn=filterUnrecordedManualChecks(s,phase?.name||String(s.phaseIndex),networkCheckNotes(vv.review)); if(nn.length){ const mdir=missionDir; if(appendManualChecks(mdir,{phaseName:phase?.name||String(s.phaseIndex),notes:nn,at:new Date().toISOString()})) console.log(`Manual network-test run recorded in MANUAL-CHECKS.md (${nn.length} note(s)).`); } }
@@ -12670,7 +13348,11 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
           continue;
         }
         try{ cleanAllMissionsBrowserArtifacts(repo); }catch{}
-        feedback=feedbackText(saveReviewFeedback(s,phaseKey,vv.review?.findings||[]))||(g.ok?"Verification failed.":`Verification gate failed: ${g.command||"unknown"}`);
+        const combinedVerifierFindings=g?.ok===false&&Array.isArray(g?.redGateFindings)&&g.redGateFindings.length
+          ?mergeIsolatedGateFindings(vv.review?.findings||[],g.redGateFindings)
+          :(vv.review?.findings||[]);
+        feedback=feedbackText(saveReviewFeedback(s,phaseKey,combinedVerifierFindings))||(g.ok?"Verification failed.":`Verification gate failed: ${g.command||"unknown"}`);
+        saveReviewFeedback(s,`${phaseKey}:gate`,g.ok?[]:[`Verification gate failed: ${g.command||"unknown"}`],{reviewer:false});
         // TASK-20 step 1: same record as the review FAIL site. A gate failure
         // with no findings at all lands here as `entries:[]` +
         // `allMapped:false` — "redo everything", today's safe behaviour.
@@ -12682,107 +13364,15 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
         // locality) and records an empty carry, so the retry re-runs
         // everything — that fail-closed rule lives in the record, not in
         // this argument.
-        // Mission 073 Phase 1 task 1.3: escalate once when a RED gate's
-        // failing files are all outside the phase delta instead of
-        // dispatching an implementer fix round. Parse the full g.logFile
-        // (fallback: concatenated results logFiles plus tails) and union
-        // the phase delta paths with the phase tasks' linked test files
-        // (phaseTasks only — gate commands never count as inside). Mixed,
-        // inside, task-linked, truncated, and empty cases fall through to
-        // the normal fix round below. No checkpoint state is touched here.
-        if(g&&g.ok===false){
-          let gateLogText="";
-          try{
-            if(g&&typeof g.logFile==="string"&&g.logFile) gateLogText+=`\n${fs.readFileSync(g.logFile,"utf8")}`;
-          }catch{}
-          if(!gateLogText.trim()){
-            try{
-              for(const r of (Array.isArray(g.results)?g.results:[])){
-                if(r&&typeof r.logFile==="string"&&r.logFile){
-                  try{ gateLogText+=`\n${fs.readFileSync(r.logFile,"utf8")}`; }catch{}
-                }
-                if(r&&typeof r.tail==="string"&&r.tail) gateLogText+=`\n${r.tail}`;
-              }
-            }catch{}
-          }
-          if(!gateLogText.trim()&&typeof g.tail==="string"&&g.tail) gateLogText=g.tail;
-          const parsed=parseGateFailures(gateLogText);
-          const gateFailures=parsed.failures.map(f=>({...f,file:resolveGateTestFile({repo,file:f.file})}));
-          let phaseDeltaFiles=[];
-          try{
-            phaseDeltaFiles=scopedDeltaChunks(repo,phaseBaselineKey,{mission,declaredPaths}).map(c=>c.path);
-          }catch{}
-          // Import locality compares against files the phase actually changed;
-          // task-linked test files are unioned below for the existing name and
-          // source-text match only.
-          const phaseDeltaChangedFiles=[...phaseDeltaFiles];
-          phaseDeltaFiles=[...phaseDeltaFiles,...taskLinkedTestFiles(phaseTasks)];
-          // Gate locality (backlog #89): static text scan only. A failing test
-          // that reads/greps a delta file as source text, or whose failure
-          // output names one, is phase-related (implementer fix round).
-          const gateTestSources={};
-          for(const f of gateFailures){
-            try{ gateTestSources[f.file]=fs.readFileSync(path.resolve(repo,f.file),"utf8"); }catch{}
-          }
-          const locality=classifyGateFailures({failingFiles:gateFailures.map(f=>f.file),phaseDeltaFiles,truncated:parsed.truncated,testSources:gateTestSources,failureText:gateLogText});
-          // Import locality (#20): a failing test that imports a phase-changed
-          // file — directly or through one local module — is phase-related even
-          // when the test file itself is outside the delta. Read only the
-          // failing files, bounded to two import levels.
-          let importLocality=null;
-          if(locality.allOutsideDelta){
-            for(const f of gateFailures){
-              const found=importsDeltaFile({
-                testPath:f.file,
-                deltaPaths:phaseDeltaChangedFiles,
-                maxDepth:2,
-                readFile:(filePath)=>{
-                  try{ return fs.readFileSync(path.resolve(repo,filePath),"utf8"); }catch{ return null; }
-                },
-              });
-              if(found.inside){ importLocality={test:f.file,via:found.via}; break; }
-            }
-            if(importLocality) console.log(`gate locality: ${importLocality.test} imports ${importLocality.via} → fix round`);
-          }
-          if(locality.allOutsideDelta&&!importLocality){
-            // Backlog #215: the static/import scans are only a fast path. A
-            // test can reach phase-changed code by spawning bin/ap.cjs or
-            // setup (or importing deeper than maxDepth), so re-run every
-            // failing file once on a clean copy of the phase baseline. A pass
-            // there proves the failure is this phase's regression -> normal
-            // fix round. Escalate ONLY when they fail on the baseline too;
-            // any error (missing baseline, git/tar/spawn failure) is
-            // fail-open to fixing.
-            let baselineCheck=null;
-            try{
-              baselineCheck=await checkGateBaseline({
-                repo,
-                baselineKey:phaseBaselineKey,
-                failures:gateFailures,
-              });
-            }catch(error){
-              baselineCheck={outcome:"error",error:String(error?.message??error)};
-            }
-            if(baselineCheck?.outcome==="pass"){
-              console.log(`gate locality: ${baselineCheck.passingFile} passes on the baseline → fix round`);
-            }else if(baselineCheck?.outcome==="all-fail"){
-              s.phase="escalated";s.step="standalone_gate_unrelated_failures";saveState(s);
-              die(formatGateFailureEscalation({failures:parsed.failures,phaseName:phase.name,mission}));
-            }else{
-              console.log(`gate locality: baseline re-run could not prove the failures are outside the delta (${baselineCheck?.error||"unknown error"}) → fix round`);
-            }
-          }
-        }
-        recordPhaseFindingTasks(phaseKey,rawReviewFindings(vv),true);recordVerifierRound(s,codeReviewScopeKey("standalone-phase",s.phaseIndex),vv.review?.findings||[],vv.review?.previous);noteEscalationTrigger(s,c,"implementer",codeReviewScopeKey("standalone-phase",s.phaseIndex),"verifier",vv.review?.previous);
+        const combinedRawFindings=g?.ok===false&&Array.isArray(g?.redGateFindings)&&g.redGateFindings.length
+          ?mergeIsolatedGateFindings(rawReviewFindings(vv),g.redGateFindings)
+          :rawReviewFindings(vv);
+        recordPhaseFindingTasks(phaseKey,combinedRawFindings,true);recordVerifierRound(s,codeReviewScopeKey("standalone-phase",s.phaseIndex),combinedRawFindings,vv.review?.previous);checkVerifierWideningEscalation(s,c,codeReviewScopeKey("standalone-phase",s.phaseIndex),{phaseName:phase.name,applyTransition:applyCheckpointTransition});checkVerifierRepeatEscalation(s,c,codeReviewScopeKey("standalone-phase",s.phaseIndex),vv.review?.previous,{step:"standalone_verifier_repeated_not_fixed",phaseName:phase.name});noteEscalationTrigger(s,c,"implementer",codeReviewScopeKey("standalone-phase",s.phaseIndex),"verifier",vv.review?.previous);
         // Gate failure and functional Verification FAIL share this path:
-        // back to Implementer, then Reviewer, then Verifier. An
+        // back to Implementer, then Reviewer, then Verifier (including when
+        // budget is exhausted, so `ap reset` resumes at Implementer). An
         // infrastructure failure retries only the Verifier.
-        {
-          const recorded=enforceAttemptFailure(c,s,`standalone:phase-${s.phaseIndex}`,lastImpl&&lastReview?[lastImpl,lastReview,vv]:(lastReview?[lastReview,vv]:[vv]),g);
-          noteBudgetEscalationTrigger(s,c,`standalone:phase-${s.phaseIndex}`,recorded.budget);
-          checkpoint=applyCheckpointTransition(decideTransition(checkpoint,recorded));
-          s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
-        }
+        checkpoint=enforceReviewOrVerifierAttemptFailure({c,s,taskScope:`standalone:phase-${s.phaseIndex}`,results:lastImpl&&lastReview?[lastImpl,lastReview,vv]:(lastReview?[lastReview,vv]:[vv]),gate:g,checkpoint,applyTransition:applyCheckpointTransition});
         continue;
       }
 
@@ -12815,6 +13405,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
         // TASK-20: the finding→task record is cleared with the findings it
         // describes — a PASS must never leave a FAIL's map readable.
         clearReviewFeedback(s,phaseKey);
+        clearReviewFeedback(s,`${phaseKey}:gate`);
         clearReviewOpenFindings(s,phaseKey);
         clearFindingTasks(s,phaseKey);clearCodeReviewHistory(s,codeReviewScopeKey("standalone-phase",s.phaseIndex));clearVerifierHistory(s,codeReviewScopeKey("standalone-phase",s.phaseIndex));
         clearBudgetEscalation(s,`standalone:phase-${s.phaseIndex}`);
@@ -12859,6 +13450,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
     stopAfterStage(stopStage);
     return;
   }
+  await runFinalGateBeforeReview(c,s,{framework:"standalone",missionBaselineKey,mission,declaredPaths,phaseList,missionRequirements});
   s.phase="final_review";s.step="final_review";s.finalReviewStarted=true;saveState(s);
   if(c.workflow?.finalReview===false){
     // Backlog #13: same skip as the no-pending early path above — set the
@@ -13151,6 +13743,8 @@ async function runImplementation(c){
       s.phase="idle"; s.step="idle"; s.mission=null; s.missionSeq=null; s.planningStartedAt=null;
       delete s.fixtureGitBlockWarning; delete s.fixtureGitBlockWarningPhaseIndex;
     delete s.finalReviewStarted;
+    delete s.finalGate;
+    delete s.finalGateFixRounds;
       saveState(s);
       console.log("New request detected — starting a new mission.");
       clearInheritedFailureCounters(s);
@@ -13453,6 +14047,7 @@ async function runImplementation(c){
         carryAllowed,
         taskOwnership:loadTaskOwnership(s),
       });
+      resetFixFindingBatch(s,key,rec?.entries?.length??0);
       const openList=loadReviewOpenFindings(s,key);
       if(openList.length&&rec?.entries?.length){
         let changed=false;
@@ -13575,6 +14170,14 @@ async function runImplementation(c){
       const perTaskLimits=resolvePerTaskLimits(c.policy, Number(c.policy?.relay_timeout_ms)>0?Number(c.policy.relay_timeout_ms):RELAY_TIMEOUT_DEFAULT_MS);
       const phaseTaskIds=stableTaskIds({framework:"speckit",mission:missionIdentity,phaseIndex:s.phaseIndex,phaseNumber:s.phaseIndex+1,phaseName:phase.name,tasks:taskIdentities(),repoRoot:repo});
       const phaseTaskDigestValue=phaseTaskDigest({framework:"speckit",mission:missionIdentity,phaseIndex:s.phaseIndex,phaseName:phase.name,tasks:taskIdentities(),repoRoot:repo});
+      const speckitFeedbackKey=speckitPhaseFeedbackKey(s.phaseIndex);
+      const allRetryFindings=loadReviewFeedback(s,speckitFeedbackKey);
+      const fullFindingRecord=loadFindingTasks(s,speckitFeedbackKey,{phaseTaskDigest:phaseTaskDigestValue});
+      const fixBatchContext=prepareFixFindingBatch({state:s,key:speckitFeedbackKey,findings:allRetryFindings,record:fullFindingRecord,policy:c.policy});
+      const activeRetryFindings=fixBatchContext.findings;
+      const activeFindingRecord=fixBatchContext.record;
+      const gateRetryFeedback=feedbackText(loadReviewFeedback(s,`${speckitFeedbackKey}:gate`));
+      const activeFeedback=feedbackText(activeRetryFindings)||(allRetryFindings.length||gateRetryFeedback?"":feedback);
       const expectedRunId=`${missionIdentity}:phase-${s.phaseIndex}`;
       let impl=null;
       // Mission 093 Part 1 task 2.5: this loop's carry layout — the task
@@ -13595,8 +14198,10 @@ async function runImplementation(c){
         config: c,
         phaseRequirements,
         perTaskLimits,
-        feedback,
+        feedback:[activeFeedback,gateRetryFeedback].filter(Boolean).join("\n"),
         relay,
+        findingRecord:activeFindingRecord,
+        reviewFindings:activeRetryFindings,
       });
       const combinedFallbackTaskIds=new Set();
       for(;;){
@@ -13631,7 +14236,7 @@ async function runImplementation(c){
         // kill between the `prep` persist above and the carry commit below
         // leaves currentTaskId on this task, and the restart re-evaluates
         // carryDecision to the same result — no extra state needed.
-        const findingRecord=loadFindingTasks(s,speckitPhaseFeedbackKey(s.phaseIndex),{phaseTaskDigest:phaseTaskDigestValue});
+        const findingRecord=activeFindingRecord;
         const carried=carryDecision({record:findingRecord,taskId,progress:checkpoint.roleProgress,revision:checkpoint.revision,phaseTaskDigest:phaseTaskDigestValue});
         if(carried.carry){
           maybeInjectCarryCrash(taskId);
@@ -13680,8 +14285,8 @@ async function runImplementation(c){
         // overlap (no own findings, not local-check-failed), run ONE combined
         // re-verify session instead of one implementer session per task. On
         // failure, fall back to today's per-task re-runs for those tasks.
-        if(feedback&&carried.reason==="overlap"&&carried.overlap&&!combinedFallbackTaskIds.has(taskId)){
-          const phaseTaskFindings=loadReviewFeedback(s,speckitPhaseFeedbackKey(s.phaseIndex));
+        if(activeFeedback&&carried.reason==="overlap"&&carried.overlap&&!combinedFallbackTaskIds.has(taskId)){
+          const phaseTaskFindings=activeRetryFindings;
           const overlapBatch=collectOverlapReverifyBatch({
             phaseTaskIds,
             startIndex:taskIndex,
@@ -13847,14 +14452,14 @@ async function runImplementation(c){
         // contract as the Standalone hook above; the reviewer still gets
         // the full `feedback` as FEEDBACK TO ADDRESS.
         let taskRetryFindings="";
-        if(feedback){
-          const taskFindings=loadReviewFeedback(s,speckitPhaseFeedbackKey(s.phaseIndex));
+        if(activeFeedback){
+          const taskFindings=activeRetryFindings;
           if(taskFindings.length===0){
-            taskRetryFindings=`\n\n${IMPLEMENTER_RETRY_FEEDBACK_HEADING}\n${feedback}`;
+            taskRetryFindings=`\n\n${IMPLEMENTER_RETRY_FEEDBACK_HEADING}\n${activeFeedback}`;
           }else{
             const grouped=findingsForTask({findings:taskFindings,record:findingRecord,taskId,revision:checkpoint.revision});
             if(grouped.fallback){
-              taskRetryFindings=`\n\n${IMPLEMENTER_RETRY_FEEDBACK_HEADING}\n${feedback}`;
+              taskRetryFindings=`\n\n${IMPLEMENTER_RETRY_FEEDBACK_HEADING}\n${activeFeedback}`;
             }else{
               const sections=[];
               if(grouped.own.length) sections.push(`Findings for this task:\n${feedbackText(grouped.own)}`);
@@ -13889,7 +14494,7 @@ async function runImplementation(c){
         // session number (continuation-budget used at launch + 1).
 const operatorNote=operatorPhaseNoteLine(s);
 const passNotes=firstTaskPassNotes(s,{taskIndex,attempts:checkpoint?.attempts?.implementer??0,completedTaskIds:checkpoint?.roleProgress?.implementer?.completedTaskIds});
-const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings}${resumeNote}${autoRejectNote}${operatorNote?`\n\n${operatorNote}`:""}${passNotes?`\n\n${passNotes}`:""}`,c,s,{resume:false,requirements:phaseRequirements,timeoutMs:perTaskLimits.perTaskTimeoutMs,taskRef:taskDisplayRef(phaseTasks[taskIndex],taskIndex),capEnabled:true,contScope:`task:speckit:phase-${s.phaseIndex}:${taskId}`,carriedForwardTasks:[...carriedTasks]});
+const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings}${resumeNote}${autoRejectNote}${gateRetryFeedback?`\n\nVerification gate feedback:\n${gateRetryFeedback}`:""}${operatorNote?`\n\n${operatorNote}`:""}${passNotes?`\n\n${passNotes}`:""}`,c,s,{resume:false,requirements:phaseRequirements,timeoutMs:perTaskLimits.perTaskTimeoutMs,taskRef:taskDisplayRef(phaseTasks[taskIndex],taskIndex),capEnabled:true,contScope:`task:speckit:phase-${s.phaseIndex}:${taskId}`,carriedForwardTasks:[...carriedTasks]});
           impl=taskImpl;
           // Mission 093 Part 1 task 3.4: capture git diff --stat after implementer attempt
           if (missionDir) {
@@ -14141,6 +14746,13 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
         continue;
       }
 
+      const batchCompletion=completeFixFindingBatch({state:s,key:speckitFeedbackKey,context:fixBatchContext,checkpoint,emptyProgress:emptyRoleProgress});
+      if(batchCompletion.continueImplementation){
+        s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
+        console.log(`  Finding batch complete — ${batchCompletion.remaining} finding(s) remain before review resumes.`);
+        continue;
+      }
+
       // TASK 15.6F: git-invisible phase guard. A successfully completed
       // Implementer attempt whose CUMULATIVE phase delta is git-empty while
       // the worktree itself changed (e.g. an empty directory, which Git
@@ -14181,13 +14793,29 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
       // evidence (bounded summary, run ID, full delta digest) and advance
       // to Code Reviewer.
       let fullDelta;
+      let speckitChangedFiles=[];
       try{
         fullDelta=scopedDelta(repo,phaseBaselineKey);
+        try{ speckitChangedFiles=scopedDeltaChunks(repo,phaseBaselineKey).map(ch=>ch.path); }catch{ speckitChangedFiles=[]; }
       }catch(e){
         s.phase="escalated";s.step="speckit_delta_mismatch";
         s.phaseCheckpointError={code:e?.code||"DELTA_COMPUTATION_FAILED",evidence:{message:e?.message||String(e)}};
         saveState(s);
         die(`SpecKit phase delta could not be computed after implementation: ${e?.message||e}. STOP — human intervention required.`);
+      }
+      {
+        const precheck=runPhasePrecheck(c,s,{changedFiles:speckitChangedFiles,cwd:repo});
+        if(!precheck.ok){
+          const precheckMsg=precheck.output?`Pre-check failed (${precheck.command}):\n${precheck.output}`:`Pre-check failed: ${precheck.command}`;
+          feedback=precheckMsg;
+          saveReviewFeedback(s,speckitPhaseFeedbackKey(s.phaseIndex),[precheckMsg]);
+          const failResult={...(impl||{}),role:"implementer",status:"failed",failure:failure("IMPLEMENTATION_REJECTED","implementation",true,[precheckMsg])};
+          const recorded=enforceAttemptFailure(c,s,`speckit:${phase.name}`,[failResult],{ok:false,command:precheck.command});
+          noteBudgetEscalationTrigger(s,c,`speckit:${phase.name}`,recorded.budget);
+          checkpoint=applyCheckpointTransition(decideTransition(checkpoint,recorded));
+          s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
+          continue;
+        }
       }
       {
         const transition=decideTransition(checkpoint,{stage:"implementer",status:"completed",runId:impl?.sessionId??null,summary:sanitizeSummary(impl?.finalMessage??checkpoint.implementer?.summary??""),deltaDigest:deltaDigest(fullDelta)});
@@ -14477,6 +15105,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
             s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
             continue;
           }
+          recordAcceptedOfflineLimitFindings(s,codeReviewScopeKey("speckit-phase",s.phaseIndex),rv.review?.previous);
           clearReviewOpenFindings(s,speckitPhaseKey);clearCodeReviewHistory(s,codeReviewScopeKey("speckit-phase",s.phaseIndex));const transition=decideTransition(checkpoint,{stage:"code_reviewer",status:"completed",decision:"PASS",runId:rv.sessionId??null,findings:rv.review?.findings??[]});
           checkpoint=applyCheckpointTransition(transition);
           checkpoint.codeReviewer={runId:rv.sessionId??null,decision:"PASS",findings:rv.review?.findings??[]};
@@ -14509,13 +15138,9 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
         }
         // Infrastructure interruption or functional rejection: the split is
         // read off enforceAttemptFailure()'s return value — retry only the
-        // Reviewer on infra, return to the Implementer on rejection.
-        {
-          const recorded=enforceAttemptFailure(c,s,`speckit:${phase.name}`,lastImpl?[lastImpl,rv]:[rv],{ok:true});
-          noteBudgetEscalationTrigger(s,c,`speckit:${phase.name}`,recorded.budget);
-          checkpoint=applyCheckpointTransition(decideTransition(checkpoint,recorded));
-          s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
-        }
+        // Reviewer on infra, return to the Implementer on rejection (including
+        // when budget is exhausted, so `ap reset` resumes at Implementer).
+        checkpoint=enforceReviewOrVerifierAttemptFailure({c,s,taskScope:`speckit:${phase.name}`,results:lastImpl?[lastImpl,rv]:[rv],gate:{ok:true},checkpoint,applyTransition:applyCheckpointTransition});
         continue;
       }
 
@@ -14547,7 +15172,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
             g=cached;
             console.log("gate result reused (digest unchanged)");noteGateReused(s,g);
           }else{
-            g=await gates(c,s,{keepForVerifier:true});
+            g=await gatesSkippingDocsOnly(c,s,checkpoint,phaseTasks,()=>scopedDeltaChunks(repo,phaseBaselineKey));
             if(g.ok===true){
               setCachedGateResult(checkpoint,preGateCacheKey,g);
               s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
@@ -14555,6 +15180,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
           }
           }
         }
+        if(g.ok===true) clearReviewFeedback(s,`${speckitPhaseFeedbackKey(s.phaseIndex)}:gate`);
         // Gates run before the Verifier and may write files (coverage
         // reports, markers): re-record the full delta AFTER gates pass so
         // the Verifier reviews — and the checkpoint records — the same tree
@@ -14569,13 +15195,34 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
           if(g.ok===true){
             setCachedGateResult(checkpoint,checkpoint.deltaDigest+"|"+deltaDigest(JSON.stringify(c.gates.commands||[])),g);
           }
-          recordLastGateResult(checkpoint,lastGateKeyOf(checkpoint.deltaDigest+"|"+deltaDigest(JSON.stringify(c.gates.commands||[])),c),g);
+          if(g?.reason!=="app-server-start-failed"){
+            recordLastGateResult(checkpoint,lastGateKeyOf(checkpoint.deltaDigest+"|"+deltaDigest(JSON.stringify(c.gates.commands||[])),c),g);
+          }
           s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
         }catch(e){
           s.phase="escalated";s.step="speckit_delta_mismatch";
           s.phaseCheckpointError={code:e?.code||"DELTA_COMPUTATION_FAILED",evidence:{message:e?.message||String(e)}};
           saveState(s);
           die(`SpecKit phase delta could not be recomputed after gates: ${e?.message||e}. STOP — human intervention required.`);
+        }
+        // Backlog #6: classify red gate before launching verifier (SpecKit twin).
+        const redGate=await evaluateRedGateForVerifier({g,c,s,phase,phaseTasks,phaseBaselineKey,mission:missionIdentity,missionDir,declaredPaths:null,allowBaselineEscalation:false});
+        if(redGate?.classification==="BLOCKING"){
+          try{ await releasePhaseApp(); }catch{}
+          try{ cleanAllMissionsBrowserArtifacts(repo); }catch{}
+          if(redGate.infrastructure===true){
+            const infraResult={role:"verifier",failure:failure("SERVER_UNAVAILABLE","infrastructure",true,[{type:"server_unavailable",source:"trusted_gate",command:g.command||"app_server.start_command",reason:g.reason||"app-server-start-failed"}])};
+            checkpoint=enforceReviewOrVerifierAttemptFailure({c,s,taskScope:`speckit:${phase.name}`,results:[infraResult],gate:g,checkpoint,applyTransition:applyCheckpointTransition});
+            continue;
+          }
+          feedback=feedbackText(saveReviewFeedback(s,speckitPhaseFeedbackKey(s.phaseIndex),redGate.gateFindings))||`Verification gate failed: ${g.command||"unknown"}`;
+          saveReviewFeedback(s,`${speckitPhaseFeedbackKey(s.phaseIndex)}:gate`,[`Verification gate failed: ${g.command||"unknown"}`],{reviewer:false});
+          recordPhaseFindingTasks(speckitPhaseFeedbackKey(s.phaseIndex),redGate.gateFindings,true);
+          checkpoint=enforceReviewOrVerifierAttemptFailure({c,s,taskScope:`speckit:${phase.name}`,results:[],gate:g,checkpoint,applyTransition:applyCheckpointTransition});
+          continue;
+        }
+        if(redGate?.classification==="ISOLATED"){
+          g={...g,redGateFindings:redGate.gateFindings};
         }
         // TASK-26, SpecKit twin: the verifier gets a measured kill deadline
         // and is told it.
@@ -14598,7 +15245,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
         const speckitVerifyDeltaPaths=(()=>{try{return scopedDeltaChunks(repo,phaseBaselineKey,{mission:missionIdentity,declaredPaths}).map((ch)=>ch.path);}catch{return [];}})();
         const vv=await relayVerifierWithApp(
           `${`Verify this phase after implementation and code review.${gateSection?" The full test suite already ran as the phase gate; review the recorded gate result below — do not re-run it.":""}\nPhase: ${phase.name}\n\nTasks:\n${scope}\n\nScoped implementation delta for THIS PHASE only (pre-existing repository changes made before this mission started, and changes from earlier phases, are excluded — do not evaluate or flag anything outside this delta; an empty delta means this phase made no repository changes):\n${scopedDeltaBeginMarker("PHASE")}\n${speckitBoundedDelta(repo,phaseBaselineKey,"PHASE_REVIEW",{mission:missionIdentity,role:"verifier"})}\n${SCOPED_DELTA_END_MARKER}`}${gateSection?`\n\n${gateSection}`:""}${verifyDurations?`\n\n${verifyDurations}`:""}${heavyNoParallelVerify?`
-\n\n${heavyNoParallelVerify}`:""}\n\n${verifyDeadEndsText}\n\n${verifyHandoffNoteText}\n\n${verifyBudget.note}${browserVerifierNote(phaseTaskFacts)?`\n${browserVerifierNote(phaseTaskFacts)}`:""}\n${verifierRoundLines(s,codeReviewScopeKey("speckit-phase",s.phaseIndex)).join("\n")}\n${readOnlyHandoffNoteReminder({mission: missionIdentity, ref: verifyRef, noteLimit: resolveHandoffNoteMaxChars(c.policy)})}${verdictOnlyLine}`,
+\n\n${heavyNoParallelVerify}`:""}\n\n${verifyDeadEndsText}\n\n${verifyHandoffNoteText}\n\n${verifyBudget.note}${browserVerifierNote(phaseTaskFacts)?`\n${browserVerifierNote(phaseTaskFacts)}`:""}\n${verifierRoundLines(s,codeReviewScopeKey("speckit-phase",s.phaseIndex),{docFrs:docFrsOfTasks(phaseTasks)}).join("\n")}\n${readOnlyHandoffNoteReminder({mission: missionIdentity, ref: verifyRef, noteLimit: resolveHandoffNoteMaxChars(c.policy)})}${verdictOnlyLine}`,
           cVerify,s,{readOnly:true,review:true,requirements:phaseRequirements,taskFacts:phaseTaskFacts,taskRef:verifyRef,timeoutMs:verifyBudget.timeoutMs,capEnabled:true,deltaPaths:speckitVerifyDeltaPaths});
         noteRoleDeadlineOutcome(s,"verifier",vv,verifyBudget.derived);
         {
@@ -14738,6 +15385,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
           deleteCarriedScratch(repo,missionIdentity,verifyRef);
           resetAdapterRetryBudget(s, vv?.adapter, "verifier");
         }
+        recordAcceptedOfflineLimitFindings(s,codeReviewScopeKey("speckit-phase",s.phaseIndex),vv.review?.previous);
         if(g.ok&&vv.status==="completed"&&vv.review?.decision==="PASS"){
           { const bn=filterUnrecordedManualChecks(s,phase?.name||String(s.phaseIndex),browserCheckNotes(vv.review)); if(bn.length){ const mdir=missionDir; if(appendManualChecks(mdir,{phaseName:phase?.name||String(s.phaseIndex),notes:bn,at:new Date().toISOString()})) console.log(`Manual UI check recorded in MANUAL-CHECKS.md (${bn.length} note(s)).`); } }
           { const nn=filterUnrecordedManualChecks(s,phase?.name||String(s.phaseIndex),networkCheckNotes(vv.review)); if(nn.length){ const mdir=missionDir; if(appendManualChecks(mdir,{phaseName:phase?.name||String(s.phaseIndex),notes:nn,at:new Date().toISOString()})) console.log(`Manual network-test run recorded in MANUAL-CHECKS.md (${nn.length} note(s)).`); } }
@@ -14774,7 +15422,11 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
           continue;
         }
         try{ cleanAllMissionsBrowserArtifacts(repo); }catch{}
-        feedback=feedbackText(saveReviewFeedback(s,speckitPhaseFeedbackKey(s.phaseIndex),vv.review?.findings||[]))||(g.ok?"Verification failed.":`Verification gate failed: ${g.command}`);
+        const combinedVerifierFindings=g?.ok===false&&Array.isArray(g?.redGateFindings)&&g.redGateFindings.length
+          ?mergeIsolatedGateFindings(vv.review?.findings||[],g.redGateFindings)
+          :(vv.review?.findings||[]);
+        feedback=feedbackText(saveReviewFeedback(s,speckitPhaseFeedbackKey(s.phaseIndex),combinedVerifierFindings))||(g.ok?"Verification failed.":`Verification gate failed: ${g.command}`);
+        saveReviewFeedback(s,`${speckitPhaseFeedbackKey(s.phaseIndex)}:gate`,g.ok?[]:[`Verification gate failed: ${g.command||"unknown"}`],{reviewer:false});
         // TASK-20 step 1: same record as the review FAIL site. A gate failure
         // with no findings at all lands here as `entries:[]` +
         // `allMapped:false` — "redo everything", today's safe behaviour.
@@ -14784,16 +15436,15 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
         // while the findings that arrive with it name the tasks. A gate
         // failure with NO findings still fails `allMapped` and records an
         // empty carry, so the retry re-runs everything.
-        recordPhaseFindingTasks(speckitPhaseFeedbackKey(s.phaseIndex),rawReviewFindings(vv),true);recordVerifierRound(s,codeReviewScopeKey("speckit-phase",s.phaseIndex),vv.review?.findings||[],vv.review?.previous);noteEscalationTrigger(s,c,"implementer",codeReviewScopeKey("speckit-phase",s.phaseIndex),"verifier",vv.review?.previous);
+        const combinedRawFindings=g?.ok===false&&Array.isArray(g?.redGateFindings)&&g.redGateFindings.length
+          ?mergeIsolatedGateFindings(rawReviewFindings(vv),g.redGateFindings)
+          :rawReviewFindings(vv);
+        recordPhaseFindingTasks(speckitPhaseFeedbackKey(s.phaseIndex),combinedRawFindings,true);recordVerifierRound(s,codeReviewScopeKey("speckit-phase",s.phaseIndex),combinedRawFindings,vv.review?.previous);checkVerifierWideningEscalation(s,c,codeReviewScopeKey("speckit-phase",s.phaseIndex),{phaseName:phase.name,applyTransition:applyCheckpointTransition});checkVerifierRepeatEscalation(s,c,codeReviewScopeKey("speckit-phase",s.phaseIndex),vv.review?.previous,{step:"speckit_verifier_repeated_not_fixed",phaseName:phase.name});noteEscalationTrigger(s,c,"implementer",codeReviewScopeKey("speckit-phase",s.phaseIndex),"verifier",vv.review?.previous);
         // Gate failure and functional Verification FAIL share this path:
-        // back to Implementer, then Reviewer, then Verifier. An
+        // back to Implementer, then Reviewer, then Verifier (including when
+        // budget is exhausted, so `ap reset` resumes at Implementer). An
         // infrastructure failure retries only the Verifier.
-        {
-          const recorded=enforceAttemptFailure(c,s,`speckit:${phase.name}`,lastImpl&&lastReview?[lastImpl,lastReview,vv]:(lastReview?[lastReview,vv]:[vv]),g);
-          noteBudgetEscalationTrigger(s,c,`speckit:${phase.name}`,recorded.budget);
-          checkpoint=applyCheckpointTransition(decideTransition(checkpoint,recorded));
-          s[CHECKPOINT_STATE_KEY]=checkpoint;saveState(s);
-        }
+        checkpoint=enforceReviewOrVerifierAttemptFailure({c,s,taskScope:`speckit:${phase.name}`,results:lastImpl&&lastReview?[lastImpl,lastReview,vv]:(lastReview?[lastReview,vv]:[vv]),gate:g,checkpoint,applyTransition:applyCheckpointTransition});
         continue;
       }
 
@@ -14833,6 +15484,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
         // TASK-20: the finding→task record is cleared with the findings it
         // describes — a PASS must never leave a FAIL's map readable.
         clearReviewFeedback(s,speckitPhaseFeedbackKey(s.phaseIndex));
+        clearReviewFeedback(s,`${speckitPhaseFeedbackKey(s.phaseIndex)}:gate`);
         clearReviewOpenFindings(s,speckitPhaseFeedbackKey(s.phaseIndex));
         clearFindingTasks(s,speckitPhaseFeedbackKey(s.phaseIndex));clearCodeReviewHistory(s,codeReviewScopeKey("speckit-phase",s.phaseIndex));clearVerifierHistory(s,codeReviewScopeKey("speckit-phase",s.phaseIndex));
         clearBudgetEscalation(s,`speckit:${phase.name}`);
@@ -14857,6 +15509,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
     s.checkpoint={type:"phase",index:s.phaseIndex,phase:phase.name,tasks:phaseTasks.map(t=>t.text),at:now()};saveState(s);
   }
 
+  await runFinalGateBeforeReview(c,s,{framework:"speckit",missionBaselineKey,mission:missionIdentity,declaredPaths:null,phaseList,missionRequirements:phaseList.flatMap(p=>p.tasks.flatMap(t=>t.requiredCapabilities||[]))});
   s.phase="final_review";s.step="final_review";s.finalReviewStarted=true;saveState(s);
   // Belt-and-suspenders: re-read tasks.md fresh from disk (never the
   // in-memory phaseList, which could be stale) and refuse to declare the
@@ -14895,7 +15548,7 @@ const taskImpl=await relay("implementer",`${promptBuilt.text}${taskRetryFindings
   // Backlog #13: prompt builder for first review and re-reviews.
   const speckitFinalPrompt=(answerSection="")=>{
     const passNotes=finalReviewPassNotesText(s);
-    return `${`Perform final repository review against the planning artifacts.${speckitFinalSpecParagraph}\n\nScoped implementation delta for THIS ENTIRE MISSION (pre-existing repository changes made before this mission started are excluded — do not evaluate or flag anything outside this delta; an empty delta means this mission made no repository changes):\n${scopedDeltaBeginMarker("MISSION")}\n${speckitBoundedDelta(repo,missionBaselineKey,"MISSION_FINAL")}\n${SCOPED_DELTA_END_MARKER}`}${speckitFinalNoParallel?`\n\n${speckitFinalNoParallel}`:""}${passNotes?`\n\n${passNotes}`:""}\n\n${buildSecurityChecklistSection(repo)}\n${MISSION_FINAL_SECURITY_LINE}${answerSection}`;
+    return `${`Perform final repository review against the planning artifacts.${speckitFinalSpecParagraph}\n\nScoped implementation delta for THIS ENTIRE MISSION (pre-existing repository changes made before this mission started are excluded — do not evaluate or flag anything outside this delta; an empty delta means this mission made no repository changes):\n${scopedDeltaBeginMarker("MISSION")}\n${speckitBoundedDelta(repo,missionBaselineKey,"MISSION_FINAL")}\n${SCOPED_DELTA_END_MARKER}`}${speckitFinalNoParallel?`\n\n${speckitFinalNoParallel}`:""}${passNotes?`\n\n${passNotes}`:""}\n\n${buildSecurityChecklistSection(repo)}\n${MISSION_FINAL_SECURITY_LINE}\n${MISSION_FINAL_CROSS_PHASE_LINE}${answerSection}`;
   };
   let final=await runFinalReviewSessions(c,s,{site:"speckit",mission:missionIdentity,requirements:[],buildPrompt:()=>speckitFinalPrompt()});
   applyPlanPassNoteMarks(s, final, {phase:"final"}); saveState(s);

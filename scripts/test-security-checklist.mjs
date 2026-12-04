@@ -34,6 +34,17 @@ const GENERIC_NEEDLES = [
   "IDOR",
   "sensitive-data",
   "unsafe dep",
+  "session/JWT/cookie",
+  "expiry and revocation",
+  "httpOnly, secure, sameSite",
+  "CSRF",
+  "CORS",
+  "rate limiting",
+  "brute-force",
+  "auth and costly endpoints",
+  "race/TOCTOU",
+  "multi-tenant isolation",
+  "tenant filter or RLS on every query",
 ];
 
 function genericOf(section) {
@@ -49,6 +60,7 @@ function genericOf(section) {
   }
   check("generic has no 'do not flag' phrase", !section.toLowerCase().includes("do not flag"), null);
   check("generic carries file+line finding instruction", section.includes("file:line"), null);
+  check("generic has 11 single-line items", section.split("\n").filter((line) => line.startsWith("- ")).length === 11, section);
   check("generic-only section is <=1500 chars", section.length <= 1500, section.length);
   check("generic-only has no project part", !section.includes("Project-specific checks:"), null);
   fs.rmSync(dir, {recursive: true, force: true});

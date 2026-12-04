@@ -33,6 +33,8 @@ const expectedMinimums = {
   "retries.no_progress_sessions": 1,
   "retries.extra_sessions_per_task": 0,
   "retries.escalate_after_not_fixed": 1,
+  "retries.verifier_widening_rounds": 2,
+  "retries.max_findings_per_fix_run": 1,
   "time_limits.role_timeout_minutes": 0,
   "time_limits.role_timeout_minutes.default": 0,
   "time_limits.role_timeout_minutes.verifier": 0,

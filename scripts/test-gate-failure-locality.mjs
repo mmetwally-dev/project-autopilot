@@ -221,21 +221,23 @@ check("exports formatGateFailureEscalation", typeof formatGateFailureEscalation 
     markerAt >= 0 && stepAt > markerAt, {markerAt, stepAt});
   check("wire: escalation is STANDALONE-only (single site, no SpecKit twin)",
     stepAt >= 0 && auto.indexOf(stepToken, stepAt + 1) < 0, "step appears more than once");
-  const recordToken = "recordPhaseFindingTasks(phaseKey,rawReviewFindings(vv),true)";
+  const recordToken = "recordPhaseFindingTasks(phaseKey,";
   const recordAfter = auto.indexOf(recordToken, stepAt);
   const classifyCall = auto.indexOf("classifyGateFailures({", markerAt);
+  const helperEnd = auto.indexOf("const redGate=classifyRedGate(", markerAt);
+  const localityWindow = auto.slice(markerAt, helperEnd > markerAt ? helperEnd : recordAfter);
   check("wire: classifyGateFailures called in the FAIL fallthrough before recordPhaseFindingTasks",
     classifyCall > markerAt && recordAfter > classifyCall && stepAt < recordAfter,
     {classifyCall, stepAt, recordAfter});
   check("wire: escalates only when allOutsideDelta and no import makes it local",
-    /if\s*\(\s*locality\.allOutsideDelta\s*&&\s*!importLocality\s*\)/.test(auto.slice(markerAt, recordAfter)), "allOutsideDelta guard missing");
+    /if\s*\(\s*locality\.allOutsideDelta\s*&&\s*!importLocality\s*\)/.test(localityWindow), "allOutsideDelta guard missing");
   check("wire: gate-red guard precedes the locality check",
-    auto.slice(markerAt, classifyCall).includes("g&&g.ok===false") || auto.slice(markerAt, classifyCall).includes("g && g.ok === false"), "red-gate guard missing");
+    auto.slice(Math.max(0, markerAt - 500), classifyCall).includes("g&&g.ok===false") || auto.slice(Math.max(0, markerAt - 500), classifyCall).includes("g && g.ok === false"), "red-gate guard missing");
   check("wire: delta unions scopedDeltaChunks paths with taskLinkedTestFiles(phaseTasks)",
-    auto.slice(markerAt, recordAfter).includes("scopedDeltaChunks(repo,phaseBaselineKey,{mission,declaredPaths}).map(c=>c.path)") &&
-    auto.slice(markerAt, recordAfter).includes("taskLinkedTestFiles(phaseTasks)"), "delta union missing");
+    localityWindow.includes("scopedDeltaChunks(repo,phaseBaselineKey,{mission,declaredPaths}).map(c=>c.path)") &&
+    localityWindow.includes("taskLinkedTestFiles(phaseTasks)"), "delta union missing");
   check("wire: no new checkpoint state on the escalate path",
-    !auto.slice(markerAt, recordAfter).includes("CHECKPOINT_STATE_KEY"), "checkpoint touched");
+    !localityWindow.includes("CHECKPOINT_STATE_KEY"), "checkpoint touched");
 }
 
 // ── Backlog #89: source-scanning tests and failure output name delta files ──

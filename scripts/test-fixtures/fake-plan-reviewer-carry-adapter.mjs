@@ -10,8 +10,10 @@
 //   "verdict" session 1 writes scratch/report.md + a review-complete note
 //             with a decided verdict, then caps; session 2 must be the short
 //             verdict-only turn (the prompt carries VERDICT-ONLY TURN).
-//   "double"  session 1 and session 2 both cap without a verdict and without
-//             a review-complete note; the orchestrator must stop on #2.
+//   "double"  session 1 writes scratch/report.md (= initial progress, streak 0)
+//             and caps; sessions 2 and 3 both cap with no progress and without
+//             a review-complete note; the orchestrator must stop on #3 after
+//             two consecutive no-progress sessions.
 import fs from "node:fs";
 
 const args = process.argv.slice(2);

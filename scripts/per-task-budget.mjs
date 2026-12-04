@@ -2514,8 +2514,72 @@ export function extractNormalisedReportLines(text) {
 
 const CHECKED_CLEAR_HEADER_RE = /^(?:#{1,4}\s+|(?:\d+\.\s+)?)checked\s+and\s+clear\b(?:\s*[-—–:]\s*(.*))?$/i;
 const FINDINGS_SECTION_HEADER_RE = /^(?:#{1,4}\s+|(?:\d+\.\s+)?)findings\b(?:\s*\(final\))?(?:\s*[-—–:]\s*(.*))?$/i;
+const REMAINING_SECTION_HEADER_RE = /^(?:#{1,4}\s+|(?:\d+\.\s+)?)remaining\b(?:\s*[-—–:]\s*(.*))?$/i;
 const ANY_NOTE_SECTION_HEADER_RE = /^(?:#{1,4}\s+\S|\d+\.\s+(?:checked\s+and\s+clear|findings(?:\s*\(final\))?|remaining|dead\s+ends|done|found|next)(?:\b|$|\s|[-—–:]))/i;
 const EMPTY_PLACEHOLDER_RE = /^(?:none(?:\s+yet)?|nothing(?:\s+yet)?|n\/a|no\s+(?:blocking\s+)?findings(?:\s+yet)?|no\s+files(?:\s+yet)?|still\s+reviewing|\(none\)|[-—–]+)\.?$/i;
+
+export function extractRemainingSection(noteText) {
+  if (!noteText) return {present: false, items: [], raw: ""};
+  const lines = String(noteText).split(/\r?\n/);
+  let present = false;
+  let inSection = false;
+  const rawLines = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const remMatch = REMAINING_SECTION_HEADER_RE.exec(trimmed);
+    if (remMatch) {
+      present = true;
+      inSection = true;
+      const inline = String(remMatch[1] ?? "").trim();
+      if (inline && !EMPTY_PLACEHOLDER_RE.test(inline)) rawLines.push(inline);
+      continue;
+    }
+    if (inSection) {
+      if (ANY_NOTE_SECTION_HEADER_RE.test(trimmed)) {
+        inSection = false;
+        continue;
+      }
+      if (trimmed) {
+        const cleaned = trimmed.replace(/^[-*•]\s+/, "").trim();
+        if (cleaned && !EMPTY_PLACEHOLDER_RE.test(cleaned)) {
+          rawLines.push(cleaned);
+        }
+      }
+    }
+  }
+  return {present, items: rawLines, raw: rawLines.join("\n")};
+}
+
+export function extractReviewFindingsSectionRaw(noteText) {
+  if (!noteText) return "";
+  const lines = String(noteText).split(/\r?\n/);
+  let inFindings = false;
+  const kept = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const findingsMatch = FINDINGS_SECTION_HEADER_RE.exec(trimmed);
+    if (findingsMatch) {
+      inFindings = true;
+      const inline = String(findingsMatch[1] ?? "").trim();
+      if (inline) kept.push(inline);
+      continue;
+    }
+    if (inFindings) {
+      if (ANY_NOTE_SECTION_HEADER_RE.test(trimmed)) {
+        if (/^#{2,4}\s*(?:blocking|minor|notes?|nits?)\b/i.test(trimmed)) {
+          kept.push(line.trimEnd());
+          continue;
+        }
+        inFindings = false;
+        continue;
+      }
+      kept.push(line.trimEnd());
+    }
+  }
+  return kept.join("\n").trim();
+}
 
 export function extractCheckedAndClearSection(noteText) {
   if (!noteText) return {present: false, items: [], raw: ""};
@@ -2683,6 +2747,330 @@ function coverageTableGrew(prevReport, currReport) {
 // sections appended to a review hand-off note after a backstop cut.
 export const REVIEW_FALLBACK_SECTION_HEADING = "## Orchestrator fallback";
 
+// Backlog #3: bounded observed-reads section in the orchestrator fallback note
+// so the next session does not re-read the same files/ranges and
+// reviewSessionProgress recognizes newly observed reads when a capped session
+// wrote no hand-off note of its own.
+export const FALLBACK_CHECKED_READS_HEADING = "## Checked (from observed read commands)";
+export const FALLBACK_READ_NOT_CLEAR_HEADING = "## Read by the capped session (not confirmed clear — re-open only for the Remaining items)";
+export const FALLBACK_CHECKED_READS_MAX_ENTRIES = 40;
+export const FALLBACK_CHECKED_READS_MAX_CHARS = 1200;
+
+export function extractObservedReadEntries(adapterId, events, repoRoot = "", maxEntries = FALLBACK_CHECKED_READS_MAX_ENTRIES) {
+  try {
+    const limit = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : FALLBACK_CHECKED_READS_MAX_ENTRIES;
+    const reads = cutContextReads(adapterId, events, repoPrefixes(String(repoRoot ?? "")), String(repoRoot ?? ""));
+    const out = [];
+    const seen = new Set();
+    for (const r of reads) {
+      if (!r?.path) continue;
+      let label = r.path;
+      if (!r.wholeFile && Array.isArray(r.range) && Number.isInteger(r.range[0]) && Number.isInteger(r.range[1])) {
+        const [from, to] = r.range;
+        label = from === to ? `${r.path}:${from}` : `${r.path}:${from}-${to}`;
+      }
+      const key = label.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(label);
+      if (out.length >= limit) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function addObservedReadTokensFromString(text, out) {
+  if (!text) return;
+  const re = /\b([A-Za-z0-9_./-]+\.[A-Za-z][A-Za-z0-9]{0,7})(?::(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*))?/g;
+  let m;
+  while ((m = re.exec(String(text))) !== null) {
+    const file = m[1].toLowerCase();
+    const rangesPart = m[2];
+    if (!rangesPart) {
+      out.add(file);
+    } else {
+      for (const part of rangesPart.split(",")) {
+        const clean = part.trim();
+        if (clean) out.add(`${file}:${clean}`);
+      }
+    }
+  }
+}
+
+function extractObservedReadTokens(text) {
+  const out = new Set();
+  addObservedReadTokensFromString(text, out);
+  return out;
+}
+
+function extractObservedCheckedSection(noteText) {
+  if (!noteText) return "";
+  const lines = String(noteText).split(/\r?\n/);
+  let inSection = false;
+  const kept = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (
+      /^##\s+checked\s*\(\s*from\s+observed\s+read\s+commands\s*\)\s*$/i.test(trimmed)
+      || /^##\s+read\s+by\s+the\s+capped\s+session\b/i.test(trimmed)
+    ) {
+      inSection = true;
+      continue;
+    }
+    if (inSection && /^##\s+\S/.test(trimmed)) {
+      inSection = false;
+      continue;
+    }
+    if (inSection && trimmed) kept.push(trimmed);
+  }
+  return kept.join("\n");
+}
+
+function extractObservedReadTokensFromDigest(workDigest) {
+  const out = new Set();
+  if (!workDigest) return out;
+  for (const rawLine of String(workDigest).split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const readMatch = trimmed.match(/^-?\s*read\s*:\s*(.+)$/i);
+    if (readMatch) {
+      addObservedReadTokensFromString(readMatch[1], out);
+      continue;
+    }
+    const ranMatch = trimmed.match(/^-?\s*ran\s*:\s*(.+)$/i);
+    if (ranMatch) {
+      for (const seg of ranMatch[1].split(/\s*;\s*/)) {
+        const cmd = seg.replace(/\s*\((?:ok|failed)\)(?:\s*x\d+)?\s*$/i, "").trim();
+        if (!cmd) continue;
+        for (const r of decodeBashFileReads(cmd, "")) {
+          if (!r?.path) continue;
+          const p = String(r.path).replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+          if (!r.wholeFile && Number.isInteger(r.from) && Number.isInteger(r.to)) {
+            out.add(r.from === r.to ? `${p}:${r.from}` : `${p}:${r.from}-${r.to}`);
+          } else {
+            out.add(p);
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function extractObservedReadTokensFromFallbackDigest(noteText) {
+  if (!noteText || !isOrchestratorFallbackText(noteText)) return new Set();
+  const heading = "## Session work digest";
+  const at = String(noteText).indexOf(heading);
+  if (at < 0) return new Set();
+  const sub = String(noteText).slice(at + heading.length);
+  const tailIdx = sub.indexOf("\nNext session:");
+  const prevNoteIdx = sub.indexOf(HANDOFF_PREVIOUS_NOTE_HEADING);
+  let endIdx = sub.length;
+  if (tailIdx >= 0) endIdx = Math.min(endIdx, tailIdx);
+  if (prevNoteIdx >= 0) endIdx = Math.min(endIdx, prevNoteIdx);
+  return extractObservedReadTokensFromDigest(sub.slice(0, endIdx));
+}
+
+function observedReadsGrew(prev, current, prevChecked) {
+  const prevNote = String(prev?.noteText ?? "");
+  const currNote = String(current?.noteText ?? "");
+  const currObservedSection = extractObservedCheckedSection(currNote);
+  const currIsFallbackOrMissing = !currNote.trim() || isOrchestratorFallbackText(currNote) || currObservedSection.length > 0;
+  if (!currIsFallbackOrMissing) return false;
+
+  const currTokens = new Set([
+    ...extractObservedReadTokens(currObservedSection),
+    ...(isOrchestratorFallbackText(currNote) ? extractObservedReadTokensFromFallbackDigest(currNote) : []),
+    ...extractObservedReadTokensFromDigest(current?.workDigest),
+  ]);
+  if (currTokens.size === 0) return false;
+
+  const prevObservedSection = extractObservedCheckedSection(prevNote);
+  const prevTokens = new Set([
+    ...extractObservedReadTokens(prevChecked?.raw || ""),
+    ...extractObservedReadTokens(extractReviewFallbackSectionsText(prevNote)),
+    ...extractObservedReadTokens(prevObservedSection),
+    ...(isOrchestratorFallbackText(prevNote) ? extractObservedReadTokensFromFallbackDigest(prevNote) : []),
+    ...extractObservedReadTokensFromDigest(prev?.workDigest),
+    ...(!prevChecked?.present ? extractObservedReadTokens(prevNote) : []),
+  ]);
+
+  for (const tok of currTokens) {
+    if (!prevTokens.has(tok)) return true;
+  }
+  return false;
+}
+
+// Backlog #3 (operator design): determine whether a FIRST capped review session
+// (with no previous session to diff against) made real progress (wrote checked
+// ranges, findings, remaining items, a carried report, or observed file reads).
+export function reviewSessionHasInitialProgress(artifacts) {
+  if (!artifacts || typeof artifacts !== "object") return false;
+  const noteText = String(artifacts.noteText ?? "");
+  const reportText = String(artifacts.reportText ?? "").trim();
+  const workDigest = String(artifacts.workDigest ?? "");
+  if (reportText.length > 0) return true;
+  if (extractCheckedAndClearSection(noteText).items.length > 0) return true;
+  if (extractBlockingFindingsFromReviewNote(noteText).length > 0) return true;
+  if (extractRemainingSection(noteText).items.length > 0) return true;
+  if (extractObservedReadTokens(extractObservedCheckedSection(noteText)).size > 0) return true;
+  if (isOrchestratorFallbackText(noteText) && extractObservedReadTokensFromFallbackDigest(noteText).size > 0) return true;
+  if (extractObservedReadTokensFromDigest(workDigest).size > 0) return true;
+  return false;
+}
+
+function extractSectionLinesVerbatim(noteText, headerRe) {
+  if (!noteText) return "";
+  const lines = String(noteText).split(/\r?\n/);
+  let inSection = false;
+  const kept = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const match = headerRe.exec(trimmed);
+    if (match) {
+      inSection = true;
+      const inline = String(match[1] ?? "").trim();
+      if (inline) kept.push(inline);
+      continue;
+    }
+    if (inSection) {
+      if (ANY_NOTE_SECTION_HEADER_RE.test(trimmed)) {
+        inSection = false;
+        continue;
+      }
+      kept.push(line.trimEnd());
+    }
+  }
+  return kept.join("\n").trim();
+}
+
+// Backlog #3 (operator design): when a capped review session leaves no fresh
+// note of its own, build a structured carried orchestrator note that preserves
+// the previous session's "Findings (final)", "Checked and clear", and
+// "Remaining" verbatim (never marking observed reads as confirmed clear or
+// dropping Remaining items), and lists observed reads from capped sessions
+// under a separate bounded heading. Keeps the chain intact across any number
+// of consecutive no-note sessions.
+export function buildCarriedReviewFallbackNote(previousNoteText, {
+  taskRef = "review",
+  events = [],
+  adapterId = "",
+  repoRoot = "",
+  capBreach = null,
+  maxChars = HANDOFF_NOTE_MAX_CHARS_DEFAULT,
+} = {}) {
+  const bound = Number.isInteger(maxChars) && maxChars > 0 ? maxChars : HANDOFF_NOTE_MAX_CHARS_DEFAULT;
+  const ref = String(taskRef ?? "").replace(/\s+/g, " ").trim() || "<task-ref>";
+  const prev = String(previousNoteText ?? "");
+
+  const findingsRaw = extractReviewFindingsSectionRaw(prev);
+  const checkedClearRaw = extractSectionLinesVerbatim(prev, CHECKED_CLEAR_HEADER_RE);
+  const remainingRaw = extractSectionLinesVerbatim(prev, REMAINING_SECTION_HEADER_RE);
+
+  // Merge earlier capped sessions' observed read lists + this session's reads
+  // under the separate "Read by the capped session" heading (bounded).
+  const prevObservedRaw = extractObservedCheckedSection(prev);
+  const prevObservedItems = prevObservedRaw
+    ? prevObservedRaw
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^[-*•]\s+/, "").trim())
+      .filter((l) => l && !EMPTY_PLACEHOLDER_RE.test(l) && !/^…\s*\(\+\d+\s+more\)$/.test(l))
+    : [];
+  const observedReads = extractObservedReadEntries(adapterId, events, String(repoRoot ?? ""), FALLBACK_CHECKED_READS_MAX_ENTRIES);
+
+  const mergedReads = [];
+  const seenReads = new Set();
+  const addRead = (item) => {
+    const clean = String(item || "").trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seenReads.has(key)) return;
+    seenReads.add(key);
+    mergedReads.push(clean);
+  };
+  for (const item of prevObservedItems) {
+    if (mergedReads.length >= FALLBACK_CHECKED_READS_MAX_ENTRIES) break;
+    addRead(item);
+  }
+  for (const entry of observedReads) {
+    if (mergedReads.length >= FALLBACK_CHECKED_READS_MAX_ENTRIES) break;
+    addRead(entry);
+  }
+
+  let cutSection = "";
+  try {
+    cutSection = renderCutContextSection({adapterId, events, capBreach, repoRoot: String(repoRoot ?? "")});
+  } catch { cutSection = ""; }
+
+  const header = [
+    `# Handoff Note — ${ref} (orchestrator fallback)`,
+    "",
+    "This session was capped before writing a fresh hand-off note; the orchestrator",
+    "carried the previous review note forward verbatim and recorded this session's observed reads separately.",
+  ].join("\n");
+
+  const findingsSection = [
+    "## Findings (final)",
+    findingsRaw || "- none",
+  ].join("\n");
+
+  const checkedClearSection = [
+    "## Checked and clear",
+    checkedClearRaw || "- (none)",
+  ].join("\n");
+
+  const remainingSection = [
+    "## Remaining",
+    remainingRaw || "- (none)",
+  ].join("\n");
+
+  const readLines = mergedReads.length > 0
+    ? mergedReads.map((it) => `- ${it}`)
+    : [];
+  const readPrefix = `${FALLBACK_READ_NOT_CLEAR_HEADING}\n`;
+  const cutBlock = cutSection ? `\n\n## Cut context\n${cutSection}` : "";
+
+  // Assemble with strict priority:
+  // 1. header + Findings (verbatim) + Remaining (verbatim) + Checked and clear (verbatim)
+  // 2. Read by the capped session (bounded)
+  // 3. Cut context (if room remains)
+  const core = `${header}\n\n${findingsSection}\n\n${remainingSection}\n\n${checkedClearSection}`;
+  if (core.length >= bound) {
+    const required = `${header}\n\n${findingsSection}\n\n${remainingSection}`;
+    if (required.length >= bound) return required.slice(0, bound);
+    const room = bound - required.length - 2;
+    return `${required}\n\n${checkedClearSection.slice(0, Math.max(0, room))}`.slice(0, bound);
+  }
+
+  if (readLines.length === 0) {
+    const withCut = `${core}${cutBlock}`;
+    return withCut.length <= bound ? withCut : core;
+  }
+
+  const readBody = readLines.join("\n");
+  const fullWithCut = `${core}\n\n${readPrefix}${readBody}${cutBlock}`;
+  if (fullWithCut.length <= bound) return fullWithCut;
+
+  const withoutCut = `${core}\n\n${readPrefix}${readBody}`;
+  if (withoutCut.length <= bound) return withoutCut;
+
+  const maxReadBody = Math.max(0, bound - core.length - 2 - readPrefix.length - 24);
+  if (maxReadBody <= 0) return core.slice(0, bound);
+  const kept = [];
+  let used = 0;
+  for (const line of readLines) {
+    const addLen = line.length + (kept.length ? 1 : 0);
+    if (used + addLen > maxReadBody) break;
+    kept.push(line);
+    used += addLen;
+  }
+  const omitted = readLines.length - kept.length;
+  const trimmedReadBody = omitted > 0 ? `${kept.join("\n")}\n- … (+${omitted} more)` : kept.join("\n");
+  return `${core}\n\n${readPrefix}${trimmedReadBody}`.slice(0, bound);
+}
+
 function extractReviewFallbackSectionsText(noteText) {
   if (!noteText) return "";
   const lines = String(noteText).split(/\r?\n/);
@@ -2743,16 +3131,26 @@ export function reviewSessionProgress(prev, current) {
   const prevNote = String(prev.noteText ?? "");
   const currNote = String(current.noteText ?? "");
 
-  // Backlog #4 + #6 + s15 #9: when the review note has a "Checked and clear"
-  // section, progress is whether "Checked and clear" grew, OR an appended
-  // backstop orchestrator fallback section added newly read files/commands,
+  // Backlog #4 + #6 + s15 #9 + #3: when the review note has a "Checked and
+  // clear" section, progress is whether "Checked and clear" grew, OR an
+  // appended backstop orchestrator fallback section added newly read
+  // files/commands, OR a session without a fresh note of its own read new
+  // files/ranges (from command observations or the orchestrator fallback note),
   // OR coverage table rows were added over the previous capped session.
   const prevChecked = extractCheckedAndClearSection(prevNote);
   const currChecked = extractCheckedAndClearSection(currNote);
   if (prevChecked.present || currChecked.present) {
     return checkedAndClearGrew(prevChecked, currChecked)
       || reviewFallbackSectionGrew(prevNote, currNote, prevChecked)
+      || observedReadsGrew(prev, current, prevChecked)
       || coverageTableGrew(prevReport, currReport);
+  }
+
+  // Backlog #3: when the current session wrote no fresh note of its own (empty
+  // or orchestrator fallback), newly observed file/range reads still count as
+  // progress even when neither note has a "Checked and clear" section.
+  if (observedReadsGrew(prev, current, prevChecked)) {
+    return true;
   }
 
   // Fallback (legacy notes without a "Checked and clear" section):
@@ -2932,25 +3330,49 @@ export function buildOrchestratorFallbackNote(taskRef, events, adapterId, repoRo
     "## Cut context",
     "",
   ].join("\n");
+  const observedReads = extractObservedReadEntries(adapterId, events, String(repoRoot ?? ""), FALLBACK_CHECKED_READS_MAX_ENTRIES);
+  let checkedReadsBlock = "";
+  if (observedReads.length > 0) {
+    const readLines = observedReads.map((entry) => `- ${entry}`);
+    let body = readLines.join("\n");
+    if (body.length > FALLBACK_CHECKED_READS_MAX_CHARS) {
+      const kept = [];
+      let len = 0;
+      for (const line of readLines) {
+        const extra = line.length + (kept.length ? 1 : 0);
+        if (len + extra > FALLBACK_CHECKED_READS_MAX_CHARS - 20) break;
+        kept.push(line);
+        len += extra;
+      }
+      const omitted = readLines.length - kept.length;
+      body = omitted > 0 ? `${kept.join("\n")}\n- … (+${omitted} more)` : kept.join("\n");
+    }
+    checkedReadsBlock = [
+      "",
+      FALLBACK_CHECKED_READS_HEADING,
+      "",
+      body,
+    ].join("\n");
+  }
   const digestHeading = [
     "",
     "## Session work digest",
     "",
   ].join("\n");
   const tail = "\nNext session: continue the task from the digest above; commands it\nshows as already run must not be re-run.";
-  const overhead = header.length + diffBody.length + cutHeading.length + cutSection.length + digestHeading.length + tail.length + 5;
+  const overhead = header.length + diffBody.length + cutHeading.length + cutSection.length + (checkedReadsBlock ? checkedReadsBlock.length + 1 : 0) + digestHeading.length + tail.length + 5;
   const digestMax = Math.max(HANDOFF_NOTE_MIN_CHARS, bound - overhead);
   const digest = sessionWorkDigest(adapterId, events, {maxChars: digestMax, repoRoot: String(repoRoot ?? "")});
   const digestBody = digest || "(none: this adapter exposes no decoded event vocabulary)";
-  return [
+  const parts = [
     header,
     diffBody,
     cutHeading,
     cutSection,
-    digestHeading,
-    digestBody,
-    tail,
-  ].join("\n").slice(0, bound);
+  ];
+  if (checkedReadsBlock) parts.push(checkedReadsBlock);
+  parts.push(digestHeading, digestBody, tail);
+  return parts.join("\n").slice(0, bound);
 }
 
 // Backlog s15 #9: append an orchestrator fallback section (files read, commands
@@ -3449,11 +3871,21 @@ export async function runModelWrapUpTurn({ resumable, spawnTurn, noteIsFresh }) 
 
 // Copy a capped run's adapter session store directory into the wrap-up run's
 // home before resuming the session. Best-effort: never throws.
-// Skips `.credentials.json` for claude because bwrap --ro-binds the host's
-// credentials file on top of that path (leaving a 0-byte mountpoint in the
-// capped run's scratch dir).
+// Skips credential files (e.g. `.credentials.json` for claude, `auth.json`
+// for codex/opencode, `antigravity-oauth-token` for antigravity) because
+// bwrap binds the host's credential file on top of that path (leaving a
+// 0-byte mountpoint in the capped run's scratch dir) and a stale copy must
+// never be refreshed and lost.
+const WRAPUP_SKIP_CREDENTIAL_FILES = {
+  claude: new Set([".credentials.json"]),
+  codex: new Set(["auth.json"]),
+  opencode: new Set(["auth.json"]),
+  antigravity: new Set(["antigravity-oauth-token"]),
+  agy: new Set(["antigravity-oauth-token"])
+};
 export function copyWrapUpSessionStore({ fromDir, toDir, adapterId } = {}) {
   if (!fromDir || !toDir || fromDir === toDir) return false;
+  const skipFiles = WRAPUP_SKIP_CREDENTIAL_FILES[adapterId] || null;
   try {
     if (!fs.existsSync(fromDir)) return false;
     const copyTree = (src, dst) => {
@@ -3462,7 +3894,7 @@ export function copyWrapUpSessionStore({ fromDir, toDir, adapterId } = {}) {
       if (stat.isDirectory()) {
         fs.mkdirSync(dst, { recursive: true });
         for (const entry of fs.readdirSync(src)) {
-          if (adapterId === "claude" && entry === ".credentials.json") continue;
+          if (skipFiles?.has(entry)) continue;
           copyTree(path.join(src, entry), path.join(dst, entry));
         }
         return;

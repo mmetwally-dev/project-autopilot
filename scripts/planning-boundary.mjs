@@ -103,13 +103,16 @@ export function splitGitIgnoredTouched(repo, touchedFiles = []) {
 // feature directory."
 // ---------------------------------------------------------------------
 
-function specifyAllowed(rel, featureDir) {
-  if (rel === ".specify/feature.json") return true;
+export function isSpecStageArtifact(rel, featureDir) {
   if (!featureDir) return false;
   const base = `specs/${featureDir}/`;
   if (rel === `${base}spec.md`) return true;
   if (rel.startsWith(`${base}checklists/`) && rel.length > `${base}checklists/`.length) return true;
   return false;
+}
+function specifyAllowed(rel, featureDir) {
+  if (rel === ".specify/feature.json") return true;
+  return isSpecStageArtifact(rel, featureDir);
 }
 export function isPlanFeatureArtifact(rel, featureDir) {
   if (!featureDir) return false;
@@ -123,22 +126,22 @@ function planAllowed(rel, featureDir, revision = false, allowCarriedEarlierStage
   if (!featureDir) return false;
   if (isPlanFeatureArtifact(rel, featureDir)) return true;
   // A gate revision answering review findings (or a fresh plan round carrying
-  // open spec findings forward) may also repair spec.md in the same feature
-  // dir; never a later stage's artifact (tasks.md) nor feature.json.
-  if ((revision || allowCarriedEarlierStage) && rel === `specs/${featureDir}/spec.md`) return true;
+  // open spec findings forward) may also repair spec-stage artifacts (spec.md
+  // or checklists/**) in the same feature dir; never a later stage's artifact
+  // (tasks.md) nor feature.json.
+  if ((revision || allowCarriedEarlierStage) && isSpecStageArtifact(rel, featureDir)) return true;
   return false;
 }
 function tasksAllowed(rel, featureDir, revision = false, allowCarriedEarlierStage = false) {
   if (!featureDir) return false;
   const base = `specs/${featureDir}/`;
   if (rel === `${base}tasks.md`) return true;
-  // A gate revision answering review findings may also repair earlier stages'
-  // artifacts that a finding cites (spec.md plus every plan-stage feature
-  // artifact during tasks). A fresh tasks round carrying open plan findings
-  // forward may repair plan-stage feature artifacts. Same feature dir only;
-  // never feature.json nor CLAUDE.md.
-  if (revision && (rel === `${base}spec.md` || isPlanFeatureArtifact(rel, featureDir))) return true;
-  if (allowCarriedEarlierStage && isPlanFeatureArtifact(rel, featureDir)) return true;
+  // A gate revision answering review findings (or a fresh tasks round carrying
+  // open plan findings forward) may also repair earlier stages' artifacts that
+  // a finding cites (spec.md, checklists/**, plus every plan-stage feature
+  // artifact during tasks). Same feature dir only; never feature.json nor
+  // CLAUDE.md.
+  if ((revision || allowCarriedEarlierStage) && (isSpecStageArtifact(rel, featureDir) || isPlanFeatureArtifact(rel, featureDir))) return true;
   return false;
 }
 const STAGE_ALLOW = { specify: specifyAllowed, plan: planAllowed, tasks: tasksAllowed };

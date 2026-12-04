@@ -103,8 +103,10 @@ const DESCRIPTIONS = {
   "retries.cli_errors": "Same-model retries after a CLI error before the run gives up; 0 skips same-model retries and fails over or stops on the first CLI error, at the limit the run fails over or stops, and an absent value uses the built-in default of 3.",
   "retries.infrastructure": "Retries after an infrastructure error such as a snapshot, sandbox or gate failure; 0 stops on the first infrastructure error, at the limit the mission stops, and an absent value uses the built-in default of 3.",
   "retries.no_progress_sessions": "Sessions in a row that change no file before the task stops; 1 stops on the first session that changes nothing.",
+  "retries.max_findings_per_fix_run": "Maximum review or verification findings given to one implementer fix run. Remaining findings stay queued for later fix runs before review resumes.",
   "retries.extra_sessions_per_task": "Extra sessions the implementer may start per task after a cap; 0 starts no extra session and an absent value uses the built-in default of 5. The caps.implementer.extra_sessions value wins when both are set.",
   "retries.escalate_after_not_fixed": "Reviews in a row that must report the same finding not fixed before the stronger escalation model is used; 1 escalates on the first not-fixed report.",
+  "retries.verifier_widening_rounds": "Verification rounds in a row that report a finding at the same file/lines or task before the mission stops for the operator; min 2, default 3.",
 
   time_limits: "Wall-clock limits and waits, with the unit in each name.",
   "time_limits.role_timeout_minutes": "Per-role session time limits in minutes, keyed by role name (for example verifier); past a role's limit that role call is stopped.",
@@ -134,6 +136,10 @@ const DESCRIPTIONS = {
 
   tests: "Gate commands, reviewer requirement and verification policy.",
   "tests.gate_commands": "Commands run after each phase and at the end as the gate; a failing command fails the phase, and an empty list runs no gate.",
+  "tests.final_gate_commands": "Commands run once after the last phase and before the final review as the final gate; a failing command returns to the implementer, and an empty list runs no final gate.",
+  "tests.precheck_commands": "Optional fast commands run once per phase after implementation and before code review (supports {changed_tests}, which expands to phase-changed test files plus test files matching a changed source file's basename; empty skips that command). Empty = disabled.",
+  "tests.timeout_rerun_command": "Optional command containing {files} used to rerun timeout-only failing test files once after the gate; null derives it for plain `vitest run`, and \"\" disables it.",
+  "tests.docs_only_skip": "Skip the full gate suite when only docs (`*.md`, `docs/**`, `CHANGELOG*`, the phase's doc tests) changed since the last green full-suite run, and run just the changed doc tests and the phase's `verify:` commands (true); false always runs the full suite.",
   "tests.gate_network": "Allow the gate commands to use the network (true); false keeps them network-isolated.",
   "tests.gate_env_allowlist": "Environment variable names allowed through to gate commands; empty passes no extra variables.",
   "tests.offline_test_tools": "In-process test fakes the project has (e.g. PGlite for PostgreSQL); named in agent briefs because the gate runs offline. Empty = none detected.",
@@ -148,6 +154,7 @@ const DESCRIPTIONS = {
   "tests.app_server.port": "auto picks a free port for every gate run; or a fixed port number.",
   "tests.app_server.ready_url": "Path requested until the server answers with an HTTP status below 500, for example /login.",
   "tests.app_server.warmup_urls": "Paths requested once after the server is ready (dev servers compile each page on first request, which can take a minute).",
+  "tests.app_server.verifier_warmup_urls": "Extra paths requested once after warmup_urls so dev servers pre-compile pages opened by verifier browser checks.",
   "tests.app_server.ready_timeout_ms": "How long to wait for the server to become ready, in milliseconds; on timeout the gate fails with the server output.",
   "tests.app_server.env_file": "Repository-relative env file (for example apps/web/.env.local) whose values go to the server process and the verifier's ap-browser-check wrapper only (the verifier brief lists only variable names); its values never reach briefs, logs, state or reports.",
   "tests.app_server.allow_hosts": "Host names the server and the verifier's browser need on the outside network (for example the project's Supabase and PowerSync domains). Empty = no outside network at all. When set, the server runs on the host network (per-host filtering is not possible without root) while gate commands and the verifier's browser stay in the closed namespace: they reach the server through a unix-socket bridge, and the browser reaches only allow_hosts on port 443 through an allowlisting HTTP CONNECT proxy on the host (every other host or port is refused with 403 and logged).",
@@ -290,8 +297,10 @@ export const MINIMUMS = {
   "retries.cli_errors": 0,
   "retries.infrastructure": 0,
   "retries.no_progress_sessions": 1,
+  "retries.max_findings_per_fix_run": 1,
   "retries.extra_sessions_per_task": 0,
   "retries.escalate_after_not_fixed": 1,
+  "retries.verifier_widening_rounds": 2,
   "time_limits.role_timeout_minutes": 0,
   "time_limits.role_timeout_minutes.default": 0,
   "time_limits.role_timeout_minutes.verifier": 0,
@@ -313,6 +322,7 @@ export const MINIMUMS = {
 };
 
 const NULLABLE_TYPES = {
+  "tests.timeout_rerun_command": ["string", "null"],
   "tests.app_server.port": ["string", "integer"],
   "caps.plan_reviewer.first_round_reasoning": ["string", "null"],
   "caps.final_review_max_turns": ["integer", "null"],

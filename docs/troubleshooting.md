@@ -14,7 +14,12 @@ mission was paused (usually your own edit). Keep them with
 `ap rebase --note "<why>"`, then `ap run`.
 
 **A reviewer keeps raising a finding you disagree with.** `ap finding list`,
-then `ap finding drop <n> --note "<why>"`.
+then `ap finding drop <n> --note "<why>"`. Repeated `not_fixed` findings
+(`retries.escalate_after_not_fixed + 2` rounds) and repeated verifier findings
+on the same file/lines or task (`retries.verifier_widening_rounds`, default 3)
+stop for the operator so you can use `ap note` or `ap finding drop`. Offline-unfixable
+findings (for example real concurrent sessions on PGlite) are non-blocking and
+may be marked `accepted_offline_limit`.
 
 **A spec or plan review circles on a design you already rejected.**
 `ap note "<your decision>"` (works while the run is live). Planner and

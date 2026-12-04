@@ -44,7 +44,7 @@ export function executionPlaneName(repo = process.cwd()) {
   }
 }
 
-export function executionEnvelopeContext({repo, config, binaryPath = null, permissionFiles = [], runtimeFiles = [], providerEgressPolicy = null}) {
+export function executionEnvelopeContext({repo, config, binaryPath = null, permissionFiles = [], credentialFiles = [], runtimeFiles = [], providerEgressPolicy = null}) {
   const plane = executionPlaneName(repo);
   const policy = normalizedExecutionSafetyPolicy(config);
   const mechanism = {...detectBubblewrap(), networkNamespace: detectNetworkNamespace()};
@@ -55,6 +55,7 @@ export function executionEnvelopeContext({repo, config, binaryPath = null, permi
     mechanism,
     binaryKind: binaryPath ? binaryKind(binaryPath) : null,
     permissionTargets: permissionFiles.map(file => permissionTarget(file)).sort(),
+    credentialTargets: credentialFiles.map(file => permissionTarget(file)).sort(),
     runtimeTargets: runtimeFiles.map(file => path.basename(file)).sort(),
     providerEgress: providerEgressPolicy ? {
       schema: providerEgressPolicy.schema,
@@ -187,8 +188,8 @@ export function buildDockerEnvelopeArgs({config = {}, mounts = systemMounts(), d
   return {allowDocker: true, args: extraArgs, dockerSocket, dockerBinDirs};
 }
 
-export function buildExecutionEnvelope({repo, scratchDir = null, readOnly = false, config = {}, binary, args = [], permissionFiles = [], runtimeFiles = [], providerEgressPolicy = null, browserCacheDir = null, extraLibraryDirs = [], playwrightModuleDir = null, playwrightBrowserRoot = null, sharedCacheMount = null, sharedCacheCompanionMount = null, extraEnv = {}, sessionStoreMounts = [], credentialDataMounts = [], browserBrokerSocket = null, extraReadOnlyMounts = [], dockerSocketPath = "/var/run/docker.sock", hostPath = process.env.PATH || ""}) {
-  const context = executionEnvelopeContext({repo, config, binaryPath: binary, permissionFiles, runtimeFiles, providerEgressPolicy});
+export function buildExecutionEnvelope({repo, scratchDir = null, readOnly = false, config = {}, binary, args = [], permissionFiles = [], credentialFiles = [], runtimeFiles = [], providerEgressPolicy = null, browserCacheDir = null, extraLibraryDirs = [], playwrightModuleDir = null, playwrightBrowserRoot = null, sharedCacheMount = null, sharedCacheCompanionMount = null, extraEnv = {}, sessionStoreMounts = [], credentialDataMounts = [], browserBrokerSocket = null, extraReadOnlyMounts = [], dockerSocketPath = "/var/run/docker.sock", hostPath = process.env.PATH || ""}) {
+  const context = executionEnvelopeContext({repo, config, binaryPath: binary, permissionFiles, credentialFiles, runtimeFiles, providerEgressPolicy});
   if (!context.mechanism.available) {
     return {available: false, reason: context.mechanism.reason, context, binary: null, args: [], cwd: repo, sandbox: null};
   }
@@ -422,9 +423,26 @@ export function buildExecutionEnvelope({repo, scratchDir = null, readOnly = fals
     }
   }
 
-  const permissionMounts = permissionFiles.filter(file => fs.existsSync(file)).map(file => ({source: realPath(file), target: permissionTarget(file)}));
-  for (const directory of parentDirectories(permissionMounts.map(mount => mount.target))) bwrapArgs.push("--dir", directory);
+  // OAuth credential files (data-driven via adapter `credential_files` in
+  // adapters/agents.json) are bound WRITABLE as single files (--bind) so a
+  // sandboxed process that rotates an OAuth refresh token can persist the new
+  // token back to the host file instead of revoking the host's login. Only
+  // existing regular files are bound; directories and missing files are
+  // skipped. Every other permission file remains --ro-bind.
+  const credentialMounts = (credentialFiles || [])
+    .filter(file => {
+      if (!file || !fs.existsSync(file)) return false;
+      try { return fs.statSync(realPath(file)).isFile(); } catch { return false; }
+    })
+    .map(file => ({source: realPath(file), target: permissionTarget(file)}));
+  const credentialTargetSet = new Set(credentialMounts.map(mount => mount.target));
+  const permissionMounts = (permissionFiles || [])
+    .filter(file => file && fs.existsSync(file))
+    .map(file => ({source: realPath(file), target: permissionTarget(file)}))
+    .filter(mount => !credentialTargetSet.has(mount.target));
+  for (const directory of parentDirectories([...permissionMounts, ...credentialMounts].map(mount => mount.target))) bwrapArgs.push("--dir", directory);
   for (const mount of permissionMounts) bwrapArgs.push("--ro-bind", mount.source, mount.target);
+  for (const mount of credentialMounts) bwrapArgs.push("--bind", mount.source, mount.target);
 
   const externalBinary = !pathVisibleThroughSystemMounts(resolvedBinary, mounts);
   const runtimeMounts = externalBinary

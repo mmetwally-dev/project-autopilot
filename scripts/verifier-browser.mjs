@@ -16,7 +16,7 @@
 //     from backlog #4) when a server is in namespace/host-bridge mode, injects
 //     APP_BASE_URL, PORT, the test credentials from tests.app_server.env_file /
 //     env (values never echoed; every output channel is masked with
-//     maskSecrets()), and a preload module (`--import`) that wraps Playwright's
+//     redactBrowserOutput()), and a preload module (`--import`) that wraps Playwright's
 //     chromium.launch / newContext / page.goto / page.screenshot so that:
 //       * Chromium always launches headless with `--no-sandbox`
 //       * every context records a Playwright trace (`trace.zip`) and a video
@@ -52,7 +52,7 @@ import os from "node:os";
 import path from "node:path";
 import {spawn, spawnSync} from "node:child_process";
 import {pathToFileURL} from "node:url";
-import {parseEnvFile, maskSecrets, registerAppCleanup} from "./app-server.mjs";
+import {parseEnvFile, registerAppCleanup} from "./app-server.mjs";
 import {appServerAllowHosts, makeSocketDir} from "./app-net.mjs";
 import {buildExecutionEnvelope, mapEnvironmentIntoEnvelope, buildNetworkIsolationInvocation} from "./execution-envelope.mjs";
 import {BROWSER_CHECK_NOTE_PREFIX, browserCheckNotes} from "./task-requirements.mjs";
@@ -62,9 +62,36 @@ export const BROWSER_CHECK_DIR_NAME = "browser-check";
 export const BROWSER_EVIDENCE_FILE = "evidence.json";
 export const BROWSER_PROXY_BYPASS_LIST = "127.0.0.1;localhost";
 export const BROWSER_BROKER_SANDBOX_SOCKET = "/autopilot/browser-broker.sock";
+export const DEFAULT_NAVIGATION_TIMEOUT_MS = 90000;
+export const DEFAULT_ACTION_TIMEOUT_MS = 60000;
+export const MIN_MEANINGFUL_VISIBLE_TEXT_LENGTH = 20;
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const ZIP_MAGIC = Buffer.from([0x50, 0x4b]);
+
+// Redact both configured credentials and common credential formats in captured text.
+export function redactBrowserOutput(text, secrets = {}, credentialVars = null) {
+  let out = String(text ?? "");
+  const credSet = Array.isArray(credentialVars)
+    ? new Set(credentialVars.map((v) => String(v || "").trim()).filter(Boolean))
+    : null;
+  const isSecretName = (name) => (credSet ? credSet.has(name) : false)
+    || /(KEY|SECRET|TOKEN|PASSWORD|PASS|COOKIE|AUTH)/i.test(name);
+  for (const [name, value] of Object.entries(secrets)
+    .filter(([name, v]) => typeof v === "string" && v.length >= 8 && isSecretName(name))
+    .sort((a, b) => b[1].length - a[1].length)) {
+    out = out.split(value).join(`<${name}>`);
+  }
+  return out.replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])/g, "<JWT>")
+    .replace(/(["']?(?:authorization|apikey|cookie|set-cookie)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)/gi, "$1<redacted>");
+}
+
+function browserContentEvidenceStatus(pages) {
+  return Array.isArray(pages)
+    && pages.some((page) => page?.navigated === true && Number.isFinite(page.visibleTextLength))
+    ? "captured"
+    : "none";
+}
 
 // Collects all key-value pairs from tests.app_server.env_file and
 // tests.app_server.env. Values are passed only to the wrapper's child env and
@@ -157,6 +184,9 @@ export function verifierBrowserBrief({session, playwrightRuntime = null, appCfg 
     `- Open the changed pages at \`process.env.APP_BASE_URL\` (\`${session.baseUrl}\`) and check the acceptance criteria (check mobile width and Arabic RTL when the phase asks for it).`,
     `- ${credLine}`,
     `- ${reachLine}`,
+    `- Wait for each page to hydrate before interacting: use \`page.goto(url, { waitUntil: 'load' })\` (or wait for the target control to be enabled), prefer logging in via \`page.request.post\` to the app's login API and then navigating, and allow at least 90 s for the first navigation of each page on a dev server.`,
+    `- Inspect browser-check/evidence.json pages: a navigated page with blank or near-empty body text (fewer than ${MIN_MEANINGFUL_VISIBLE_TEXT_LENGTH} visible characters), or pending requests at exit, is FAILED/INCOMPLETE browser verification, never success. If it says \`contentEvidence: "none"\`, explicitly report \`content evidence: none\`; absence of captured content alone does not prove a bad page. Report likely failures using the final URL, console errors and failed/pending requests; wait for application content and resolve the cause before claiming success.`,
+    `- Import with \`import { chromium } from "playwright"\` in your scratch .mjs script.`,
     `- Retry a failing browser assertion once before returning FAIL (to avoid flaky timing on first render).`,
     `- \`${BROWSER_WRAPPER_COMMAND}\` runs headless Chromium with \`--no-sandbox\` inside the isolated network namespace and automatically saves your script, a screenshot per checked page (\`.png\`), a Playwright trace (\`trace.zip\`) and a video (\`.webm\`), plus the exit code and output. You may also call \`await page.screenshot({ path: ... })\` explicitly.`,
     `- REQUIRED proof rule: the orchestrator accepts a browser PASS only when \`${BROWSER_WRAPPER_COMMAND}\` actually ran in this verifier run (exit code 0 + output recorded, saved script + at least one screenshot present). Without that evidence, a browser PASS is not accepted and counts as a manual check.`,
@@ -185,7 +215,7 @@ export function verifierBrowserBrief({session, playwrightRuntime = null, appCfg 
 // Playwright's Babel/pirates transform regexes. Instead, `Module._load`
 // intercepts `playwright` / `playwright-core` / `@playwright/test` lazily when
 // the user script itself imports or requires Playwright.
-function buildPreloadSource() {
+export function buildPreloadSource() {
   return `// Auto-generated by Autopilot ap-browser-check preload
 import fs from "node:fs";
 import path from "node:path";
@@ -195,6 +225,15 @@ const ARTIFACT_DIR = process.env.AUTOPILOT_BROWSER_ARTIFACT_DIR;
 const MODULE_ROOT = process.env.AUTOPILOT_PLAYWRIGHT_MODULE_ROOT;
 const PROXY_URL = process.env.AUTOPILOT_BROWSER_PROXY_URL || "";
 const PROXY_BYPASS = process.env.AUTOPILOT_BROWSER_PROXY_BYPASS || ${JSON.stringify(BROWSER_PROXY_BYPASS_LIST)};
+const DEFAULT_NAVIGATION_TIMEOUT_MS = ${DEFAULT_NAVIGATION_TIMEOUT_MS};
+const DEFAULT_ACTION_TIMEOUT_MS = ${DEFAULT_ACTION_TIMEOUT_MS};
+const redact = ${redactBrowserOutput.toString()};
+const secretNames = JSON.parse(process.env.AUTOPILOT_BROWSER_SECRET_NAMES || "[]");
+const evidenceSecrets = Object.fromEntries(secretNames.map(name => [name, process.env[name] || ""]));
+const pageEvidence = [];
+function savePageEvidence() {
+  try { fs.writeFileSync(path.join(ARTIFACT_DIR, ".page-evidence.json"), JSON.stringify(pageEvidence, (key, value) => typeof value === "string" ? redact(value, evidenceSecrets, secretNames) : value)); } catch {}
+}
 
 try {
   if (ARTIFACT_DIR) fs.mkdirSync(ARTIFACT_DIR, {recursive: true});
@@ -233,7 +272,10 @@ if (typeof Module.register === "function" && MODULE_ROOT) {
     '  if (!resolving && (specifier === "playwright" || specifier === "@playwright/test" || specifier === "playwright-core")) {',
     '    resolving = true;',
     '    try {',
-    '      return {url: pathToFileURL(rootReq.resolve(specifier)).href, shortCircuit: true};',
+    '      const target = pathToFileURL(rootReq.resolve(specifier)).href;',
+    '      if (specifier === "@playwright/test") return {url: target, shortCircuit: true};',
+    '      const source = "import pw from " + JSON.stringify(target) + "; export default pw; export const {chromium, firefox, webkit, devices, request} = pw;";',
+    '      return {url: "data:text/javascript;base64," + Buffer.from(source).toString("base64"), shortCircuit: true};',
     '    } catch {} finally {',
     '      resolving = false;',
     '    }',
@@ -266,6 +308,54 @@ function wrapPage(page, ctxState) {
   if (!page || page.__apWrapped) return page;
   page.__apWrapped = true;
   ctxState.pages.push(page);
+  const state = {navigated: false, url: "", title: "", visibleTextLength: null, consoleErrors: [], failedRequests: [], pendingRequests: []};
+  const pending = new Map();
+  pageEvidence.push(state);
+  if (typeof page.on === "function") {
+    page.on("request", req => { pending.set(req, req.url()); state.pendingRequests = [...pending.values()]; savePageEvidence(); });
+    page.on("requestfinished", req => { pending.delete(req); state.pendingRequests = [...pending.values()]; savePageEvidence(); });
+    page.on("requestfailed", req => { pending.delete(req); state.failedRequests.push({url: req.url(), failure: req.failure()?.errorText || "failed"}); state.pendingRequests = [...pending.values()]; savePageEvidence(); });
+    page.on("console", msg => { if (msg.type() === "error") state.consoleErrors.push(msg.text()); });
+    page.on("pageerror", err => state.consoleErrors.push(String(err)));
+  }
+  page.__apCaptureEvidence = async () => {
+    try { state.url = page.url(); } catch {}
+    try { state.title = await page.title(); } catch {}
+    try { state.visibleTextLength = await page.evaluate(() => (document.body?.innerText || "").trim().length); } catch {}
+    state.pendingRequests = [...pending.values()];
+    savePageEvidence();
+  };
+  const originalPageClose = page.close?.bind(page);
+  if (originalPageClose) page.close = async function(...args) { await page.__apCaptureEvidence(); return originalPageClose(...args); };
+
+  const origSetDefaultNavTimeout = typeof page.setDefaultNavigationTimeout === "function"
+    ? page.setDefaultNavigationTimeout.bind(page)
+    : null;
+  if (origSetDefaultNavTimeout) {
+    page.__apOrigSetDefaultNavTimeout = origSetDefaultNavTimeout;
+    if (!ctxState.customNavTimeout) {
+      try { origSetDefaultNavTimeout(DEFAULT_NAVIGATION_TIMEOUT_MS); } catch {}
+    }
+    page.setDefaultNavigationTimeout = function(timeout) {
+      page.__apCustomNavTimeout = true;
+      if (typeof timeout === "number" && Number.isFinite(timeout)) page.__apNavTimeoutMs = timeout;
+      return origSetDefaultNavTimeout(timeout);
+    };
+  }
+
+  const origSetDefaultTimeout = typeof page.setDefaultTimeout === "function"
+    ? page.setDefaultTimeout.bind(page)
+    : null;
+  if (origSetDefaultTimeout) {
+    page.__apOrigSetDefaultTimeout = origSetDefaultTimeout;
+    if (!ctxState.customActionTimeout) {
+      try { origSetDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS); } catch {}
+    }
+    page.setDefaultTimeout = function(timeout) {
+      page.__apCustomActionTimeout = true;
+      return origSetDefaultTimeout(timeout);
+    };
+  }
 
   const origScreenshot = page.screenshot?.bind(page);
   if (origScreenshot) {
@@ -289,8 +379,25 @@ function wrapPage(page, ctxState) {
   const origGoto = page.goto?.bind(page);
   if (origGoto) {
     page.goto = async function(url, opts) {
+      const waitUntil = opts?.waitUntil;
+      const shouldWaitLoad = waitUntil === undefined || waitUntil === null || waitUntil === "domcontentloaded";
+      const hasExplicitTimeout = opts != null && typeof opts.timeout === "number" && Number.isFinite(opts.timeout);
+      const effectiveTimeout = hasExplicitTimeout
+        ? opts.timeout
+        : (typeof page.__apNavTimeoutMs === "number"
+          ? page.__apNavTimeoutMs
+          : (typeof ctxState.navTimeoutMs === "number" ? ctxState.navTimeoutMs : DEFAULT_NAVIGATION_TIMEOUT_MS));
+      const t0 = Date.now();
       const resp = await origGoto(url, opts);
+      state.navigated = true;
       ctxState.visitedUrls.push(String(url));
+      if (shouldWaitLoad && typeof page.waitForLoadState === "function") {
+        const loadTimeout = effectiveTimeout === 0
+          ? 0
+          : Math.max(1, effectiveTimeout - (Date.now() - t0));
+        await page.waitForLoadState("load", {timeout: loadTimeout});
+      }
+      await page.__apCaptureEvidence();
       return resp;
     };
   }
@@ -301,6 +408,7 @@ async function finalizeContext(ctx, ctxState) {
   if (ctxState.finalized) return;
   ctxState.finalized = true;
   activeContexts.delete(ctxState);
+  for (const page of ctxState.pages) { try { await page.__apCaptureEvidence?.(); } catch {} }
   try {
     if (ctxState.screenshots === 0 && ctxState.pages.length > 0 && origScreenshotAvailable(ctxState.pages)) {
       for (const p of ctxState.pages) {
@@ -328,8 +436,53 @@ function origScreenshotAvailable(pages) {
 function wrapContext(ctx) {
   if (!ctx || ctx.__apWrapped) return ctx;
   ctx.__apWrapped = true;
-  const ctxState = {ctx, pages: [], visitedUrls: [], screenshots: 0, tracingStarted: false, finalized: false};
+  const ctxState = {
+    ctx,
+    pages: [],
+    visitedUrls: [],
+    screenshots: 0,
+    tracingStarted: false,
+    finalized: false,
+    customNavTimeout: false,
+    customActionTimeout: false,
+    navTimeoutMs: DEFAULT_NAVIGATION_TIMEOUT_MS,
+  };
   activeContexts.add(ctxState);
+
+  const origSetDefaultNavTimeout = typeof ctx.setDefaultNavigationTimeout === "function"
+    ? ctx.setDefaultNavigationTimeout.bind(ctx)
+    : null;
+  if (origSetDefaultNavTimeout) {
+    try { origSetDefaultNavTimeout(DEFAULT_NAVIGATION_TIMEOUT_MS); } catch {}
+    ctx.setDefaultNavigationTimeout = function(timeout) {
+      ctxState.customNavTimeout = true;
+      if (typeof timeout === "number" && Number.isFinite(timeout)) ctxState.navTimeoutMs = timeout;
+      const res = origSetDefaultNavTimeout(timeout);
+      for (const p of ctxState.pages) {
+        if (!p.__apCustomNavTimeout && typeof p.__apOrigSetDefaultNavTimeout === "function") {
+          try { p.__apOrigSetDefaultNavTimeout(timeout); } catch {}
+        }
+      }
+      return res;
+    };
+  }
+
+  const origSetDefaultTimeout = typeof ctx.setDefaultTimeout === "function"
+    ? ctx.setDefaultTimeout.bind(ctx)
+    : null;
+  if (origSetDefaultTimeout) {
+    try { origSetDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS); } catch {}
+    ctx.setDefaultTimeout = function(timeout) {
+      ctxState.customActionTimeout = true;
+      const res = origSetDefaultTimeout(timeout);
+      for (const p of ctxState.pages) {
+        if (!p.__apCustomActionTimeout && typeof p.__apOrigSetDefaultTimeout === "function") {
+          try { p.__apOrigSetDefaultTimeout(timeout); } catch {}
+        }
+      }
+      return res;
+    };
+  }
 
   const origNewPage = ctx.newPage?.bind(ctx);
   if (origNewPage) {
@@ -531,15 +684,8 @@ const metaPath = path.join(here, ".ap-browser-check.json");
 let meta = {};
 try { meta = JSON.parse(fs.readFileSync(metaPath, "utf8")); } catch {}
 
-const MIN_MASK_LEN = 4;
-function maskText(text, secrets) {
-  let out = String(text ?? "");
-  const entries = Object.entries(secrets || {})
-    .filter(([, v]) => typeof v === "string" && v.length >= MIN_MASK_LEN)
-    .sort((a, b) => b[1].length - a[1].length);
-  for (const [name, value] of entries) out = out.split(value).join(\`<\${name}>\`);
-  return out;
-}
+const maskText = ${redactBrowserOutput.toString()};
+const contentEvidenceStatus = ${browserContentEvidenceStatus.toString()};
 
 const args = process.argv.slice(2);
 if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
@@ -639,6 +785,7 @@ function walkFiles(dir, acc = []) {
   } catch {}
   return acc;
 }
+try { fs.unlinkSync(path.join(artifactDir, ".page-evidence.json")); } catch {}
 const beforeScratch = new Map(walkFiles(scratchRoot).map((x) => [x.full, x.mtimeMs]));
 
 const preloadPath = path.join(here, "ap-browser-preload.mjs");
@@ -663,6 +810,7 @@ const childEnv = {
   ...(browsersPath ? {PLAYWRIGHT_BROWSERS_PATH: browsersPath} : {}),
   ...(proxyUrl ? {AUTOPILOT_BROWSER_PROXY_URL: proxyUrl, AUTOPILOT_BROWSER_PROXY_BYPASS: proxyBypass} : {}),
   AUTOPILOT_BROWSER_ARTIFACT_DIR: artifactDir,
+  AUTOPILOT_BROWSER_SECRET_NAMES: JSON.stringify(Object.keys(credentials)),
 };
 
 const preloadUrl = pathToFileURL(preloadPath).href;
@@ -721,14 +869,15 @@ if (fs.existsSync(videoSubdir)) {
   } catch {}
 }
 
-const maskedStdout = maskText(r.stdout || "", secrets);
-const maskedStderr = maskText(r.stderr || "", secrets);
+const credentialVars = Array.isArray(meta.credentialVars) ? meta.credentialVars : null;
+const maskedStdout = maskText(r.stdout || "", secrets, credentialVars);
+const maskedStderr = maskText(r.stderr || "", secrets, credentialVars);
 const combinedOutput = [maskedStdout.trim(), maskedStderr.trim()].filter(Boolean).join("\\n");
 
 if (maskedStdout) process.stdout.write(maskedStdout);
 if (maskedStderr) process.stderr.write(maskedStderr);
 if (r.error) {
-  const errMsg = maskText(r.error.message || String(r.error), secrets);
+  const errMsg = maskText(r.error.message || String(r.error), secrets, credentialVars);
   console.error(\`ap-browser-check error: \${errMsg}\`);
 }
 
@@ -748,7 +897,13 @@ const exitCode = typeof r.status === "number" ? r.status : (r.error ? 1 : 1);
 const outputLogPath = path.join(artifactDir, "output.log");
 fs.writeFileSync(outputLogPath, combinedOutput + (combinedOutput.endsWith("\\n") || !combinedOutput ? "" : "\\n"), "utf8");
 
+let pages = [];
+try { pages = JSON.parse(fs.readFileSync(path.join(artifactDir, ".page-evidence.json"), "utf8")); } catch {}
+try { fs.unlinkSync(path.join(artifactDir, ".page-evidence.json")); } catch {}
+const contentEvidence = contentEvidenceStatus(pages);
 const evidence = {
+  pages,
+  contentEvidence,
   command: ${JSON.stringify(BROWSER_WRAPPER_COMMAND)},
   scriptArg,
   savedScript: savedScriptName,
@@ -764,7 +919,7 @@ const evidence = {
   outputFile: "output.log",
   outputTail: combinedOutput.slice(-4000),
 };
-fs.writeFileSync(path.join(artifactDir, ${JSON.stringify(BROWSER_EVIDENCE_FILE)}), JSON.stringify(evidence, null, 2) + "\\n", "utf8");
+fs.writeFileSync(path.join(artifactDir, ${JSON.stringify(BROWSER_EVIDENCE_FILE)}), JSON.stringify(evidence, (key, value) => typeof value === "string" ? maskText(value, secrets, credentialVars) : value, 2) + "\\n", "utf8");
 
 // Also sync artifacts directly to meta.hostRunArtifactDir if running outside
 // bwrap where scratchRoot !== hostRunDir.
@@ -850,6 +1005,7 @@ export function installVerifierBrowserWrapper({
       sandboxBrowserRoot: "/ms-playwright",
       secrets,
       credentials,
+      credentialVars: Array.isArray(appCfg?.credential_vars) ? appCfg.credential_vars : null,
       timeoutMs,
     };
   }
@@ -1152,11 +1308,12 @@ async function runBrokeredBrowserCheck({
         if (timer) { clearTimeout(timer); timer = null; }
         if (child?.pid) activeChildren.delete(child.pid);
         onCancelRegister?.(null);
+        const credentialVars = Array.isArray(appCfg?.credential_vars) ? appCfg.credential_vars : null;
         resolve({
           exitCode: typeof exitCode === "number" ? exitCode : 1,
-          stdout: maskSecrets(stdout, secrets),
-          stderr: maskSecrets(stderr, secrets),
-          error: errMsg ? maskSecrets(errMsg, secrets) : (timedOut ? "browser check timed out" : null),
+          stdout: redactBrowserOutput(stdout, secrets, credentialVars),
+          stderr: redactBrowserOutput(stderr, secrets, credentialVars),
+          error: errMsg ? redactBrowserOutput(errMsg, secrets, credentialVars) : (timedOut ? "browser check timed out" : null),
         });
       };
       try {
@@ -1245,7 +1402,8 @@ export async function startVerifierBrowserBroker({
       let secrets = {};
       try { secrets = resolveAppServerSecrets(appCfg, absRepo); } catch {}
       const raw = err?.message ? String(err.message) : String(err || "broker execution failed");
-      return maskSecrets(raw, secrets);
+      const credentialVars = Array.isArray(appCfg?.credential_vars) ? appCfg.credential_vars : null;
+      return redactBrowserOutput(raw, secrets, credentialVars);
     };
     const handleAuthenticatedRequest = async (req) => {
       try {
@@ -1444,6 +1602,8 @@ export function verifyBrowserProof(runDir) {
   const screenshots = files.filter((f) => f.toLowerCase().endsWith(".png") && isValidPngFile(path.join(artifactDir, f))).sort();
   const traces = files.filter((f) => f.toLowerCase().endsWith(".zip") && isNonEmptyFile(path.join(artifactDir, f), ZIP_MAGIC)).sort();
   const videos = files.filter((f) => /\.(webm|mp4)$/i.test(f) && isNonEmptyFile(path.join(artifactDir, f))).sort();
+  const pages = Array.isArray(evidence.pages) ? evidence.pages : [];
+  const contentEvidence = browserContentEvidenceStatus(pages);
 
   const ran = exitCode !== null && outputRecorded;
   if (!ran) {
@@ -1459,10 +1619,20 @@ export function verifyBrowserProof(runDir) {
     return {ok: false, ran: true, reason: "screenshot_missing", artifactDir, exitCode, script: path.basename(savedScript), screenshots, traces, videos, output: outputText};
   }
 
+  if (pages.some((page) => Array.isArray(page.pendingRequests) && page.pendingRequests.length > 0)) {
+    return {ok: false, ran: true, reason: "page_requests_pending", contentEvidence, artifactDir, exitCode, screenshots, traces, videos, output: outputText};
+  }
+  if (pages.some((page) => page?.navigated === true
+    && Number.isFinite(page.visibleTextLength)
+    && page.visibleTextLength < MIN_MEANINGFUL_VISIBLE_TEXT_LENGTH)) {
+    return {ok: false, ran: true, reason: "page_near_empty", contentEvidence, artifactDir, exitCode, screenshots, traces, videos, output: outputText};
+  }
+
   return {
     ok: true,
     ran: true,
     reason: null,
+    contentEvidence,
     artifactDir,
     exitCode,
     script: path.basename(savedScript),
@@ -1495,6 +1665,7 @@ export function evaluateVerifierBrowserOutcome({vv, runDir, taskFacts = {}, phas
   if (proof.ok) {
     vv.browserProof = {
       accepted: true,
+      contentEvidence: proof.contentEvidence,
       exitCode: proof.exitCode,
       script: proof.script,
       screenshots: proof.screenshots,
@@ -1512,6 +1683,7 @@ export function evaluateVerifierBrowserOutcome({vv, runDir, taskFacts = {}, phas
   vv.browserProof = {
     accepted: false,
     reason: proof.reason,
+    contentEvidence: proof.contentEvidence,
     exitCode: proof.exitCode,
     script: proof.script,
     screenshots: proof.screenshots,

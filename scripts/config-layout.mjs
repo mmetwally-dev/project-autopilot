@@ -42,6 +42,7 @@ import {
   FREE_MODEL_TURNS_CAP_DEFAULT,
 } from "./per-task-budget.mjs";
 import {FALLBACK_RETRY_PRIMARY_MINUTES} from "./role-fallback.mjs";
+import {MAX_FINDINGS_PER_FIX_RUN_DEFAULT} from "./finding-batches.mjs";
 
 export const CONFIG_SCHEMA_VERSION = "4.0";
 
@@ -138,6 +139,8 @@ export const DEFAULTS = {
     no_progress_sessions: NO_PROGRESS_GENERATIONS_DEFAULT,
     extra_sessions_per_task: CONTINUATION_ALLOWANCE_DEFAULT,
     escalate_after_not_fixed: 3,
+    verifier_widening_rounds: 3,
+    max_findings_per_fix_run: MAX_FINDINGS_PER_FIX_RUN_DEFAULT,
   },
   time_limits: {
     role_timeout_minutes: {default: PER_TASK_TIMEOUT_DEFAULT_MS / MINUTE_MS, verifier: 180},
@@ -167,6 +170,10 @@ export const DEFAULTS = {
   },
   tests: {
     gate_commands: [],
+    final_gate_commands: [],
+    timeout_rerun_command: null,
+    docs_only_skip: true,
+    precheck_commands: [],
     gate_network: false,
     gate_env_allowlist: [],
     offline_test_tools: "",
@@ -182,6 +189,7 @@ export const DEFAULTS = {
       port: "auto",
       ready_url: "/",
       warmup_urls: [],
+      verifier_warmup_urls: [],
       ready_timeout_ms: 180000,
       env_file: "",
       env: {},
@@ -410,6 +418,10 @@ const FAILURE_BUDGET_MAP = [
 // tests.* -> gates.* (gate_network is the inverse of network_isolation).
 const GATES_MAP = [
   ["gate_commands", "commands"],
+  ["final_gate_commands", "final_commands"],
+  ["timeout_rerun_command", "timeout_rerun_command"],
+  ["docs_only_skip", "docs_only_skip"],
+  ["precheck_commands", "precheck_commands"],
   ["gate_env_allowlist", "env_allowlist"],
   ["offline_test_tools", "offline_test_tools"],
   ["not_run_in_missions", "not_run_in_missions"],
@@ -652,6 +664,10 @@ export function toRuntimeConfig(layout = {}) {
   if (has(retries, "escalate_after_not_fixed")) policy.escalate_after_not_fixed = retries.escalate_after_not_fixed;
   else if (has(legacyPolicy, "escalate_after_not_fixed")) policy.escalate_after_not_fixed = legacyPolicy.escalate_after_not_fixed;
 
+  if (has(retries, "verifier_widening_rounds")) policy.verifier_widening_rounds = retries.verifier_widening_rounds;
+  if (has(retries, "max_findings_per_fix_run")) policy.max_findings_per_fix_run = retries.max_findings_per_fix_run;
+  else if (has(legacyPolicy, "max_findings_per_fix_run")) policy.max_findings_per_fix_run = legacyPolicy.max_findings_per_fix_run;
+
   // time_limits.* -> policy.* (minutes/seconds -> milliseconds)
   // Old name one-release compatibility: `mission_timeout_minutes` maps to the
   // same one-role-call backstop, but the new name wins when both are present.
@@ -728,7 +744,7 @@ export function toRuntimeConfig(layout = {}) {
         "idle_hang_ms", "first_output_ms", "max_silence_ms", "retry_delay_ms",
         "checkpoint_after_task", "checkpoint_after_phase", "fail_closed_on_relay_violation", "allow_docker",
         "max_plan_revisions", "max_spec_revisions", "no_progress_generations", "final_review_fix_rounds", "final_review_max_turns",
-        "failure_budgets", "require_human_commit", "per_task_timeout_ms"
+        "failure_budgets", "require_human_commit", "per_task_timeout_ms", "max_findings_per_fix_run"
       ]);
       if (!knownKeys.has(key) && !has(policy, key)) policy[key] = value;
     }
@@ -929,6 +945,8 @@ export function toNewLayoutConfig(runtimeConfig = {}, schemaRef = "./config.sche
   if (has(policy, "no_progress_generations")) layout.retries.no_progress_sessions = policy.no_progress_generations;
   if (has(policy, "final_review_fix_rounds")) layout.retries.final_review_fix_rounds = policy.final_review_fix_rounds;
   if (has(policy, "escalate_after_not_fixed")) layout.retries.escalate_after_not_fixed = policy.escalate_after_not_fixed;
+  if (has(policy, "verifier_widening_rounds")) layout.retries.verifier_widening_rounds = policy.verifier_widening_rounds;
+  if (has(policy, "max_findings_per_fix_run")) layout.retries.max_findings_per_fix_run = policy.max_findings_per_fix_run;
   if (has(policy, "continuation_allowance")) layout.retries.extra_sessions_per_task = policy.continuation_allowance;
   const failureBudgets = isObject(policy.failure_budgets) ? policy.failure_budgets : {};
   for (const [layoutKey, runtimeKey] of FAILURE_BUDGET_MAP) {

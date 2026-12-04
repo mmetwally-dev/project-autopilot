@@ -320,7 +320,7 @@ function check(name, condition, detail) {
     extractBlockingFindingsFromReviewNote(noteMinorOnly).length === 0,
     extractBlockingFindingsFromReviewNote(noteMinorOnly));
 
-  // 5a. Plan review — SpecKit: no-progress stop with BLOCKING findings -> FAIL verdict
+  // 5a. Plan review — SpecKit: two consecutive no-progress sessions with BLOCKING findings -> FAIL verdict
   {
     const s = {mission: "008-speckit", framework: "speckit", planReviewCappedNoVerdict: {}, planReviewCappedArtifacts: {}};
     const contScope = "task:speckit:planning:plan_reviewer";
@@ -331,11 +331,17 @@ function check(name, condition, detail) {
       noteText: noteWithBlocking, fatal: testFatal,
     });
     const r2 = {capped: {type: "turns", used: 30, limit: 30}, workDigest: "read: plan.md; read: service.ts"};
+    handleCappedPlanReviewerWithoutVerdictForTests({
+      s, framework: "speckit", result: r2, subject: "SpecKit gate review-plan plan reviewer",
+      contScope, taskRef: "speckit-plan_reviewer", mission: "008-speckit",
+      noteText: noteWithBlocking, fatal: testFatal,
+    });
+    const r3 = {capped: {type: "turns", used: 30, limit: 30}, workDigest: "read: plan.md; read: service.ts"};
     let died = false;
     let outcome = null;
     try {
       outcome = handleCappedPlanReviewerWithoutVerdictForTests({
-        s, framework: "speckit", result: r2, subject: "SpecKit gate review-plan plan reviewer",
+        s, framework: "speckit", result: r3, subject: "SpecKit gate review-plan plan reviewer",
         contScope, taskRef: "speckit-plan_reviewer", mission: "008-speckit",
         noteText: noteWithBlocking, fatal: testFatal,
       });
@@ -344,16 +350,16 @@ function check(name, condition, detail) {
       !died
       && outcome?.convertedToFail === true
       && s.phase !== "escalated"
-      && r2.capped === undefined
-      && r2.status === "completed"
-      && r2.review?.decision === "FAIL"
-      && Array.isArray(r2.review?.findings)
-      && r2.review.findings.length === 1
-      && r2.review.findings[0].includes("tenant access guard omits suspended tenants"),
-      {died, outcome, phase: s.phase, r2});
+      && r3.capped === undefined
+      && r3.status === "completed"
+      && r3.review?.decision === "FAIL"
+      && Array.isArray(r3.review?.findings)
+      && r3.review.findings.length === 1
+      && r3.review.findings[0].includes("tenant access guard omits suspended tenants"),
+      {died, outcome, phase: s.phase, r3});
   }
 
-  // 5b. Plan review — Standalone: no-progress stop with BLOCKING findings -> FAIL verdict
+  // 5b. Plan review — Standalone: two consecutive no-progress sessions with BLOCKING findings -> FAIL verdict
   {
     const s = {mission: "008-standalone", framework: "standalone", planReviewCappedNoVerdict: {}, planReviewCappedArtifacts: {}};
     const contScope = "task:standalone:planning:plan_reviewer";
@@ -364,11 +370,17 @@ function check(name, condition, detail) {
       noteText: noteWithBlocking, fatal: testFatal,
     });
     const r2 = {capped: {type: "turns", used: 30, limit: 30}, workDigest: "read: PLAN.md; read: TASKS.md"};
+    handleCappedPlanReviewerWithoutVerdictForTests({
+      s, framework: "standalone", result: r2, subject: "Plan reviewer",
+      contScope, taskRef: "standalone-planning-plan_reviewer", mission: "008-standalone",
+      noteText: noteWithBlocking, fatal: testFatal,
+    });
+    const r3 = {capped: {type: "turns", used: 30, limit: 30}, workDigest: "read: PLAN.md; read: TASKS.md"};
     let died = false;
     let outcome = null;
     try {
       outcome = handleCappedPlanReviewerWithoutVerdictForTests({
-        s, framework: "standalone", result: r2, subject: "Plan reviewer",
+        s, framework: "standalone", result: r3, subject: "Plan reviewer",
         contScope, taskRef: "standalone-planning-plan_reviewer", mission: "008-standalone",
         noteText: noteWithBlocking, fatal: testFatal,
       });
@@ -377,18 +389,23 @@ function check(name, condition, detail) {
       !died
       && outcome?.convertedToFail === true
       && s.phase !== "escalated"
-      && r2.capped === undefined
-      && r2.status === "completed"
-      && r2.review?.decision === "FAIL"
-      && r2.review.findings.length === 1
-      && r2.review.findings[0].includes("tenant access guard omits suspended tenants"),
-      {died, outcome, phase: s.phase, r2});
+      && r3.capped === undefined
+      && r3.status === "completed"
+      && r3.review?.decision === "FAIL"
+      && r3.review.findings.length === 1
+      && r3.review.findings[0].includes("tenant access guard omits suspended tenants"),
+      {died, outcome, phase: s.phase, r3});
   }
 
   // 5c. Plan review with NO blocking findings -> keeps escalation (PLAN_REVIEW_CAPPED_TWICE)
   {
     const s = {mission: "008-no-findings", framework: "speckit", planReviewCappedNoVerdict: {}, planReviewCappedArtifacts: {}};
     const contScope = "task:speckit:planning:plan_reviewer";
+    handleCappedPlanReviewerWithoutVerdictForTests({
+      s, framework: "speckit", result: {capped: {type: "turns", used: 30, limit: 30}},
+      subject: "SpecKit gate review-plan plan reviewer", contScope, taskRef: "speckit-plan_reviewer",
+      mission: "008-no-findings", noteText: noteMinorOnly, fatal: testFatal,
+    });
     handleCappedPlanReviewerWithoutVerdictForTests({
       s, framework: "speckit", result: {capped: {type: "turns", used: 30, limit: 30}},
       subject: "SpecKit gate review-plan plan reviewer", contScope, taskRef: "speckit-plan_reviewer",

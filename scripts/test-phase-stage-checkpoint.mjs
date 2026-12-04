@@ -17,7 +17,7 @@ import {
   phaseTaskDigest, deltaDigest, validateCheckpoint, validateCheckpointFor,
   isAllowedTransition, validateTransition, createCheckpoint,
   invalidateCheckpoint, clearCheckpoint, isCheckpointForPhase,
-  decideTransition, evaluatePlanningGate,
+  decideTransition, decideFunctionalRestartTransition, evaluatePlanningGate,
   getCachedGateResult, setCachedGateResult, isGateCacheKey, GATE_CACHE_KEY_RE,
 } from "./phase-stage-checkpoint.mjs";
 
@@ -35,7 +35,7 @@ for (const fn of [
   "phaseTaskDigest", "deltaDigest", "validateCheckpoint", "validateCheckpointFor",
   "isAllowedTransition", "validateTransition", "createCheckpoint",
   "invalidateCheckpoint", "clearCheckpoint", "isCheckpointForPhase",
-  "decideTransition", "evaluatePlanningGate",
+  "decideTransition", "decideFunctionalRestartTransition", "evaluatePlanningGate",
   "getCachedGateResult", "setCachedGateResult",
 ]) {
   const mod = await import("./phase-stage-checkpoint.mjs");
@@ -322,6 +322,17 @@ function makeCheckpoint(overrides = {}) {
   const d9 = decideTransition(reviewing,
     {failure: {domain: "infrastructure", sourceRole: "code_reviewer"}, budget: {allowed: false, budget: "verificationFailureBudget"}, scope: "task:x"});
   check("decide: exhausted budget escalates (no attempts-limit check)", !d9.ok, d9);
+
+  // Backlog #7: decideFunctionalRestartTransition matches decideTransition with budget allowed
+  const frVerifier = decideFunctionalRestartTransition(verifying, {domain: "verification", sourceRole: "verifier"});
+  check("decideFunctionalRestartTransition: verifier matches decideTransition(budget.allowed=true)",
+    JSON.stringify(frVerifier) === JSON.stringify(d8), {frVerifier, d8});
+  const frReviewer = decideFunctionalRestartTransition(reviewing, {domain: "implementation", sourceRole: "code_reviewer"});
+  check("decideFunctionalRestartTransition: code_reviewer matches decideTransition(budget.allowed=true)",
+    JSON.stringify(frReviewer) === JSON.stringify(d8b), {frReviewer, d8b});
+  const frMismatch = decideFunctionalRestartTransition(verifying, {domain: "implementation", sourceRole: "code_reviewer"});
+  check("decideFunctionalRestartTransition: mismatched sourceRole rejected",
+    !frMismatch.ok && frMismatch.code === INVALID_CODE, frMismatch);
 
   const d10 = decideTransition(reviewing, {stage: "implementer", status: "completed", policyViolation: "git_commit_detected"});
   check("decide: policy violation escalates", !d10.ok, d10);

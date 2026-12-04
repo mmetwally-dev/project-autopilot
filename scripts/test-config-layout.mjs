@@ -31,6 +31,7 @@ import {
   PER_ROLE_WRAPUP_TOKENS_DEFAULT,
   FREE_MODEL_TURNS_CAP_DEFAULT,
 } from "./per-task-budget.mjs";
+import {MAX_FINDINGS_PER_FIX_RUN_DEFAULT} from "./finding-batches.mjs";
 import {FALLBACK_RETRY_PRIMARY_MINUTES} from "./role-fallback.mjs";
 
 function fail(message) { throw new Error(message); }
@@ -72,6 +73,7 @@ eq(DEFAULTS.caps.task_size_target_turns, TASK_SIZE_TARGET_TURNS_DEFAULT, "DEFAUL
 eq(DEFAULTS.caps.mission_token_backstop, BACKSTOP_RAW_TOKENS_DEFAULT, "DEFAULTS.caps.mission_token_backstop");
 eq(DEFAULTS.retries.final_review_fix_rounds, FINAL_REVIEW_FIX_ROUNDS_DEFAULT, "DEFAULTS.retries.final_review_fix_rounds");
 eq(DEFAULTS.retries.no_progress_sessions, NO_PROGRESS_GENERATIONS_DEFAULT, "DEFAULTS.retries.no_progress_sessions");
+eq(DEFAULTS.retries.max_findings_per_fix_run, MAX_FINDINGS_PER_FIX_RUN_DEFAULT, "DEFAULTS.retries.max_findings_per_fix_run");
 eq(DEFAULTS.retries.extra_sessions_per_task, CONTINUATION_ALLOWANCE_DEFAULT, "DEFAULTS.retries.extra_sessions_per_task");
 eq(DEFAULTS.time_limits.call_backstop_minutes, RELAY_TIMEOUT_DEFAULT_MS / 60000, "DEFAULTS.time_limits.call_backstop_minutes");
 eq(DEFAULTS.time_limits.role_timeout_minutes.default, PER_TASK_TIMEOUT_DEFAULT_MS / 60000, "DEFAULTS.time_limits.role_timeout_minutes.default");
@@ -119,6 +121,8 @@ layout.retries = {
   no_progress_sessions: 3,
   extra_sessions_per_task: 6,
   escalate_after_not_fixed: 2,
+  verifier_widening_rounds: 4,
+  max_findings_per_fix_run: 4,
 };
 layout.time_limits = {
   role_timeout_minutes: {default: 70, verifier: 185},
@@ -174,6 +178,7 @@ eq(rt.policy.failure_budgets.adapterRetryBudget, 2, "failure_budgets.adapterRetr
 eq(rt.policy.failure_budgets.infrastructureRetryBudget, 6, "failure_budgets.infrastructureRetryBudget");
 eq(rt.policy.no_progress_generations, 3, "policy.no_progress_generations");
 eq(rt.policy.final_review_fix_rounds, 4, "policy.final_review_fix_rounds");
+eq(rt.policy.max_findings_per_fix_run, 4, "policy.max_findings_per_fix_run");
 // time_limits (units *1000 / *60000)
 eq(rt.policy.relay_timeout_ms, 200 * 60000, "policy.relay_timeout_ms");
 deep(rt.policy.role_timeout_ms, {default: 70 * 60000, verifier: 185 * 60000}, "policy.role_timeout_ms");

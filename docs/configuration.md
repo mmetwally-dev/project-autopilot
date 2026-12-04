@@ -144,6 +144,8 @@ How many times each stage may retry or revise before it stops and asks you.
 | `retries.no_progress_sessions` | `2` | >= 1 | Sessions in a row that change no file before the task stops; 1 stops on the first session that changes nothing. |
 | `retries.extra_sessions_per_task` | `5` | >= 0 | Extra sessions the implementer may start per task after a cap; 0 starts no extra session and an absent value uses the built-in default of 5. The caps.implementer.extra_sessions value wins when both are set. |
 | `retries.escalate_after_not_fixed` | `3` | >= 1 | Reviews in a row that must report the same finding not fixed before the stronger escalation model is used; 1 escalates on the first not-fixed report. |
+| `retries.verifier_widening_rounds` | `3` | >= 2 | Verification rounds in a row that report a finding at the same file/lines or task before the mission stops for the operator; min 2, default 3. |
+| `retries.max_findings_per_fix_run` | `4` | >= 1 | Maximum review or verification findings given to one implementer fix run. Remaining findings stay queued for later fix runs before review resumes. |
 
 ### time_limits
 
@@ -187,6 +189,10 @@ Gate commands, reviewer requirement and verification policy.
 | Setting | Default | Allowed values | Description |
 | --- | --- | --- | --- |
 | `tests.gate_commands` | `[]` | — | Commands run after each phase and at the end as the gate; a failing command fails the phase, and an empty list runs no gate. |
+| `tests.final_gate_commands` | `[]` | — | Commands run once after the last phase and before the final review as the final gate; a failing command returns to the implementer, and an empty list runs no final gate. |
+| `tests.timeout_rerun_command` | `null` | — | Optional command containing {files} used to rerun timeout-only failing test files once after the gate; null derives it for plain `vitest run`, and "" disables it. |
+| `tests.docs_only_skip` | `true` | — | Skip the full gate suite when only docs (`*.md`, `docs/**`, `CHANGELOG*`, the phase's doc tests) changed since the last green full-suite run, and run just the changed doc tests and the phase's `verify:` commands (true); false always runs the full suite. |
+| `tests.precheck_commands` | `[]` | — | Optional fast commands run once per phase after implementation and before code review (supports {changed_tests}, which expands to phase-changed test files plus test files matching a changed source file's basename; empty skips that command). Empty = disabled. |
 | `tests.gate_network` | `false` | — | Allow the gate commands to use the network (true); false keeps them network-isolated. |
 | `tests.gate_env_allowlist` | `[]` | — | Environment variable names allowed through to gate commands; empty passes no extra variables. |
 | `tests.offline_test_tools` | `""` | — | In-process test fakes the project has (e.g. PGlite for PostgreSQL); named in agent briefs because the gate runs offline. Empty = none detected. |
@@ -199,6 +205,7 @@ Gate commands, reviewer requirement and verification policy.
 | `tests.app_server.port` | `"auto"` | >= 1 | auto picks a free port for every gate run; or a fixed port number. |
 | `tests.app_server.ready_url` | `"/"` | — | Path requested until the server answers with an HTTP status below 500, for example /login. |
 | `tests.app_server.warmup_urls` | `[]` | — | Paths requested once after the server is ready (dev servers compile each page on first request, which can take a minute). |
+| `tests.app_server.verifier_warmup_urls` | `[]` | — | Extra paths requested once after warmup_urls so dev servers pre-compile pages opened by verifier browser checks. |
 | `tests.app_server.ready_timeout_ms` | `180000` | >= 1000 | How long to wait for the server to become ready, in milliseconds; on timeout the gate fails with the server output. |
 | `tests.app_server.env_file` | `""` | — | Repository-relative env file (for example apps/web/.env.local) whose values go to the server process and the verifier's ap-browser-check wrapper only (the verifier brief lists only variable names); its values never reach briefs, logs, state or reports. |
 | `tests.app_server.env` | `{}` | — | Extra fixed environment variables for the server process only (name: value); use test values, never production secrets. |
@@ -284,3 +291,23 @@ Paths, hand-off limits and capability defaults.
 | `advanced.capabilities.safety_denied` | `[]` | — | Intended to deny capabilities for safety. Fixed in this version; changing it has no effect. |
 | `advanced.capabilities.legacy_text_inference` | `false` | — | Infer browser capabilities from task text for the verifier (legacy); false keeps inference off. |
 <!-- config-reference:end -->
+
+#### Security scanners in the gate
+
+Autopilot does not install or run a security scanner by default. To add one, put it in `tests.gate_commands` like any other command: a non-zero exit fails the phase and the findings go back to the implementer. Choose the severity with the tool's own flags; Autopilot does not read severity itself.
+
+| Ecosystem | Example command | Needs network |
+|---|---|---|
+| Any (static analysis) | `semgrep scan --config <local rules dir> --error --severity ERROR` | No, with local rules (`--config auto` downloads rules) |
+| Any (leaked secrets) | `gitleaks detect --no-banner` | No |
+| Python | `bandit -r src -lll` | No |
+| Python | `pip-audit` | Yes |
+| Node | `npm audit --audit-level=high` | Yes |
+| Go | `gosec -severity high ./...` | No |
+| Go | `govulncheck ./...` | Yes |
+| Rust | `cargo audit` | Yes |
+
+- Gate commands run without network unless `tests.gate_network` is `true`. A scanner that needs network fails inside an offline gate, so either enable `gate_network` for the project or run that scanner by hand outside missions.
+- Install the scanner on the machine first; a missing executable fails the gate.
+- Start with high severity only. A noisy scanner makes every phase go back to the implementer for findings that may be false positives.
+

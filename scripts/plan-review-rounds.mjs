@@ -196,9 +196,15 @@ export function recordPlanReviewRound(state, key, findings, previous = [], {revi
   if (!state[STATE_KEY] || typeof state[STATE_KEY] !== "object") state[STATE_KEY] = {};
   const list = slot(state, key).slice();
   const sectionIds = extractSectionIds(findings);
-  list.push({ round: list.length + 1, findings: normalized, previous: normalizePreviousStatuses(previous), sectionIds });
+  list.push({ round: list.length + 1, findings: normalized, previous: normalizePreviousStatuses(previous), sectionIds, reviewer: Boolean(reviewer) });
   state[STATE_KEY][key] = list;
   return list.length;
+}
+
+export function latestPlanReviewRoundReviewer(state, key) {
+  const list = slot(state, key);
+  if (!list.length) return true;
+  return list[list.length - 1]?.reviewer !== false;
 }
 
 // Resume from older state that has current findings but no history yet.
@@ -1107,8 +1113,13 @@ export function speckitCarriedFindingsPlannerNote(state, currentStage) {
   if (!carried.length) return "";
   const stageLabel = prevStage === "specify" ? "spec" : prevStage;
   const artifact = speckitStageArtifactName(prevStage);
+  const fixTarget = prevStage === "specify"
+    ? "spec.md or the spec-stage file each finding cites (e.g. checklists/)"
+    : prevStage === "plan"
+      ? "plan.md or the plan/spec-stage file each finding cites (e.g. data-model.md, spec.md)"
+      : artifact;
   const bullets = carried.map((f, i) => `${i + 1}. ${f}`).join("\n");
-  return `The ${stageLabel} review ran out of revisions with these findings still open — fix them in ${artifact} as part of this round:\n${bullets}`;
+  return `The ${stageLabel} review ran out of revisions with these findings still open — fix them in ${fixTarget} as part of this round:\n${bullets}`;
 }
 
 export function speckitCarriedFindingsReviewerNote(state, currentStage) {

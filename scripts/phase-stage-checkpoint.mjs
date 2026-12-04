@@ -815,6 +815,42 @@ function incrementedAttempts(checkpoint, stage) {
   };
 }
 
+function buildFunctionalRestartTransition(checkpoint, current, failure = {}) {
+  const domain = String(failure?.domain ?? "");
+  const edge = validateTransition(current, "implementer");
+  if (!edge.ok) return {ok: false, code: edge.code, reason: edge.reason, evidence: edge.evidence};
+  return {
+    ok: true, action: "restart", nextStage: "implementer", revision: checkpoint.revision + 1,
+    attempts: incrementedAttempts(checkpoint, current),
+    clearApprovals: true, reason: `functional rejection (${domain}); return to implementer`,
+    findings: failure?.findings ?? null,
+  };
+}
+
+// Compute the restart -> implementer transition for a functional failure even
+// when its retry budget is exhausted and the mission is about to escalate:
+// after `ap reset`, the mission must resume at Implementer with the saved
+// findings rather than re-running the reviewer/verifier that just failed.
+export function decideFunctionalRestartTransition(checkpoint, failure = {}) {
+  const structural = validateCheckpoint(checkpoint);
+  if (!structural.ok) {
+    return {ok: false, code: INVALID_CODE, reason: structural.reason, evidence: structural.evidence};
+  }
+  const current = resumeStage(checkpoint);
+  if (!isStage(current)) {
+    return {ok: false, code: INVALID_CODE, reason: "checkpoint has no valid current stage", evidence: {}};
+  }
+  const mapped = failure?.sourceRole == null ? current : stageOfRole(failure.sourceRole);
+  if (mapped === null || mapped === undefined || mapped !== current) {
+    return {
+      ok: false, code: INVALID_CODE,
+      reason: `failure source role ${JSON.stringify(failure?.sourceRole)} does not match checkpoint stage ${JSON.stringify(current)}`,
+      evidence: {expected: current, observed: failure?.sourceRole ?? null},
+    };
+  }
+  return buildFunctionalRestartTransition(checkpoint, current, failure);
+}
+
 // The stage-transition decision shared identically by both loops (never
 // hand-duplicated). Given the checkpoint plus either:
 // - a role result `{stage, status, decision?, findings?, policyViolation?,
@@ -893,14 +929,7 @@ export function decideTransition(checkpoint, outcome = {}) {
     }
     // Functional rejection (implementation/verification/planning domain):
     // invalidate downstream approval and return to the Implementer.
-    const edge = validateTransition(current, "implementer");
-    if (!edge.ok) return {ok: false, code: edge.code, reason: edge.reason, evidence: edge.evidence};
-    return {
-      ok: true, action: "restart", nextStage: "implementer", revision: checkpoint.revision + 1,
-      attempts: incrementedAttempts(checkpoint, current),
-      clearApprovals: true, reason: `functional rejection (${domain}); return to implementer`,
-      findings: failure.findings ?? null,
-    };
+    return buildFunctionalRestartTransition(checkpoint, current, failure);
   }
 
   // Role-result shape: accepted only for successful completion and policy

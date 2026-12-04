@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import cp from "node:child_process";
-import { listAgyHubs, runHubsToStop, stopRunHubs } from "./agy-hub-cleanup.mjs";
+import { listAgyHubs, runHubsToStop, stopRunHubs, AGY_HUB_STOP_GRACE_MS } from "./agy-hub-cleanup.mjs";
 import { spawnRelayChild } from "./subprocess-relay.mjs";
 
 let failures = 0;
@@ -204,6 +204,25 @@ try {
     isAliveFn: () => true, // survivor: stays alive past SIGTERM wait
   });
   check("stopRunHubs sends SIGKILL to survivor", calls2.some((c) => c.target === -701 && c.sig === "SIGKILL"));
+
+  check("AGY_HUB_STOP_GRACE_MS is at least 5000ms", AGY_HUB_STOP_GRACE_MS >= 5000);
+
+  // Hub that exits cleanly after a brief flush during the SIGTERM grace window
+  // must never receive SIGKILL.
+  const callsFlush = [];
+  let alivePolls = 0;
+  stopRunHubs([{ pid: 702, pgid: 702 }], {
+    killFn: (target, sig) => callsFlush.push({ target, sig }),
+    waitMs: 200,
+    pollIntervalMs: 10,
+    isAliveFn: () => {
+      alivePolls += 1;
+      return alivePolls <= 2; // alive for ~20ms (simulated token flush), then exits cleanly
+    },
+  });
+  check("stopRunHubs skips SIGKILL when hub exits during SIGTERM grace window",
+    callsFlush.some((c) => c.target === -702 && c.sig === "SIGTERM")
+    && !callsFlush.some((c) => c.sig === "SIGKILL"));
 
   // Test stopRunHubs never throws on throwing killFn
   const safePids = stopRunHubs([{ pid: 801, pgid: 801 }], {

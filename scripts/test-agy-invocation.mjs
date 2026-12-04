@@ -35,12 +35,13 @@ for (const mode of ["write", "scratch", "read_only"]) {
   assert.ok(has("--input-format", "stream-json"), `${mode}: argv must carry --input-format stream-json, got: ${args.join(" ")}`);
   assert.ok(has("--output-format", "stream-json"), `${mode}: argv must carry --output-format stream-json, got: ${args.join(" ")}`);
   assert.ok(args.includes("-p") && args[args.indexOf("-p") + 1] === "", `${mode}: argv must carry -p "" (empty noninteractive prompt slot), got: ${args.join(" ")}`);
-  assert.ok(has("--conversation", "resume"), `${mode}: argv must carry --conversation resume, got: ${args.join(" ")}`);
+  assert.ok(!args.includes("--conversation") && !args.includes("--continue"), `${mode}: a fresh invocation must not resume a conversation, got: ${args.join(" ")}`);
+  assert.ok(has("--model", "m") && has("--effort", "high") && has("--add-dir", "/tmp/scratch-x"), `${mode}: model, effort and workspace must be passed through, got: ${args.join(" ")}`);
   assert.ok(!args.includes("--print"), `${mode}: argv must NOT contain --print, got: ${args.join(" ")}`);
   assert.ok(!args.includes("--prompt"), `${mode}: argv must NOT contain --prompt, got: ${args.join(" ")}`);
   assert.ok(
-    args.includes("--mode") && ["accept-edits", "plan"].includes(args[args.indexOf("--mode") + 1]),
-    `${mode}: argv must carry --mode accept-edits|plan, got: ${args.join(" ")}`
+    has("--mode", mode === "read_only" ? "plan" : "accept-edits"),
+    `${mode}: argv must carry the mode for this role, got: ${args.join(" ")}`
   );
 }
 

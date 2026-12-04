@@ -1081,7 +1081,9 @@
         "infrastructure": 3,
         "no_progress_sessions": 2,
         "extra_sessions_per_task": 5,
-        "escalate_after_not_fixed": 3
+        "escalate_after_not_fixed": 3,
+        "verifier_widening_rounds": 3,
+        "max_findings_per_fix_run": 4
       },
       "properties": {
         "plan_revisions": {
@@ -1142,6 +1144,18 @@
           "type": "number",
           "description": "Reviews in a row that must report the same finding not fixed before the stronger escalation model is used; 1 escalates on the first not-fixed report.",
           "default": 3,
+          "minimum": 1
+        },
+        "verifier_widening_rounds": {
+          "type": "number",
+          "description": "Verification rounds in a row that report a finding at the same file/lines or task before the mission stops for the operator; min 2, default 3.",
+          "default": 3,
+          "minimum": 2
+        },
+        "max_findings_per_fix_run": {
+          "type": "number",
+          "description": "Maximum review or verification findings given to one implementer fix run. Remaining findings stay queued for later fix runs before review resumes.",
+          "default": 4,
           "minimum": 1
         }
       },
@@ -1358,6 +1372,10 @@
       "description": "Gate commands, reviewer requirement and verification policy.",
       "default": {
         "gate_commands": [],
+        "final_gate_commands": [],
+        "timeout_rerun_command": null,
+        "docs_only_skip": true,
+        "precheck_commands": [],
         "gate_network": false,
         "gate_env_allowlist": [],
         "offline_test_tools": "",
@@ -1369,6 +1387,7 @@
           "port": "auto",
           "ready_url": "/",
           "warmup_urls": [],
+          "verifier_warmup_urls": [],
           "ready_timeout_ms": 180000,
           "env_file": "",
           "env": {},
@@ -1384,6 +1403,35 @@
         "gate_commands": {
           "type": "array",
           "description": "Commands run after each phase and at the end as the gate; a failing command fails the phase, and an empty list runs no gate.",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "final_gate_commands": {
+          "type": "array",
+          "description": "Commands run once after the last phase and before the final review as the final gate; a failing command returns to the implementer, and an empty list runs no final gate.",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout_rerun_command": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional command containing {files} used to rerun timeout-only failing test files once after the gate; null derives it for plain `vitest run`, and \"\" disables it.",
+          "default": null
+        },
+        "docs_only_skip": {
+          "type": "boolean",
+          "description": "Skip the full gate suite when only docs (`*.md`, `docs/**`, `CHANGELOG*`, the phase's doc tests) changed since the last green full-suite run, and run just the changed doc tests and the phase's `verify:` commands (true); false always runs the full suite.",
+          "default": true
+        },
+        "precheck_commands": {
+          "type": "array",
+          "description": "Optional fast commands run once per phase after implementation and before code review (supports {changed_tests}, which expands to phase-changed test files plus test files matching a changed source file's basename; empty skips that command). Empty = disabled.",
           "default": [],
           "items": {
             "type": "string"
@@ -1455,6 +1503,7 @@
             "port": "auto",
             "ready_url": "/",
             "warmup_urls": [],
+            "verifier_warmup_urls": [],
             "ready_timeout_ms": 180000,
             "env_file": "",
             "env": {},
@@ -1489,6 +1538,14 @@
             "warmup_urls": {
               "type": "array",
               "description": "Paths requested once after the server is ready (dev servers compile each page on first request, which can take a minute).",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "verifier_warmup_urls": {
+              "type": "array",
+              "description": "Extra paths requested once after warmup_urls so dev servers pre-compile pages opened by verifier browser checks.",
               "default": [],
               "items": {
                 "type": "string"

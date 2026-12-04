@@ -229,15 +229,22 @@ export function runHubsToStop({ before = [], after, relayPid = null, addDirs = [
   return toStop;
 }
 
+// Grace period between SIGTERM and SIGKILL when stopping an orphaned agy hub.
+// Matches autopilot's 5 s relay kill grace (subprocess-relay.mjs /
+// idle-hang-watchdog.mjs) so an in-flight OAuth refresh or state flush can
+// finish cleanly. Clean exits return immediately via the 50 ms poll loop.
+export const AGY_HUB_STOP_GRACE_MS = 5000;
+
 /**
- * Stop run hubs: SIGTERM process group (if pgid === pid) or pid, wait up to 2 s, SIGKILL survivors.
+ * Stop run hubs: SIGTERM process group (if pgid === pid) or pid, wait up to
+ * AGY_HUB_STOP_GRACE_MS (5 s), SIGKILL survivors.
  * Never throws.
  *
  * @param {Array<{pid: number, pgid?: number}>} hubs
  * @param {{killFn?: Function, waitMs?: number, pollIntervalMs?: number, isAliveFn?: Function}} [opts]
  * @returns {number[]} Stopped pids
  */
-export function stopRunHubs(hubs, { killFn = process.kill, waitMs = 2000, pollIntervalMs = 50, isAliveFn } = {}) {
+export function stopRunHubs(hubs, { killFn = process.kill, waitMs = AGY_HUB_STOP_GRACE_MS, pollIntervalMs = 50, isAliveFn } = {}) {
   try {
     if (!Array.isArray(hubs) || hubs.length === 0) return [];
     if (process.platform !== "linux" && killFn === process.kill) return [];

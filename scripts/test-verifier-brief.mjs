@@ -552,18 +552,20 @@ console.log("PASS gate/scratch contract preserved");
     {command: "node scripts/test-b.mjs", ok: false},
   ]});
   assert.ok(typeof redResults === "string" && redResults.length > 0, "red results-array gate must return a non-empty rule");
-  assert.match(redResults, /return FAIL at once/i);
-  assert.match(redResults, /failing files/i);
-  assert.match(redResults, /first failing check/i);
+  assert.match(redResults, /gate failures listed below are already findings/i);
+  assert.match(redResults, /full round-1 verification/i);
+  assert.match(redResults, /independent acceptance gap/i);
   assert.match(redResults, /mapped to tasks where possible/i);
-  assert.match(redResults, /do not investigate the cause/i);
+  assert.match(redResults, /do not debug or investigate the failing tests/i);
   assert.match(redResults, /at most one confirmatory/i);
+  assert.match(redResults, /skip browser checks if the app server is not up/i);
+  assert.doesNotMatch(redResults, /return FAIL at once/i);
   console.log("PASS red-gate rule fires for a red results-array gate");
 }
 {
   const redSingle = formatRedGateVerdictRule({command: "node scripts/test-a.mjs", ok: false});
   assert.ok(typeof redSingle === "string" && redSingle.length > 0, "red single-shape gate must return a non-empty rule");
-  assert.match(redSingle, /return FAIL at once/i);
+  assert.match(redSingle, /gate failures listed below are already findings/i);
   console.log("PASS red-gate rule fires for a red single-shape gate");
 }
 {

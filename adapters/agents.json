@@ -50,12 +50,14 @@
       "variant_flag": null,
       "permission_files": [
         "~/.claude/settings.json",
-        "~/.claude/.credentials.json",
         "~/.claude.json",
         "~/.config/claude/settings.json",
         "~/CLAUDE.md",
         ".claude/settings.json",
         "CLAUDE.md"
+      ],
+      "credential_files": [
+        "~/.claude/.credentials.json"
       ],
       "provider_egress": {
         "default_profile": "anthropic-api",
@@ -121,7 +123,9 @@
       "effort_config_key": "model_reasoning_effort",
       "variant_flag": null,
       "permission_files": [
-        "~/.codex/config.toml",
+        "~/.codex/config.toml"
+      ],
+      "credential_files": [
         "~/.codex/auth.json"
       ],
       "runtime_siblings": [
