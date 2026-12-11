@@ -57,7 +57,7 @@ function runGate({appServer, command = "node -e \"fetch(process.env.APP_BASE_URL
         ready_url: "/ready",
         warmup_urls: ["/warm-a", "/warm-b"],
         ready_timeout_ms: 20000,
-        env: {FIXTURE_REQUEST_LOG: reqLog, FIXTURE_STATE_FILE: stateFile, FIXTURE_DELAY_MS: "700", ...fixtureEnv},
+        env: {FIXTURE_REQUEST_LOG: reqLog, FIXTURE_STATE_FILE: stateFile, FIXTURE_503_REQUESTS: "2", ...fixtureEnv},
         ...appServer,
       },
     },
@@ -185,11 +185,16 @@ console.log("gate: orchestrator SIGTERM stops the server");
     const work = tmp("autopilot-appsrv-sigw-");
     spawnSync("git", ["init", "-q", repo]);
     const stateFile = path.join(work, "state.json");
+    const gateStartedFile = path.join(work, "gate-started");
     const cfgFile = path.join(work, "config.json");
-    fs.writeFileSync(cfgFile, JSON.stringify({gates: {commands: ["sleep 60"], network_isolation: true, app_server: {
-      start_command: `node ${JSON.stringify(FIXTURE)}`, ready_url: "/", ready_timeout_ms: 20000, env: {FIXTURE_STATE_FILE: stateFile},
-    }}}));
-    return {repo, stateFile, cfgFile};
+    fs.writeFileSync(cfgFile, JSON.stringify({gates: {
+      commands: [`node -e 'require("fs").writeFileSync(process.argv[1], "1"); setTimeout(() => {}, 60000)' ${JSON.stringify(gateStartedFile)}`],
+      network_isolation: true,
+      app_server: {
+        start_command: `node ${JSON.stringify(FIXTURE)}`, ready_url: "/", ready_timeout_ms: 20000, env: {FIXTURE_STATE_FILE: stateFile},
+      },
+    }}));
+    return {repo, stateFile, gateStartedFile, cfgFile};
   })();
   const child = spawn(process.execPath, [DRIVER, g.cfgFile], {cwd: g.repo, stdio: "ignore"});
   let st = null;
@@ -197,11 +202,19 @@ console.log("gate: orchestrator SIGTERM stops the server");
     await sleep(200);
     try { st = JSON.parse(fs.readFileSync(g.stateFile, "utf8")); } catch {}
   }
-  await sleep(1500); // let the gate reach "sleep 60"
-  const serverUp = st && alive(st.pid);
+  let gateStarted = false;
+  for (let i = 0; i < 100 && !gateStarted; i++) {
+    if (fs.existsSync(g.gateStartedFile)) { gateStarted = true; break; }
+    await sleep(200);
+  }
+  const serverUp = st && gateStarted && alive(st.pid);
   child.kill("SIGTERM");
   await new Promise((r) => child.on("close", r));
-  await sleep(500);
+  if (st) {
+    for (let i = 0; i < 100 && (alive(st.pid) || !(await isPortFree(Number(st.port)))); i++) {
+      await sleep(50);
+    }
+  }
   check("server was running while the gate command ran", !!serverUp);
   check("server gone after SIGTERM to the orchestrator", st && !alive(st.pid));
   check("port free after SIGTERM", st && await isPortFree(Number(st.port)));

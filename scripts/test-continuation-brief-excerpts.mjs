@@ -31,14 +31,14 @@ const src = fs.readFileSync(new URL("./autopilot.mjs", import.meta.url), "utf8")
 check("wiring: excerpts helper imported from the pure budget module",
   /handoffNoteCitedExcerpts/.test(src) && /from "\.\/per-task-budget\.mjs"/.test(src));
 check("wiring: handoffNoteExcerptsFor helper defined (continuation-only, best-effort)",
-  /function handoffNoteExcerptsFor\(missionName,\s*taskRef\)/.test(src)
-  && /const note=readHandoffNote\(missionName,\s*taskRef\);\s*\n\s*if\(!note\) return ""/.test(src));
+  /function handoffNoteExcerptsFor\(missionName,\s*taskRef,\s*taskIndex\)/.test(src)
+  && /const note=readHandoffNote\(missionName,\s*taskRef,\s*taskIndex\);\s*\n\s*if\(!note\) return ""/.test(src));
 check("wiring: excerpt reads confined to the repo",
   /function handoffNoteExcerptsFor[\s\S]*?abs!==root && !abs\.startsWith\(root\+path\.sep\)/.test(src));
 check("wiring: standalone loop passes excerpts at its per-task prompt build",
-  /handoffNoteExcerpts:handoffNoteExcerptsFor\(mission,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\)\)/.test(src));
+  /handoffNoteExcerpts:handoffNoteExcerptsFor\(mission,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\),taskIndex\)/.test(src));
 check("wiring: speckit loop passes excerpts at its per-task prompt build",
-  /handoffNoteExcerpts:handoffNoteExcerptsFor\(missionIdentity,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\)\)/.test(src));
+  /handoffNoteExcerpts:handoffNoteExcerptsFor\(missionIdentity,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\),taskIndex\)/.test(src));
 
 // ── Functional: ~40-line window, budget, stale-ref skips ──
 const LINES = Array.from({length: 100}, (_, i) => `L${i + 1} content line ${i + 1}`);

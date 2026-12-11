@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
-import {spawnRelayChild} from "./subprocess-relay.mjs";
+import {spawnRelayChild, trimBoundedOutput} from "./subprocess-relay.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let failures = 0;
@@ -93,6 +93,35 @@ setTimeout(() => { process.stdout.write("second\\n"); process.exit(0); }, 400);
     onChunk: () => { throw new Error("boom-chunk"); }
   });
   check("4: a throwing onStart/onChunk does not break the relay", result.status === 0 && result.stdout === "ok", JSON.stringify(result));
+}
+
+// --- 5. Backlog #4: bounded stdout/stderr accumulation caps memory on noisy
+// or looping runs while preserving the trailing lines (e.g. final sentinel).
+{
+  const lines = Array.from({length: 50}, (_, i) => `{"seq":${i},"msg":"line-${i}"}`).join("\n") + "\n";
+  const trimmed = trimBoundedOutput(lines, 120);
+  check("5: trimBoundedOutput caps length to <= maxChars", trimmed.length <= 120, `len=${trimmed.length}`);
+  check("5: trimBoundedOutput preserves the final line", trimmed.trimEnd().endsWith('{"seq":49,"msg":"line-49"}'), trimmed);
+  check("5: trimBoundedOutput aligns retained tail to a newline boundary", trimmed.startsWith('{"seq":'), trimmed);
+
+  const noisyScript = `
+for (let i = 0; i < 40; i++) {
+  process.stdout.write(JSON.stringify({i, pad: "x".repeat(20)}) + "\\n");
+  process.stderr.write("err-" + i + "-" + "y".repeat(20) + "\\n");
+}
+process.stdout.write("AUTOPILOT_REVIEW={\\"decision\\":\\"PASS\\",\\"findings\\":[]}\\n");
+`;
+  const result = await spawnRelayChild({
+    binary: process.execPath,
+    args: ["-e", noisyScript],
+    cwd: here,
+    env: process.env,
+    maxStdoutChars: 200,
+    maxStderrChars: 120,
+  });
+  check("5: spawnRelayChild caps stdout to <= maxStdoutChars", result.stdout.length <= 200, `len=${result.stdout.length}`);
+  check("5: spawnRelayChild caps stderr to <= maxStderrChars", result.stderr.length <= 120, `len=${result.stderr.length}`);
+  check("5: spawnRelayChild retains trailing sentinel after trimming", result.stdout.includes('AUTOPILOT_REVIEW={"decision":"PASS","findings":[]}'), result.stdout);
 }
 
 if (failures) {

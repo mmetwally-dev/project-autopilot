@@ -37,6 +37,22 @@ function isTestFileToken(token) {
   return typeof token === "string" && (token.includes("/") || /\.(?:test|spec)\.[^.\s/]+$/i.test(token));
 }
 
+function parseGateResumeMarker(clean) {
+  if (typeof clean !== "string" || !clean) return null;
+  const reusedMatch = clean.match(/^# Gate resumed: reused (\d+) previously passed test file\(s\)/m);
+  const liveMatch = clean.match(/\[gate\] resumed interrupted gate:[^\n]*?\bskipped\s+(\d+)\/(\d+)\s+passed test file\(s\)/i);
+  if (!liveMatch && !reusedMatch) return null;
+  const resumedSkipped = liveMatch ? Number(liveMatch[1]) : Number(reusedMatch[1]);
+  const resumedTotal = liveMatch ? Number(liveMatch[2]) : null;
+  if (!Number.isFinite(resumedSkipped) || resumedSkipped <= 0) return null;
+  if (resumedTotal !== null && (!Number.isFinite(resumedTotal) || resumedTotal < resumedSkipped)) return null;
+  return {
+    resumedSkipped,
+    resumedTotal,
+    alreadyMerged: Boolean(reusedMatch),
+  };
+}
+
 // Parse live vitest / jest test files progress (backlog #9). Strips ANSI codes
 // and counts top-level file lines only (ignoring deeper-indented per-test lines).
 // Returns null when no file line and no summary is present.
@@ -50,6 +66,7 @@ export function parseVitestGateLog(text) {
   let lastMark = null;
   let lastTests = null;
   const failedFiles = [];
+  const passedFiles = [];
   const seenFiles = new Set();
   let filesSummary = null;
   let testsSummary = null;
@@ -118,6 +135,7 @@ export function parseVitestGateLog(text) {
       if (symbol === "✓" || symbol === "✔") {
         passed++;
         lastMark = "✓";
+        passedFiles.push(file);
       } else if (symbol === "↓") {
         skipped++;
         lastMark = "↓";
@@ -157,6 +175,7 @@ export function parseVitestGateLog(text) {
       if (verdict === "PASS") {
         passed++;
         lastMark = "PASS";
+        passedFiles.push(file);
       } else {
         failed++;
         lastMark = "FAIL";
@@ -173,23 +192,59 @@ export function parseVitestGateLog(text) {
         tests: testsSummary || { passed: 0, failed: 0, skipped: 0, total: 0 },
       }
     : null;
+  const resume = parseGateResumeMarker(clean);
 
-  if (done === 0 && !summary) return null;
+  if (done === 0 && !summary) {
+    if (!resume || resume.resumedTotal == null) return null;
+    return {
+      done: 0,
+      passed: 0,
+      failed: 0,
+      skipped: 0,
+      lastFile: null,
+      lastMark: null,
+      lastTests: null,
+      passedFiles: [],
+      failedFiles: [],
+      failureDetails: [],
+      timeoutFiles: [],
+      summary: null,
+      resumedSkipped: resume.resumedSkipped,
+      resumedTotal: resume.resumedTotal,
+    };
+  }
 
   // Failure detail blocks are authoritative; missing or ambiguous details must
   // never turn a real failure into a retryable timeout.
   const failureDetails = [];
   const detailPattern = /^\s*FAIL\s+(?:\|[^|]+\|\s+)?(\S+)(?:\s+(\S+))?(?:\s+>[^\n]*)?\s*$/gm;
   const matches = [...clean.matchAll(detailPattern)];
-  for (let i = 0; i < matches.length; i++) {
-    const match = matches[i];
-    const block = clean.slice(match.index, matches[i + 1]?.index ?? clean.length);
+  const rawBlocks = matches.map((match, i) => {
+    const start = match.index;
+    const end = matches[i + 1]?.index ?? clean.length;
+    const block = clean.slice(start, end);
+    const body = clean.slice(start + match[0].length, end);
     const file = [match[1], match[2]].find(isTestFileToken) ?? null;
     const errors = [...block.matchAll(/^\s*(?:Error|\w*Error):\s*([^\n]*)/gm)].map(m => m[1]);
+    return { match, block, body, file, errors };
+  });
+  for (let i = 0; i < rawBlocks.length; i++) {
+    const cur = rawBlocks[i];
+    let effectiveErrors = cur.errors;
+    // Vitest stacks multiple `FAIL ...` headers above a single shared error
+    // block when a hook (beforeEach/beforeAll/afterEach) fails multiple tests.
+    if (effectiveErrors.length === 0 && cur.body.trim() === "") {
+      for (let j = i + 1; j < rawBlocks.length; j++) {
+        if (rawBlocks[j].body.trim() !== "") {
+          effectiveErrors = rawBlocks[j].errors;
+          break;
+        }
+      }
+    }
     failureDetails.push({
-      file: file ?? match[1],
-      text: block,
-      timeout: file !== null && errors.length > 0 && errors.every(e => /^(?:Test|Hook) timed out in \d+\s*ms\b/i.test(e)),
+      file: cur.file ?? cur.match[1],
+      text: cur.block,
+      timeout: cur.file !== null && effectiveErrors.length > 0 && effectiveErrors.every(e => /^(?:Test|Hook) timed out in \d+\s*ms\b/i.test(e)),
     });
   }
   const detailsComplete = !!filesSummary && filesSummary.failed === new Set(failureDetails.map(d => d.file)).size &&
@@ -197,7 +252,7 @@ export function parseVitestGateLog(text) {
     !/Unhandled Errors?|Unhandled Rejection|Uncaught Exception/i.test(clean);
   const timeoutFiles = detailsComplete ? [...new Set(failureDetails.map(d => d.file))].filter(file => failureDetails.filter(d => d.file === file).every(d => d.timeout)) : [];
 
-  return {
+  const out = {
     done,
     passed,
     failed,
@@ -205,11 +260,28 @@ export function parseVitestGateLog(text) {
     lastFile,
     lastMark,
     lastTests,
+    passedFiles,
     failedFiles,
     failureDetails,
     timeoutFiles,
     summary,
   };
+  if (resume) {
+    out.resumedSkipped = resume.resumedSkipped;
+    if (resume.resumedTotal != null) out.resumedTotal = resume.resumedTotal;
+    if (out.summary?.files && !resume.alreadyMerged && (resume.resumedTotal == null || out.summary.files.total < resume.resumedTotal)) {
+      const f = out.summary.files;
+      out.summary = {
+        ...out.summary,
+        files: {
+          ...f,
+          passed: (Number(f.passed) || 0) + resume.resumedSkipped,
+          total: (Number(f.total) || 0) + resume.resumedSkipped,
+        },
+      };
+    }
+  }
+  return out;
 }
 
 // Normalize a parsed vitest/jest summary or test-all progress into a counts
@@ -242,5 +314,200 @@ export function parseGateCountsFromLog(text) {
     };
   }
   return null;
+}
+
+function normalizeParsedPath(value) {
+  let text = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+  if (!text) return "";
+  text = text.replace(/\\/g, "/");
+  text = text.replace(/:\d+(:\d+)?$/, "");
+  text = text.replace(/^\.\/+/, "").replace(/^\/+/, "");
+  return text;
+}
+
+function normalizeParsedTitle(value) {
+  let text = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+  if (!text) return "";
+  text = text.replace(/\s+\(\d+(?:\.\d+)?\s*m?s\)\s*$/i, "").replace(/\s+\d+(?:\.\d+)?\s*m?s\s*$/i, "").trim();
+  return text;
+}
+
+// Parse failing (file, full test title) pairs from Vitest, Jest, or node:test output.
+// Returns Array<{ file: string, title: string }>. Never fabricates titles: if a
+// file's output has no parseable test titles, it is omitted so callers fail closed.
+export function parseFailingTestTitles(logText, { defaultFile = null } = {}) {
+  const clean = stripAnsi(logText);
+  const fallbackFile = defaultFile ? normalizeParsedPath(defaultFile) : "";
+  const authoritative = [];
+  const secondary = [];
+  const seenAuth = new Set();
+  const seenSec = new Set();
+  const authFiles = new Set();
+
+  const addAuth = (rawFile, rawTitle) => {
+    const file = normalizeParsedPath(rawFile) || fallbackFile;
+    const title = normalizeParsedTitle(rawTitle);
+    if (!file || !title) return;
+    const key = `${file}\0${title}`;
+    if (seenAuth.has(key)) return;
+    seenAuth.add(key);
+    authFiles.add(file);
+    authoritative.push({ file, title });
+  };
+
+  const addSec = (rawFile, rawTitle) => {
+    const file = normalizeParsedPath(rawFile) || fallbackFile;
+    const title = normalizeParsedTitle(rawTitle);
+    if (!file || !title) return;
+    const key = `${file}\0${title}`;
+    if (seenSec.has(key)) return;
+    seenSec.add(key);
+    secondary.push({ file, title });
+  };
+
+  let currentFile = fallbackFile;
+
+  for (const raw of clean.split(/\r?\n/)) {
+    if (!raw.trim()) continue;
+
+    // 1. Vitest authoritative detail line: ` FAIL  [|project|] [project] <file> > <suite > test>`
+    const vitestDetail = raw.match(/^\s*FAIL\s+(?:\|[^|]+\|\s+)?(\S+)(?:\s+(\S+))?\s+>\s+(.+?)\s*$/);
+    if (vitestDetail) {
+      const fileTok = isTestFileToken(vitestDetail[1])
+        ? vitestDetail[1]
+        : (vitestDetail[2] && isTestFileToken(vitestDetail[2]) ? vitestDetail[2] : vitestDetail[1]);
+      addAuth(fileTok, vitestDetail[3]);
+      currentFile = normalizeParsedPath(fileTok) || currentFile;
+      continue;
+    }
+
+    // 2. Vitest top-level file header: ` ❯ [|proj|] <file> (N tests ...)`
+    const vitestHeader = raw.match(/^[ ]?([✓✔×✕✗❯↓])\s+(?:\|([^|]+)\|\s+|(\S+)\s+)?(\S+)\s+\(\d+\s+test/i);
+    if (vitestHeader) {
+      currentFile = normalizeParsedPath(vitestHeader[4]) || currentFile;
+      continue;
+    }
+
+    // 3. Jest top-level file header: `FAIL <file>` (no ` > `)
+    if (!raw.includes(" > ")) {
+      const jestFile = raw.match(/^[ ]?FAIL\s+(?:\|[^|]+\|\s+)?(\S+)(.*)$/);
+      if (jestFile) {
+        let f = jestFile[1];
+        if (!isTestFileToken(f)) {
+          const next = (jestFile[2] || "").match(/^\s+(\S+)/);
+          if (next && isTestFileToken(next[1])) f = next[1];
+        }
+        if (isTestFileToken(f)) {
+          currentFile = normalizeParsedPath(f) || currentFile;
+          continue;
+        }
+      }
+    }
+
+    // 4. Jest authoritative bullet: `  ● Suite › test name`
+    const jestBullet = raw.match(/^\s*●\s+(.+?)\s*$/);
+    if (jestBullet) {
+      const title = jestBullet[1].trim();
+      if (!/^(?:Test suite failed to run|Console)$/i.test(title)) {
+        addAuth(currentFile, title);
+      }
+      continue;
+    }
+
+    // 5. node:test TAP: `not ok 1 - test name`
+    const tapFail = raw.match(/^\s*not ok\s+\d+\s*-\s*(.+?)\s*$/i);
+    if (tapFail) {
+      addAuth(currentFile, tapFail[1]);
+      continue;
+    }
+
+    // 6. node:test spec reporter: `✖ test name (1.2ms)` (skip `✖ failing tests:` summary)
+    const nodeSpecFail = raw.match(/^\s*✖\s+(.+?)\s*$/);
+    if (nodeSpecFail) {
+      const title = nodeSpecFail[1].trim();
+      if (!/^failing tests:?$/i.test(title)) {
+        addAuth(currentFile, title);
+      }
+      continue;
+    }
+
+    // 7. Indented Vitest/Jest per-test failure line: `   × suite > test name 5ms`
+    const indentedFail = raw.match(/^(?:[ ]{2,}|\t)[×✕✗]\s+(.+?)\s*$/);
+    if (indentedFail) {
+      addSec(currentFile, indentedFail[1]);
+    }
+  }
+
+  // Merge: authoritative wins for any file that has authoritative entries;
+  // secondary covers files that only printed indented × lines.
+  const out = [...authoritative];
+  for (const item of secondary) {
+    if (!authFiles.has(item.file)) out.push(item);
+  }
+  return out;
+}
+
+// Parse the first error line under each Vitest `FAIL <file> > <title>` block.
+// Returns a Map keyed by `${normalizedFile}\0${normalizedTitle}` -> first error line.
+// Stacked `FAIL` headers above a shared hook error inherit that shared error line.
+// Titles without an explicit error line in their block are omitted.
+export function parseFailingTestErrors(logText) {
+  const clean = stripAnsi(logText);
+  const out = new Map();
+  const detailPattern = /^\s*FAIL\s+(?:\|[^|]+\|\s+)?(\S+)(?:\s+(\S+))?(?:\s+>\s+(.+?))?\s*$/gm;
+  const matches = [...clean.matchAll(detailPattern)];
+  const rawBlocks = matches.map((match, i) => {
+    const start = match.index;
+    const end = matches[i + 1]?.index ?? clean.length;
+    const body = clean.slice(start + match[0].length, end);
+    const fileTok = isTestFileToken(match[1])
+      ? match[1]
+      : (match[2] && isTestFileToken(match[2]) ? match[2] : match[1]);
+    const file = normalizeParsedPath(fileTok);
+    const title = match[3] ? normalizeParsedTitle(match[3]) : "";
+    const errMatch = body.match(/^\s*((?:Error|\w*Error):\s*[^\n]*)/m);
+    const firstError = errMatch ? errMatch[1].trim() : "";
+    return { file, title, body, firstError };
+  });
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    const cur = rawBlocks[i];
+    if (!cur.file || !cur.title) continue;
+    let firstError = cur.firstError;
+    if (!firstError && cur.body.trim() === "") {
+      for (let j = i + 1; j < rawBlocks.length; j += 1) {
+        if (rawBlocks[j].body.trim() !== "") {
+          firstError = rawBlocks[j].firstError;
+          break;
+        }
+      }
+    }
+    if (firstError) {
+      const key = `${cur.file}\0${cur.title}`;
+      if (!out.has(key)) out.set(key, firstError);
+    }
+  }
+  return out;
+}
+
+// Parse passing test file paths from a gate log (Vitest, Jest, or test-all PASS lines).
+export function parsePassingTestFiles(logText) {
+  const out = [];
+  const seen = new Set();
+  const add = (raw) => {
+    const norm = normalizeParsedPath(raw);
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    out.push(norm);
+  };
+  const vitest = parseVitestGateLog(logText);
+  if (vitest && Array.isArray(vitest.passedFiles)) {
+    for (const f of vitest.passedFiles) add(f);
+  }
+  const clean = stripAnsi(logText);
+  for (const raw of clean.split(/\r?\n/)) {
+    const m = raw.match(/^\s*PASS\s+(?:\[\d+\/\d+\]\s+)?(\S+)/);
+    if (m && isTestFileToken(m[1])) add(m[1]);
+  }
+  return out;
 }
 

@@ -1,0 +1,26 @@
+ [32m✓[39m [30m[43m sequential [49m[39m tests/docs/operations-docs.test.ts [2m([22m4 tests[2m)[22m[33m 412[2mms[22m[39m
+     [32m✓[39m documents required environment variables [2m 102ms[22m
+     [32m✓[39m links runbook sections cleanly [2m 88ms[22m
+ [32m✓[39m [30m[43m sequential [49m[39m tests/unit/users.isolation-matrix.test.ts [2m([22m6 tests[2m)[22m[33m 520[2mms[22m[39m
+ [32m✓[39m [30m[43m sequential [49m[39m tests/unit/users.migration-forward.test.ts [2m([22m3 tests[2m)[22m[33m 310[2mms[22m[39m
+ [32m✓[39m [30m[43m sequential [49m[39m packages/db/src/activity-migration.sql.test.ts [2m([22m5 tests[2m)[22m[33m 245[2mms[22m[39m
+ [32m✓[39m [30m[43m sequential [49m[39m packages/db/src/pglite-harness.test.ts [2m([22m2 tests[2m)[22m[33m 189[2mms[22m[39m
+ [32m✓[39m [30m[43m sequential [49m[39m apps/web/src/app/[locale]/(app)/settings/[tab]/page.test.tsx [2m([22m4 tests[2m)[22m[33m 612[2mms[22m[39m
+ [32m✓[39m [30m[43m jsdom [49m[39m tests/unit/admin-dialog-layout.test.tsx [2m([22m5 tests[2m)[22m[33m 740[2mms[22m[39m
+     [32m✓[39m renders dialog header and action buttons [2m 140ms[22m
+     [32m✓[39m disables submit while saving [2m 110ms[22m
+ [32m✓[39m [30m[43m jsdom [49m[39m tests/unit/access.use-can-write.test.tsx [2m([22m3 tests[2m)[22m[33m 290[2mms[22m[39m
+ [32m✓[39m [30m[43m jsdom [49m[39m apps/web/src/app/[locale]/(app)/dashboard/components/AddItemDialog.test.tsx [2m([22m8 tests[2m)[22m[33m 915[2mms[22m[39m
+     [32m✓[39m validates required fields before submit [2m 205ms[22m
+ [32m✓[39m [30m[43m jsdom [49m[39m apps/web/src/app/[locale]/(app)/reports/_components/SummaryReportView.test.tsx [2m([22m4 tests[2m)[22m[33m 480[2mms[22m[39m
+ [32m✓[39m [30m[43m jsdom [49m[39m apps/web/src/app/[locale]/(admin)/admin/orgs/[id]/page.test.tsx [2m([22m6 tests[2m)[22m[33m 830[2mms[22m[39m
+ [32m✓[39m [30m[43m jsdom [49m[39m apps/web/src/components/admin/orgs/OrgUsersTab.permissions.test.tsx [2m([22m9 tests[2m)[22m[33m 1120[2mms[22m[39m
+ [31m❯[39m [30m[43m node [49m[39m tests/unit/auth-server.access.test.ts [2m([22m[2m12 tests[22m[2m | [22m[31m2 failed[39m[2m)[22m[33m 362[2mms[22m[39m
+     [31m×[39m rejects expired session token [2m 45ms[22m
+     [31m×[39m refreshes rotated claim [2m 38ms[22m
+ [32m✓[39m [30m[43m node [49m[39m tests/unit/rate-limit.test.ts [2m([22m7 tests[2m)[22m[33m 145[2mms[22m[39m
+ [31m❯[39m [30m[43m node [49m[39m apps/web/src/app/api/v1/items/[id]/route.test.ts [2m([22m[2m5 tests[22m[2m | [22m[31m1 failed[39m[2m)[22m[33m 275[2mms[22m[39m
+     [31m×[39m returns 404 for missing item [2m 31ms[22m
+ [32m✓[39m [30m[43m node [49m[39m apps/web/src/app/api/v1/users/[userId]/route.test.ts [2m([22m5 tests[2m)[22m[33m 210[2mms[22m[39m
+ [32m✓[39m [30m[43m node [49m[39m apps/web/src/components/items/ItemAttachmentsList.test.tsx [2m([22m4 tests[2m)[22m[33m 195[2mms[22m[39m
+     [32m✓[39m renders attachment metadata [2m 52ms[22m

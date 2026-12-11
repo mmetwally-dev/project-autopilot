@@ -14,11 +14,13 @@ export function timeoutRerunTemplate(command, configured) {
   return `${command.trim()} {files}`;
 }
 
+export const SAFE_FILE_PATH_RE = /^(?!-)[A-Za-z0-9_./@+\[\]() -]+$/;
+
 export function timeoutRerunPlan(command, configured, text) {
   const template = timeoutRerunTemplate(command, configured);
   const parsed = parseVitestGateLog(text);
   if (!template || !template.includes("{files}") || !parsed?.timeoutFiles?.length) return null;
-  const files = parsed.timeoutFiles.filter(file => /^[A-Za-z0-9_./@+ -]+$/.test(file));
+  const files = parsed.timeoutFiles.filter(file => SAFE_FILE_PATH_RE.test(file));
   if (!files.length) return null;
   return {parsed, files, commandFor(file) {
     // A leading dash could otherwise be interpreted as a runner option.

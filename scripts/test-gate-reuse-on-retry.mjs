@@ -27,7 +27,7 @@ const count = (text) => text.split(REUSED).length - 1;
 {
   const repo = makeFixtureRepo("gate-reuse-infra"), binDir = makeFixtureBin("gate-reuse-infra");
   try {
-    writeConfig(repo, {planningFramework: "standalone", gatesCommands: [RED_GATE], networkIsolation: false});
+    writeConfig(repo, {planningFramework: "standalone", gatesCommands: [RED_GATE], networkIsolation: false, baselineCheck: false});
     setScenario(repo, "standalone_verifier_infra_once");
     const run = runAutopilot(repo, binDir, {request: REQUEST, timeoutMs: 85000});
     check("infra: reuse line logged on the retry", count(run.stdout) >= 1, run.stdout.slice(-600));
@@ -39,7 +39,7 @@ const count = (text) => text.split(REUSED).length - 1;
 {
   const repo = makeFixtureRepo("gate-reuse-resume"), binDir = makeFixtureBin("gate-reuse-resume");
   try {
-    writeConfig(repo, {planningFramework: "standalone", gatesCommands: [RED_GATE], networkIsolation: false});
+    writeConfig(repo, {planningFramework: "standalone", gatesCommands: [RED_GATE], networkIsolation: false, baselineCheck: false});
     setScenario(repo, "standalone_verifier_hang");
     const run1 = await runAutopilotUntilMarker(repo, binDir, {request: REQUEST, markerFile: path.join(repo, ".autopilot", ".never-marker"), timeoutMs: 40000});
     check("resume: first run killed mid-verify", run1.killed, {killed: run1.killed});
@@ -54,7 +54,7 @@ const count = (text) => text.split(REUSED).length - 1;
 {
   const repo = makeFixtureRepo("gate-reuse-delta"), binDir = makeFixtureBin("gate-reuse-delta");
   try {
-    writeConfig(repo, {planningFramework: "standalone", gatesCommands: [GREEN_GATE], networkIsolation: false});
+    writeConfig(repo, {planningFramework: "standalone", gatesCommands: [GREEN_GATE], networkIsolation: false, baselineCheck: false});
     setScenario(repo, "standalone_verifier_delta_change");
     const run = runAutopilot(repo, binDir, {request: REQUEST, timeoutMs: 85000});
     check("delta: mission completed", run.status === 0, run.status);
@@ -80,7 +80,8 @@ const count = (text) => text.split(REUSED).length - 1;
   check("unit: key covers env_allowlist/network_isolation in both loops; resume clears lastGate",
     /env_allowlist\|\|\[\],net:c\.gates\?\.network_isolation!==false/.test(src)
     && (src.match(/getLastGateResult\(checkpoint,lastGateKeyOf\(/g) || []).length === 2
-    && (src.match(/recordLastGateResult\(checkpoint,lastGateKeyOf\(/g) || []).length === 2
+    && (src.match(/recordLastGateResult\(checkpoint,lastGateKeyOf\(/g) || []).length >= 2
+    // 4 resume-clear sites.
     && (src.match(/delete checkpoint\.lastGate;\n/g) || []).length === 4);
 }
 

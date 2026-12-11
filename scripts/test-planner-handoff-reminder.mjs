@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
+import {REVIEW_HANDOFF_NOTE_LINES} from "./per-task-budget.mjs";
 
 let ok = 0;
 let failed = 0;
@@ -38,10 +39,13 @@ const reviewerMarker = "scratchHandoffNotePath(SCRATCH_HANDOFF_NOTE_DEFAULT_DIR,
 const revAt = src.indexOf(reviewerMarker);
 const revSlice = revAt >= 0 ? src.slice(revAt - 200, revAt + 1200) : "";
 check("reviewer: reminder pins the overwrite discipline", revSlice.includes("OVERWRITE it (never append)"), revSlice.slice(0, 200));
-check("reviewer: reminder names file:line", revSlice.includes("file:line"), revSlice.slice(0, 200));
-check("reviewer: reminder tracks Dead ends", revSlice.includes("Dead ends"), revSlice.slice(0, 200));
+const revLinesText = REVIEW_HANDOFF_NOTE_LINES.join(" ");
+const revUsesSharedLines = revSlice.includes("REVIEW_HANDOFF_NOTE_LINES");
+check("reviewer: reminder uses REVIEW_HANDOFF_NOTE_LINES", revUsesSharedLines, revSlice.slice(0, 300));
+check("reviewer: reminder names file:line", revUsesSharedLines && revLinesText.includes("file:line"), revLinesText);
+check("reviewer: reminder tracks Dead ends", revUsesSharedLines && revLinesText.includes("Dead ends"), revLinesText);
 check("reviewer: reminder lists Checked and clear / Findings (final) / Remaining / Dead ends sections",
-  revSlice.includes("1. Checked and clear") && revSlice.includes("2. Findings (final)") && revSlice.includes("3. Remaining") && revSlice.includes("4. Dead ends"), revSlice.slice(0, 300));
+  revUsesSharedLines && revLinesText.includes("1. Checked and clear") && revLinesText.includes("2. Findings (final)") && revLinesText.includes("3. Remaining") && revLinesText.includes("4. Dead ends"), revLinesText);
 
 console.log(`\n${ok} passed, ${failed} failed`);
 if (failed) process.exit(1);

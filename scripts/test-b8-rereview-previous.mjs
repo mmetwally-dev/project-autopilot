@@ -303,8 +303,17 @@ await test("both standalone and SpecKit loops wire enforceRereviewPreviousOnPass
     assert.ok(windowBefore.includes('noteEscalationTrigger(s,c,"implementer",scopeKey,"code_reviewer",prevCheck.previous)'), `${label}: must note escalation trigger`);
   }
 
-  // review() passes hasFeedback to codeReviewerRoundLines
-  assert.match(src, /codeReviewerRoundLines\(s,roundKey,\{hasFeedback:Boolean\(feedback&&String\(feedback\)\.trim\(\)\)\}\)/);
+  // review() delegates prompt assembly to composeCodeReviewPrompt with roundKey and feedback,
+  // and composeCodeReviewPrompt passes hasFeedback (derived from pruned feedback) to codeReviewerRoundLines
+  const reviewFnIdx = src.indexOf("function review(");
+  assert.ok(reviewFnIdx > 0, "missing function review(");
+  const reviewFnSlice = src.slice(reviewFnIdx, reviewFnIdx + 400);
+  assert.match(reviewFnSlice, /composeCodeReviewPrompt\(\{[^}]*\bfeedback\b[^}]*\broundKey\b[^}]*\}\)/);
+  const roundsSrc = fs.readFileSync(path.join(here, "code-review-rounds.mjs"), "utf8");
+  const composeIdx = roundsSrc.indexOf("export function composeCodeReviewPrompt(");
+  assert.ok(composeIdx > 0, "missing export function composeCodeReviewPrompt(");
+  const composeSlice = roundsSrc.slice(composeIdx, composeIdx + 900);
+  assert.match(composeSlice, /codeReviewerRoundLines\(\s*state\s*,\s*roundKey\s*,\s*\{\s*hasFeedback:\s*Boolean\(prunedFeedback\s*&&\s*prunedFeedback\.trim\(\)\)\s*\}\s*\)/);
 
   // saveReviewFeedback + loadReviewFeedback roundtrip preserves findings for both loops
   const s = {};

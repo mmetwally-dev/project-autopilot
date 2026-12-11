@@ -97,7 +97,7 @@ import {
   removeFallbackAt,
   reviewerIndependenceWarning
 } from "./role-fallback-edit.mjs";
-import { normalizeEscalationModel, ESCALATION_ROLES } from "./escalation-model.mjs";
+import { isEmptyEscalationModel, normalizeEscalationModel, ESCALATION_ROLES } from "./escalation-model.mjs";
 import { networkIsolationPrefix } from "./shell-guard.mjs";
 import { installAgentCommands } from "./agent-command-registry.mjs";
 import { fileURLToPath } from "node:url";
@@ -1069,7 +1069,7 @@ function printCurrentSummary(current) {
     (Array.isArray(r.fallbacks) ? r.fallbacks : []).forEach((fb, i) => {
       console.log(`    fallback ${i + 1}: ${describe(fb || {}, true)}`);
     });
-    if (r.escalation_model) {
+    if (r.escalation_model && !isEmptyEscalationModel(r.escalation_model)) {
       console.log(`    escalation (one round when stuck): ${describe(r.escalation_model, true)}`);
     }
   });
@@ -1087,6 +1087,29 @@ function printCurrentSummary(current) {
       `✓ runtime: ${current.execution.runtime_mode}` +
       `${current.execution.wsl_distro ? ` via distro '${current.execution.wsl_distro}'` : ""}`
     );
+  }
+
+  const baselineCheckEnabled = current.gates?.baseline_check !== false && current.tests?.baseline_check !== false;
+  if (!baselineCheckEnabled) {
+    console.log("✓ baseline check: off (tests.baseline_check=false)");
+  }
+  const baselineExtra = Array.isArray(current.gates?.baseline_extra_commands)
+    ? current.gates.baseline_extra_commands
+    : (Array.isArray(current.tests?.baseline_extra_commands) ? current.tests.baseline_extra_commands : []);
+  if (baselineExtra.length) {
+    console.log(`✓ baseline extra commands: ${baselineExtra.join(", ")}`);
+  }
+  const baselineSkip = Array.isArray(current.gates?.baseline_skip)
+    ? current.gates.baseline_skip
+    : (Array.isArray(current.tests?.baseline_skip) ? current.tests.baseline_skip : []);
+  if (baselineSkip.length) {
+    console.log(`✓ baseline skip: ${baselineSkip.join(", ")}`);
+  }
+  const retryGate = current.gates?.retry_gate ?? current.tests?.retry_gate ?? "full";
+  console.log(`✓ retry gate: ${retryGate}`);
+  const retryTestCmd = current.gates?.retry_test_command ?? current.tests?.retry_test_command ?? null;
+  if (retryTestCmd) {
+    console.log(`✓ retry test command: ${retryTestCmd}`);
   }
 
   // Print-only: displays install commands, must never execute the command it displays.
@@ -1512,6 +1535,13 @@ if (isMainModule) {
     let roles = {
       ...(current?.roles || {})
     };
+    for (const r of Object.keys(roles)) {
+      if (roles[r] && isEmptyEscalationModel(roles[r].escalation_model)) {
+        const copy = { ...roles[r] };
+        delete copy.escalation_model;
+        roles[r] = copy;
+      }
+    }
 
     const roleLabels = {
       planner: "Planner",

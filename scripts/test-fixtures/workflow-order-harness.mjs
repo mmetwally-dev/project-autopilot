@@ -401,7 +401,7 @@ export function makeFixtureBin(prefix) {
 // shrink a budget to 1 so a deliberately-always-failing scenario escalates
 // after a single attempt instead of the default 5 — see
 // test-task14-speckit-task-marking.mjs).
-export function writeConfig(repo, {planningFramework, gatesCommands = [], maxPlanRevisions = 3, gsdOverrides = {}, failureBudgets = {}, networkIsolation = true} = {}) {
+export function writeConfig(repo, {planningFramework, gatesCommands = [], maxPlanRevisions = 3, gsdOverrides = {}, failureBudgets = {}, networkIsolation = true, baselineCheck} = {}) {
   const config = {
     schema_version: "3.0",
     project: {repo: ".", planning_framework: planningFramework, state_file: ".autopilot/state.json", runs_dir: ".autopilot/runs"},
@@ -414,7 +414,7 @@ export function writeConfig(repo, {planningFramework, gatesCommands = [], maxPla
       standaloneSpec: false,
       relaySafety: {block_git_commit_push: true, verify_read_only_by_snapshot: true, capture_touched_files: true, persist_role_sessions: true}
     },
-    gates: {commands: gatesCommands, env_allowlist: [], require_reviewer: true, network_isolation: networkIsolation},
+    gates: {commands: gatesCommands, env_allowlist: [], require_reviewer: true, network_isolation: networkIsolation, ...(typeof baselineCheck === "boolean" ? {baseline_check: baselineCheck} : {})},
     policy: {
       max_plan_revisions: maxPlanRevisions, retry_delay_ms: 0, checkpoint_after_task: true, checkpoint_after_phase: true,
       require_human_commit: true, fail_closed_on_relay_violation: true,

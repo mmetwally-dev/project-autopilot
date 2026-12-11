@@ -25,7 +25,7 @@
 // dropped silently: it is simply absent from every per-task prompt and present
 // in the whole-phase pass, which alone receives the complete delta.
 import {validateRoleProgress} from "./phase-stage-checkpoint.mjs";
-import {HANDOFF_MAX_CHARS_DEFAULT, HANDOFF_NOTE_MAX_CHARS_DEFAULT, handoffNoteRelPath, handoffBudgetReminder, SCRATCH_HANDOFF_NOTE_DEFAULT_DIR, scratchHandoffNotePath} from "./per-task-budget.mjs";
+import {HANDOFF_MAX_CHARS_DEFAULT, HANDOFF_NOTE_MAX_CHARS_DEFAULT, handoffNoteRelPath, handoffBudgetReminder, SCRATCH_HANDOFF_NOTE_DEFAULT_DIR, scratchHandoffNotePath, REVIEW_HANDOFF_NOTE_LINES} from "./per-task-budget.mjs";
 import {agyPathInstruction} from "./agy-events.mjs";
 import {taskLabel, FINDING_TASKS_STATE_KEY} from "./finding-task-locality.mjs";
 
@@ -114,7 +114,7 @@ function normalizeRelPath(value) {
 //      so it stays distinct from a T1 fallback too).
 // Total: returns null rather than throwing, so observability can never break
 // a run.
-const OWNED_ID_PATTERN = /^T(\d+(?:\.\d+)*(?:[a-z])?)\b/i;
+const OWNED_ID_PATTERN = /^T(\d+(?:\.\d+)*(?:[a-z]\d*)?)\b/i;
 const PLAN_NUMBER_PATTERN = /^\*{0,2}(\d+\.\d+)\b/;
 function firstContentLine(task) {
   const text = String(task?.text ?? task?.title ?? "")
@@ -158,9 +158,9 @@ function refsAdjacent(a, b) {
 }
 
 function refKind(ref) {
-  if (/^T\d+\.\d+(?:[a-z])?$/i.test(ref)) return "plan";
-  if (/^T0\d+(?:[a-z])?$/i.test(ref)) return "owned";
-  if (/^T[1-9]\d*(?:[a-z])?$/i.test(ref)) return "pos";
+  if (/^T\d+(?:\.\d+)+(?:[a-z]\d*)?$/i.test(ref)) return "plan";
+  if (/^T0\d+(?:[a-z]\d*)?$/i.test(ref)) return "owned";
+  if (/^T[1-9]\d*(?:[a-z]\d*)?$/i.test(ref)) return "pos";
   return null;
 }
 
@@ -342,7 +342,7 @@ function renderFacts(role, progress, completedTaskIds) {
 export function readOnlyHandoffNoteReminder({mission, ref, noteLimit}) {
   const scratchPath = scratchHandoffNotePath(SCRATCH_HANDOFF_NOTE_DEFAULT_DIR, ref);
   const repoPath = handoffNoteRelPath(mission, ref);
-  return `\n## ${SECTION.milestoneNote}\nAt each milestone — after every important finding and after the task verify — OVERWRITE your hand-off note at ${scratchPath} (never append), max ${noteLimit} characters:\n1. Checked and clear — file:line ranges + topics reviewed and found OK.\n2. Findings (final) — each BLOCKING/minor finding with file:line evidence.\n3. Remaining — concrete files/sections still to review.\n4. Dead ends — what you tried that did not work, and why.\nThe repo note at ${repoPath} is read-only for this role: do not write it. If your session is stopped, the next session starts from the scratch note.`;
+  return `\n## ${SECTION.milestoneNote}\nAt each milestone — after every important finding and after the task verify — OVERWRITE your hand-off note at ${scratchPath} (never append), max ${noteLimit} characters:\n${REVIEW_HANDOFF_NOTE_LINES.join("\n")}\nThe repo note at ${repoPath} is read-only for this role: do not write it. If your session is stopped, the next session starts from the scratch note.`;
 }
 
 export const IMPLEMENTER_NO_FULL_SUITE_LINE = "Never run the full test suite or the configured gate commands (the orchestrator runs them after code review); run only this task's verify and file-scoped tests.";
@@ -427,7 +427,7 @@ export function buildTaskPrompt(opts = {}) {
     const verify = task?.verify ? `\nVerify: ${String(task.verify)}` : "";
     parts.push(`\n## ${SECTION.currentTask}\nTask ID: ${currentTaskId}${fileLine}\nTitle: ${taskTitle(task)}\n\n${String(task?.text ?? "").trim()}${accept}${verify}${role === "implementer" ? `\n\n${IMPLEMENTER_NO_FULL_SUITE_LINE}` : ""}`);
   } else {
-    parts.push(`\n## ${SECTION.currentTask}\nWhole-phase pass over: ${taskIds.join(", ")}`);
+    parts.push(`\n## ${SECTION.currentTask}\nWhole-phase pass over: ${taskIds.join(", ")}${role === "implementer" ? `\n\n${IMPLEMENTER_NO_FULL_SUITE_LINE}` : ""}`);
   }
 
   // Mission 049 Phase 1 task 1.3: milestone note-keeping reminder adjacent

@@ -33,6 +33,7 @@ import {
   feedbackText,
 } from "./review-feedback.mjs";
 import {buildStandaloneHandoff} from "./standalone-handoff.mjs";
+import {allPhaseTaskRef} from "./role-progress-prompt.mjs";
 import {phaseTaskDigest, CHECKPOINT_STATE_KEY} from "./phase-stage-checkpoint.mjs";
 import {stableTaskIds} from "./role-progress-ids.mjs";
 import {resolveStandaloneMission} from "./mission-naming.mjs";
@@ -1101,15 +1102,19 @@ const FACTS = {
     check("contract: both loops append the rendered section to the brief",
       count(standaloneHalf, APPEND_CALL) === 1 && count(twinHalf, APPEND_CALL) === 1);
     // `fixPassBriefExcerpts` takes ONE argument list here, with no nested
-    // parens, so a simple match extracts it. It must keep naming exactly
-    // own+phaseWide+unlinked — never `grouped.handled`.
+    // parens, so a simple match extracts it. The two fix-brief loops must keep
+    // naming exactly own+phaseWide+unlinked, and `buildUnlinkedReviewFailurePromptAppendix`
+    // adds the single unlinkedFindings call — never `grouped.handled`.
     const excerptCalls = [...source.matchAll(/fixPassBriefExcerpts\(([^)]*)\)/g)].map(m => m[1]);
+    const loopExcerptCalls = excerptCalls.filter(arg => arg === "[...grouped.own,...grouped.phaseWide,...grouped.unlinked],fixPassBriefReadFile");
+    const unlinkedExcerptCalls = excerptCalls.filter(arg => arg === "unlinkedFindings,fixPassBriefReadFile");
     check("contract: both loops feed the excerpt block the same groups",
-      excerptCalls.length === 2 &&
-      excerptCalls.every(arg => arg === "[...grouped.own,...grouped.phaseWide,...grouped.unlinked],fixPassBriefReadFile"),
+      excerptCalls.length === 3 &&
+      loopExcerptCalls.length === 2 &&
+      unlinkedExcerptCalls.length === 1,
       excerptCalls);
     check("contract: no excerpt ever comes from a handled finding",
-      excerptCalls.length === 2 && excerptCalls.every(arg => !arg.includes("handled")),
+      excerptCalls.length === 3 && excerptCalls.every(arg => !arg.includes("handled")),
       excerptCalls);
   }
 }
@@ -1953,8 +1958,9 @@ const CARRY_CASES = [
   // First code review FAILs tagged ["T2"]: the retry launches ONLY T2;
   // T1 and T3 are committed as carried with their original facts.
   {scenario: "carry_forward_tagged", affectedIndexes: [1], allMapped: true, recordCarryIndexes: [0, 2], carryIndexes: [0, 2], retryIndexes: [1], totalLaunches: 4, hangRole: "review"},
-  // First code review FAILs with a plain-string finding: all 3 re-launched.
-  {scenario: "carry_forward_untagged", affectedIndexes: [], allMapped: false, recordCarryIndexes: [], carryIndexes: [], retryIndexes: [0, 1, 2], totalLaunches: 6, hangRole: "review"},
+  // First code review FAILs with a plain-string finding: single whole-phase
+  // implementer retry pass (3 first-pass + 1 whole-phase retry = 4 launches).
+  {scenario: "carry_forward_untagged", affectedIndexes: [], allMapped: false, recordCarryIndexes: [], carryIndexes: [], retryIndexes: [], wholePhaseRetry: true, totalLaunches: 4, hangRole: "review"},
   // FAIL tagged ["T1"], and T1's retry rewrites T3's file: T1 re-launched,
   // T2 carried, T3 re-launched via the overlap rule. The RECORD still holds
   // every unflagged task (T2 and T3) — the overlap rule only bites at
@@ -2137,9 +2143,23 @@ async function runCarryCase(label, framework, def) {
     check(`${tag}: implementer launch count is exact, not a lower bound`,
       launchCount === def.totalLaunches, launchCount);
     const launched = implementerLaunchedIds(repo);
-    const expectedLaunched = [...ids, ...def.retryIndexes.map((i) => ids[i])];
-    check(`${tag}: first pass runs T1→T2→T3, the retry runs exactly the expected subset`,
-      JSON.stringify(launched) === JSON.stringify(expectedLaunched), launched);
+    if (def.wholePhaseRetry) {
+      const implEvents = readObservedEvents(repo).filter((e) => e.role === "implementer");
+      const lastResult = implEvents.length ? JSON.parse(fs.readFileSync(implEvents[implEvents.length - 1].file, "utf8")) : null;
+      const tasks = framework === "speckit"
+        ? speckit.phases(repo, SPECKIT_TASK_CANDIDATES)[0]?.tasks ?? []
+        : standalone.phases(repo, CARRY_MISSION)[0]?.tasks ?? [];
+      const expectedWholeRef = allPhaseTaskRef(tasks);
+      check(`${tag}: first pass runs T1→T2→T3, the retry runs exactly the expected subset`,
+        JSON.stringify(launched) === JSON.stringify([...ids, null]) &&
+        !!expectedWholeRef &&
+        lastResult?.taskRef === expectedWholeRef,
+        {launched, expectedWholeRef, lastTaskRef: lastResult?.taskRef ?? null});
+    } else {
+      const expectedLaunched = [...ids, ...def.retryIndexes.map((i) => ids[i])];
+      check(`${tag}: first pass runs T1→T2→T3, the retry runs exactly the expected subset`,
+        JSON.stringify(launched) === JSON.stringify(expectedLaunched), launched);
+    }
 
     // Run 2: the same repo resumes to completion — the second review
     // PASSes, the verifier PASSes, and the phase is marked done.

@@ -8,6 +8,12 @@
 // and at a new mission. The fixed/not_fixed record is stored, not acted on
 // (it feeds Pending #22).
 import { normalizeFindings, normalizeFindingKey } from "./review-feedback.mjs";
+import {
+  loadMissionKnownFailures,
+  filterReviewRoundsByKnownFailures,
+  pruneFeedbackTextByKnownFailures,
+  formatKnownFailuresForReviewBrief,
+} from "./mission-known-failures.mjs";
 
 const STATE_KEY = "codeReviewHistory";
 const MAX_CUMULATIVE_CHARS = 16000;
@@ -205,7 +211,11 @@ export function scopeReviewRounds(allRounds) {
 // still lists earlier findings under FEEDBACK TO ADDRESS and must include
 // CODE_REVIEW_VERIFY_LINE so the reviewer reports "previous" per-finding statuses.
 export function codeReviewerRoundLines(state, key, { hasFeedback = false } = {}) {
-  const rounds = slot(state, key);
+  const knownEntries = loadMissionKnownFailures(state)?.entries || [];
+  const rawRounds = slot(state, key);
+  const rounds = knownEntries.length
+    ? filterReviewRoundsByKnownFailures(rawRounds, knownEntries).rounds
+    : rawRounds;
   if (!rounds.length) return hasFeedback ? [CODE_REVIEW_VERIFY_LINE] : [CODE_REVIEW_EXHAUSTIVE_LINE];
   if (rounds.length === 1) {
     return [CODE_REVIEW_VERIFY_LINE, `Previous findings from all earlier review rounds (verify each):\n${render(rounds)}`];
@@ -215,6 +225,35 @@ export function codeReviewerRoundLines(state, key, { hasFeedback = false } = {})
   const rendered = render(scoped, fixedLen);
   const body = [fixedLine, rendered].filter(Boolean).join("\n\n");
   return [CODE_REVIEW_VERIFY_LINE, `Previous findings from all earlier review rounds (verify each):\n${body}`];
+}
+
+export function composeCodeReviewPrompt({
+  reviewer = "code_reviewer",
+  task = "",
+  state = null,
+  feedback = "",
+  roundKey = null,
+  realTestsRule = "",
+} = {}) {
+  const knownEntries = loadMissionKnownFailures(state)?.entries || [];
+  const prunedFeedback = knownEntries.length
+    ? pruneFeedbackTextByKnownFailures(String(feedback || ""), knownEntries)
+    : String(feedback || "");
+  let prompt = String(task || "");
+  if (roundKey) {
+    prompt += `\n\n${codeReviewerRoundLines(state, roundKey, { hasFeedback: Boolean(prunedFeedback && prunedFeedback.trim()) }).join("\n")}`;
+  }
+  if (reviewer === "code_reviewer" && realTestsRule) {
+    prompt += `\n\n${realTestsRule}`;
+  }
+  if (reviewer === "code_reviewer" && knownEntries.length) {
+    const knownSection = formatKnownFailuresForReviewBrief(knownEntries);
+    if (knownSection) prompt += `\n\n${knownSection}`;
+  }
+  if (prunedFeedback) {
+    prompt += `\n\nFEEDBACK TO ADDRESS:\n${prunedFeedback}`;
+  }
+  return prompt;
 }
 
 function normMatchText(text) {
@@ -384,7 +423,11 @@ export function dedupeEarlierRounds(allRounds) {
 // Implementer fix brief: findings of all rounds BEFORE the latest (the latest
 // is already quoted as the feedback to address).
 export function implementerEarlierRoundsText(state, key) {
-  const allRounds = slot(state, key);
+  const knownEntries = loadMissionKnownFailures(state)?.entries || [];
+  const rawRounds = slot(state, key);
+  const allRounds = knownEntries.length
+    ? filterReviewRoundsByKnownFailures(rawRounds, knownEntries).rounds
+    : rawRounds;
   const rounds = dedupeEarlierRounds(allRounds);
   if (!rounds.length) return "";
   const rendered = render(rounds);

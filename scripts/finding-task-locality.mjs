@@ -38,6 +38,12 @@ import {
   handoffNoteCitedExcerpts,
 } from "./per-task-budget.mjs";
 import {
+  ensureMissionKnownFailures,
+  isKnownFailureFinding,
+  normalizeKnownFailurePath,
+  parseGateFindingText,
+} from "./mission-known-failures.mjs";
+import {
   ROLE_PROGRESS_SUMMARY_MAX_CHARS,
   ROLE_PROGRESS_MAX_FILES,
 } from "./phase-stage-checkpoint.mjs";
@@ -592,7 +598,7 @@ export function affectedTaskIds(entries, taskIds) {
 // `factsByTask[id]` of every task in `taskIds` NOT in `affected`, filled
 // only when `allMapped === true`, `carryAllowed === true`, and the task has
 // a facts entry; otherwise `{}` (redo everything, today's behaviour).
-export function recordFindingTasks(state, key, {phaseTaskDigest, findings, taskIds, factsByTask, revision, carryAllowed, taskOwnership} = {}) {
+export function recordFindingTasks(state, key, {phaseTaskDigest, findings, taskIds, factsByTask, revision, carryAllowed, taskOwnership, origin = null} = {}) {
   if (!state || typeof state !== "object" || !key) return null;
   const ids = (Array.isArray(taskIds) ? taskIds : []).filter(id => typeof id === "string" && id);
   const ownership = taskOwnership ?? loadTaskOwnership(state);
@@ -624,6 +630,7 @@ export function recordFindingTasks(state, key, {phaseTaskDigest, findings, taskI
     factsByTask: factsByTask && typeof factsByTask === "object" && !Array.isArray(factsByTask)
       ? JSON.parse(JSON.stringify(factsByTask))
       : {},
+    ...(typeof origin === "string" && origin.trim() ? {origin: origin.trim()} : {}),
     at: new Date().toISOString(),
   };
   if (!state[FINDING_TASKS_STATE_KEY] || typeof state[FINDING_TASKS_STATE_KEY] !== "object") {
@@ -732,6 +739,7 @@ export function loadFindingTasks(state, key, {phaseTaskDigest} = {}) {
     revision: slot.revision,
     carry,
     factsByTask,
+    ...(typeof slot.origin === "string" && slot.origin.trim() ? {origin: slot.origin.trim()} : {}),
   };
 }
 
@@ -824,6 +832,47 @@ export function findingsForTask({findings, record, taskId, revision} = {}) {
     }
   }
   return {own, phaseWide, unlinked, handled, fallback: false};
+}
+
+// Classify whether a retry round's saved review/verifier findings consist only
+// of unlinked findings (not linked to any task and not phase-wide), so the
+// phase can run ONE whole-phase implementer pass instead of re-running every
+// task in the phase. Cross-phase findings are allowed alongside unlinked ones
+// because runPhaseCrossPhaseRepairs handles them separately.
+export function classifyUnlinkedReviewFindings({findings, record, revision} = {}) {
+  const list = Array.isArray(findings) ? findings : [];
+  if (!list.length || !record || typeof record !== "object" || Array.isArray(record)) {
+    return {eligible: false, unlinkedFindings: [], hasCrossPhase: false};
+  }
+  if (!Number.isInteger(revision) || !Number.isInteger(record.revision) || revision !== record.revision + 1) {
+    return {eligible: false, unlinkedFindings: [], hasCrossPhase: false};
+  }
+  if (!Array.isArray(record.entries) || record.entries.length !== list.length) {
+    return {eligible: false, unlinkedFindings: [], hasCrossPhase: false};
+  }
+  let hasTaskLinked = false;
+  let hasPhaseWide = false;
+  let hasCrossPhase = false;
+  const unlinkedFindings = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = record.entries[i];
+    const source = entry && typeof entry === "object" ? entry.source : undefined;
+    const taskIds = entry && typeof entry === "object" && Array.isArray(entry.taskIds) ? entry.taskIds : [];
+    if ((source === "declared" || source === "file") && taskIds.length > 0) {
+      hasTaskLinked = true;
+    } else if (source === "phase") {
+      hasPhaseWide = true;
+    } else if (source === "cross-phase" && taskIds.length > 0) {
+      hasCrossPhase = true;
+    } else {
+      unlinkedFindings.push(list[i]);
+    }
+  }
+  return {
+    eligible: unlinkedFindings.length > 0 && !hasTaskLinked && !hasPhaseWide,
+    unlinkedFindings,
+    hasCrossPhase,
+  };
 }
 
 // The read-only section text for a `handled` group. Pure string work:
@@ -1016,19 +1065,51 @@ export async function executePendingCrossPhaseRepairs({
   if (!pendingRepairs.length) return {repaired: false, count: 0, lastResult: null};
   
   const ownership = loadTaskOwnership(state);
+  const knownEntries = ensureMissionKnownFailures(state)?.record?.entries || [];
+  const failedGateFailures = Array.isArray(state?.failedGate?.[key]?.failures) ? state.failedGate[key].failures : null;
   let count = 0;
   let lastRepairResult = null;
   for (const repair of pendingRepairs) {
-    console.log(`  Launching targeted cross-phase repair for task ${repair.taskId} (${repair.file || "unspecified file"})...`);
     const repairOwnership = ownership[repair.taskId];
     const repairRef = repairOwnership?.taskId || repair.taskId;
     const allFeedback = Array.isArray(reviewFindingsOverride) ? reviewFindingsOverride : loadReviewFeedback(state, key);
-    const repairFindingsText = (findingRecord?.entries || [])
+    const matchedFindings = (findingRecord?.entries || [])
       .map((e, idx) => ({entry: e, text: allFeedback[idx]}))
       .filter(({entry}) => entry.source === "cross-phase" && entry.taskIds?.includes(repair.taskId))
       .map(({text}) => text)
-      .filter(Boolean)
-      .join("\n");
+      .filter(Boolean);
+    const filteredMatched = knownEntries.length
+      ? matchedFindings.filter((text) => !isKnownFailureFinding(text, knownEntries, {failedGateFailures}))
+      : matchedFindings;
+    if (matchedFindings.length > 0 && filteredMatched.length === 0) {
+      markCrossPhaseRepairCompleted(state, key, repair.taskId, {files: []});
+      if (typeof saveState === "function") saveState(state);
+      continue;
+    }
+    let repairFindingsText = filteredMatched.join("\n");
+    if (!repairFindingsText && typeof feedback === "string" && feedback.trim()) {
+      const rawLines = feedback.split(/\r?\n/).filter((l) => l.trim());
+      const nonKnownLines = knownEntries.length
+        ? rawLines.filter((line) => !isKnownFailureFinding(line, knownEntries, {failedGateFailures}))
+        : rawLines;
+      if (rawLines.length > 0 && nonKnownLines.length === 0) {
+        markCrossPhaseRepairCompleted(state, key, repair.taskId, {files: []});
+        if (typeof saveState === "function") saveState(state);
+        continue;
+      }
+      const normRepairFile = normalizeKnownFailurePath(repair.file);
+      if (normRepairFile) {
+        const fileScoped = nonKnownLines.filter((line) => {
+          const parsed = parseGateFindingText(line);
+          if (parsed.isGateFail && parsed.file) return parsed.file === normRepairFile;
+          return line.includes(normRepairFile);
+        });
+        repairFindingsText = (fileScoped.length ? fileScoped : nonKnownLines).join("\n");
+      } else {
+        repairFindingsText = nonKnownLines.join("\n");
+      }
+    }
+    console.log(`  Launching targeted cross-phase repair for task ${repair.taskId} (${repair.file || "unspecified file"})...`);
     const repairPrompt = buildCrossPhaseRepairPrompt({
       owner: repairOwnership || {taskId: repair.taskId, ownerTasks: repair.ownerTasks},
       findingText: repairFindingsText || feedback,
@@ -1143,8 +1224,8 @@ export const FIX_PASS_EDIT_FIRST_INSTRUCTION =
 // Space-tilde `path ~N` / `path ~N-M` and parenthesised
 // `path (line N)` / `path (lines N-M)` both normalize to the colon form
 // the delegate already understands.
-const FIX_PASS_SPACE_TILDE_REF = /(?<![\w/.-])((?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]+)\s+~(\d+(?:-\d+)?)/g;
-const FIX_PASS_PAREN_LINE_REF = /(?<![\w/.-])((?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]+)(?:(?![\w.-]+\.[A-Za-z0-9]+)[^():\r\n]){0,120}?\(\s*lines?\s+(\d+)(?:\s*-\s*(\d+))?\s*\)/g;
+const FIX_PASS_SPACE_TILDE_REF = /(?<![\w/.@+~\[\]()-])((?:[\w.@+~\[\]()-]+\/)*[\w.@+~\[\]()-]+\.[A-Za-z0-9]+)\s+~(\d+(?:-\d+)?)/g;
+const FIX_PASS_PAREN_LINE_REF = /(?<![\w/.@+~\[\]()-])((?:[\w.@+~\[\]()-]+\/)*[\w.@+~\[\]()-]+\.[A-Za-z0-9]+)(?:(?![\w.-]+\.[A-Za-z0-9]+)[^():\r\n]){0,120}?\(\s*lines?\s+(\d+)(?:\s*-\s*(\d+))?\s*\)/g;
 export function fixPassBriefExcerpts(findings, readFile, options = {}) {
   const parts = Array.isArray(findings)
     ? findings.map((entry) => {
@@ -1418,4 +1499,162 @@ export async function runCombinedOverlapReverify({
     attributed,
     coveredTaskIds: overlapBatch.overlapTasks.map((t) => t.taskId),
   };
+}
+
+export function shortenPathForReason(filePath) {
+  const norm = comparablePath(filePath);
+  if (!norm) return "";
+  const parts = norm.split("/").filter(Boolean);
+  if (parts.length > 3 && norm.length > 42) {
+    return `${parts[0]}/${parts[1]}/…/${parts[parts.length - 1]}`;
+  }
+  return norm;
+}
+
+function findingTextOf(raw) {
+  if (typeof raw === "string") return raw.trim();
+  if (!raw || typeof raw !== "object") return "";
+  return String(raw.text ?? raw.problem ?? raw.message ?? "").trim();
+}
+
+function classifyFindingOrigin(raw, fallbackOrigin = null) {
+  const text = findingTextOf(raw);
+  if (fallbackOrigin === "precheck" || /\bPre-check\b/i.test(text)) return "precheck";
+  if (fallbackOrigin === "verifier" || raw?.source === "verifier" || raw?.verifier === true || /\bverifier\b/i.test(text)) return "verifier";
+  if (fallbackOrigin === "gate" || /^(?:Verification\s+)?gate\b/i.test(text)) return "gate";
+  return fallbackOrigin || "review";
+}
+
+function findingRefId(raw, index) {
+  if (raw && typeof raw === "object") {
+    const id = raw.id ?? raw.findingId ?? raw.code ?? null;
+    if (typeof id === "string" && id.trim()) return id.trim();
+  }
+  const text = findingTextOf(raw);
+  const m = /\b(F\d+|V\d+)\b/.exec(text);
+  if (m) return m[1];
+  return Number.isInteger(index) && index >= 0 ? `F${index + 1}` : null;
+}
+
+function displayTaskLabel(id, phaseTaskIds, phaseTasks) {
+  if (!id) return "";
+  if (Array.isArray(phaseTaskIds) && Array.isArray(phaseTasks)) {
+    const idx = phaseTaskIds.indexOf(id);
+    if (idx >= 0 && phaseTasks[idx]) {
+      return taskDisplayRef(phaseTasks[idx], idx);
+    }
+  }
+  return String(id);
+}
+
+export function buildImplementerRerunReason({
+  taskRef = null,
+  taskId = null,
+  findingRecord = null,
+  findings = [],
+  carried = null,
+  wholePhasePass = false,
+  unlinkedCount = null,
+  phaseTaskIds = [],
+  phaseTasks = [],
+  sourceKind = null,
+  hasRetryFeedback = false,
+} = {}) {
+  const list = Array.isArray(findings) ? findings : [];
+  if (wholePhasePass) {
+    const count = Number.isInteger(unlinkedCount) && unlinkedCount >= 0
+      ? unlinkedCount
+      : list.length;
+    if (count > 0) {
+      return `whole-phase run: ${count} unlinked ${count === 1 ? "finding" : "findings"}`;
+    }
+    return "whole-phase run: unlinked findings";
+  }
+
+  const label = taskRef || displayTaskLabel(taskId, phaseTaskIds, phaseTasks) || "task";
+  const originHint = sourceKind || findingRecord?.origin || null;
+  const entries = Array.isArray(findingRecord?.entries) ? findingRecord.entries : [];
+
+  const matched = [];
+  if (taskId && entries.length > 0) {
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || entry.source === "none" || !Array.isArray(entry.taskIds)) continue;
+      if (entry.taskIds.includes(taskId)) {
+        matched.push({ index: i, entry, raw: list[i] ?? null });
+      }
+    }
+  }
+
+  if (matched.length > 0) {
+    const first = matched[0];
+    const kind = classifyFindingOrigin(first.raw, originHint);
+    if (kind === "precheck") {
+      const files = [...new Set(
+        matched
+          .map((m) => shortenPathForReason(findingLocation(m.raw)))
+          .filter(Boolean)
+      )];
+      if (files.length === 1) return `re-run ${label}: precheck error in ${files[0]}`;
+      if (files.length > 1) return `re-run ${label}: precheck errors in ${files.slice(0, 2).join(", ")}${files.length > 2 ? ` (+${files.length - 2})` : ""}`;
+      return `re-run ${label}: precheck error`;
+    }
+    if (kind === "verifier") {
+      if (matched.length === 1) {
+        const refId = (first.raw && typeof first.raw === "object" && (first.raw.id || first.raw.findingId))
+          ? String(first.raw.id || first.raw.findingId).trim()
+          : null;
+        return refId ? `re-run ${label}: verifier finding ${refId}` : `re-run ${label}: verifier finding`;
+      }
+      return `re-run ${label}: ${matched.length} verifier findings`;
+    }
+    if (kind === "gate") {
+      const files = [...new Set(
+        matched
+          .map((m) => shortenPathForReason(findingLocation(m.raw)))
+          .filter(Boolean)
+      )];
+      if (files.length >= 1) return `re-run ${label}: gate failure in ${files[0]}`;
+      return `re-run ${label}: gate failure`;
+    }
+    const ids = [...new Set(matched.map((m) => findingRefId(m.raw, m.index)).filter(Boolean))];
+    if (ids.length === 1) return `re-run ${label}: review finding ${ids[0]}`;
+    if (ids.length > 1) return `re-run ${label}: review findings ${ids.slice(0, 3).join(", ")}${ids.length > 3 ? ` (+${ids.length - 3})` : ""}`;
+    return `re-run ${label}: review finding`;
+  }
+
+  if (carried?.reason === "overlap") {
+    const overlapLabels = (Array.isArray(carried.overlap?.taskIds) ? carried.overlap.taskIds : [])
+      .map((id) => displayTaskLabel(id, phaseTaskIds, phaseTasks))
+      .filter(Boolean);
+    return overlapLabels.length
+      ? `re-run ${label}: overlap with ${overlapLabels.join(", ")}`
+      : `re-run ${label}: file overlap`;
+  }
+  if (carried?.reason === "local-check-failed") {
+    return `re-run ${label}: local check failed`;
+  }
+
+  if (list.length > 0) {
+    const kind = classifyFindingOrigin(list[0], originHint);
+    if (kind === "precheck") {
+      const file = shortenPathForReason(findingLocation(list[0]));
+      return file ? `re-run ${label}: precheck error in ${file}` : `re-run ${label}: precheck error`;
+    }
+    if (kind === "verifier") {
+      return list.length === 1 ? `re-run ${label}: verifier finding` : `re-run ${label}: ${list.length} verifier findings`;
+    }
+    if (kind === "gate") {
+      const file = shortenPathForReason(findingLocation(list[0]));
+      return file ? `re-run ${label}: gate failure in ${file}` : `re-run ${label}: gate failure`;
+    }
+    const id = findingRefId(list[0], 0);
+    return id ? `re-run ${label}: review finding ${id}` : `re-run ${label}: review finding`;
+  }
+
+  if (hasRetryFeedback) {
+    return `re-run ${label}: retry feedback`;
+  }
+
+  return null;
 }

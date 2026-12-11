@@ -1,0 +1,1482 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { parseGateCountsFromLog, parseFailingTestTitles, parseFailingTestErrors } from "./gate-log-parser.mjs";
+import { classifyGateCommandKind, extractGateTestFailures } from "./red-gate-classifier.mjs";
+import { normalizeErrorMessage, normalizeKnownFailurePath } from "./mission-known-failures.mjs";
+import { redactBrowserOutput } from "./verifier-browser.mjs";
+
+export const BASELINE_CHECK_KINDS = Object.freeze(["gate", "final", "extra", "auto"]);
+export const BASELINE_RESUME_FILENAME = "baseline-resume.json";
+export const BASELINE_FIX_FILENAME = "BASELINE-FIX.md";
+export const DEFAULT_BASELINE_FIX_MAX_LINES = 200;
+export const COMPLETED_WITH_ACCEPTED_BASELINE = "COMPLETED WITH ACCEPTED BASELINE FAILURES";
+export const AUTO_DETECTED_SKIP_HINT = "auto-detected — add it to `tests.baseline_skip` if it is not a real check";
+export const DEFAULT_AUTO_BASELINE_TIMEOUT_MS = 15 * 60 * 1000;
+
+export function baselineCommandTimeoutMs(entry, config = {}) {
+  const configured = Number(
+    config?.gates?.timeout_ms ??
+    config?.gates?.command_timeout_ms ??
+    config?.policy?.gate_timeout_ms
+  );
+  if (Number.isFinite(configured) && configured > 0) return configured;
+  if (entry?.kind === "auto") return DEFAULT_AUTO_BASELINE_TIMEOUT_MS;
+  return null;
+}
+
+const TSCONFIG_SKIP_DIRS = new Set([
+  "node_modules",
+  ".next",
+  "dist",
+  "build",
+  "coverage",
+  ".autopilot",
+  ".git",
+  ".turbo",
+  ".cache",
+  "out",
+  "tmp",
+  "temp",
+  "fixtures",
+  "__fixtures__",
+  "test-fixtures",
+]);
+
+const TSCONFIG_FILE_RE = /^tsconfig(?:\.[^.]+)*\.json$/i;
+
+function sha256Hex(text) {
+  return crypto.createHash("sha256").update(String(text)).digest("hex");
+}
+
+function stripAnsi(text) {
+  return String(text ?? "")
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+}
+
+// Build the ordered, de-duplicated baseline command list from config plus any
+// optional extra/auto entries (Part 2: gate -> final -> extra -> auto; first kind wins).
+export function buildBaselineCommandList(config, extraEntries = []) {
+  const gateCmds = Array.isArray(config?.gates?.commands)
+    ? config.gates.commands
+    : (Array.isArray(config?.tests?.gate_commands) ? config.tests.gate_commands : []);
+  const finalCmds = Array.isArray(config?.gates?.final_commands)
+    ? config.gates.final_commands
+    : (Array.isArray(config?.tests?.final_gate_commands) ? config.tests.final_gate_commands : []);
+  const extraCmds = Array.isArray(config?.gates?.baseline_extra_commands)
+    ? config.gates.baseline_extra_commands
+    : (Array.isArray(config?.tests?.baseline_extra_commands) ? config.tests.baseline_extra_commands : []);
+
+  const raw = [];
+  for (const cmd of gateCmds) {
+    if (typeof cmd === "string" && cmd.trim()) raw.push({ kind: "gate", command: cmd.trim() });
+  }
+  for (const cmd of finalCmds) {
+    if (typeof cmd === "string" && cmd.trim()) raw.push({ kind: "final", command: cmd.trim() });
+  }
+  for (const cmd of extraCmds) {
+    if (typeof cmd === "string" && cmd.trim()) raw.push({ kind: "extra", command: cmd.trim() });
+  }
+  for (const entry of Array.isArray(extraEntries) ? extraEntries : []) {
+    if (!entry || typeof entry !== "object") continue;
+    const cmd = typeof entry.command === "string" ? entry.command.trim() : "";
+    if (!cmd) continue;
+    const kind = BASELINE_CHECK_KINDS.includes(entry.kind) ? entry.kind : "extra";
+    raw.push({
+      kind,
+      command: cmd,
+      ...(typeof entry.note === "string" && entry.note.trim() ? { note: entry.note.trim() } : {}),
+    });
+  }
+
+  const seen = new Set();
+  const deduped = [];
+  for (const item of raw) {
+    if (seen.has(item.command)) continue;
+    seen.add(item.command);
+    deduped.push({ index: deduped.length, ...item });
+  }
+  return deduped;
+}
+
+// JSONC parser for tsconfig*.json (handles // comments, /* */ comments, trailing commas).
+export function parseJsonc(raw) {
+  const src = String(raw ?? "");
+  let out = "";
+  let inString = false;
+  let quote = "";
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < src.length) {
+        out += src[++i];
+      } else if (ch === quote) {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  const cleaned = out.replace(/,\s*([}\]])/g, "$1");
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+}
+
+export function isSettingsOnlyTsconfig(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return true;
+  const hasInclude = Array.isArray(parsed.include) && parsed.include.length > 0;
+  const hasFiles = Array.isArray(parsed.files) && parsed.files.length > 0;
+  return !hasInclude && !hasFiles;
+}
+
+function normalizeRelPosix(p) {
+  return String(p || "")
+    .replace(/\\/g, "/")
+    .replace(/^\.\/+/, "")
+    .replace(/\/+/g, "/")
+    .replace(/\/$/, "");
+}
+
+function globToRegExp(glob) {
+  let re = "^";
+  let i = 0;
+  while (i < glob.length) {
+    const ch = glob[i];
+    if (ch === "*") {
+      if (glob[i + 1] === "*") {
+        if (glob[i + 2] === "/") {
+          re += "(?:.*/)?";
+          i += 3;
+        } else {
+          re += ".*";
+          i += 2;
+        }
+      } else {
+        re += "[^/]*";
+        i += 1;
+      }
+    } else if (ch === "?") {
+      re += "[^/]";
+      i += 1;
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      re += "\\" + ch;
+      i += 1;
+    } else {
+      re += ch;
+      i += 1;
+    }
+  }
+  re += "$";
+  return new RegExp(re);
+}
+
+export function matchesBaselineSkip(relPath, patterns) {
+  const norm = normalizeRelPosix(relPath);
+  if (!norm || !Array.isArray(patterns) || !patterns.length) return false;
+  for (const raw of patterns) {
+    if (typeof raw !== "string") continue;
+    const pat = normalizeRelPosix(raw.trim());
+    if (!pat) continue;
+    if (norm === pat) return true;
+    if (pat.includes("*") || pat.includes("?")) {
+      try {
+        if (globToRegExp(pat).test(norm)) return true;
+      } catch { /* ignore invalid pattern */ }
+    }
+  }
+  return false;
+}
+
+function splitCompoundCommand(cmd) {
+  const parts = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (inSingle) {
+      cur += ch;
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      cur += ch;
+      if (ch === "\\" && i + 1 < cmd.length) {
+        cur += cmd[++i];
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === "'") { inSingle = true; cur += ch; continue; }
+    if (ch === '"') { inDouble = true; cur += ch; continue; }
+    if (ch === ";" || (ch === "&" && cmd[i + 1] === "&")) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = "";
+      if (ch === "&") i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+function readPackageJsonSafe(dir) {
+  try {
+    const raw = fs.readFileSync(path.join(dir, "package.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveWorkspaceDir(repo, wsToken, cwdRel) {
+  const clean = normalizeRelPosix(String(wsToken || "").replace(/^["']|["']$/g, ""));
+  if (!clean) return null;
+  const direct = cwdRel ? normalizeRelPosix(path.posix.join(cwdRel, clean)) : clean;
+  if (fs.existsSync(path.join(repo, direct, "package.json"))) return direct;
+  if (fs.existsSync(path.join(repo, clean, "package.json"))) return clean;
+  // Fall back to matching workspace package name in common monorepo roots.
+  const rootPkg = readPackageJsonSafe(repo);
+  const wsGlobs = Array.isArray(rootPkg?.workspaces)
+    ? rootPkg.workspaces
+    : (Array.isArray(rootPkg?.workspaces?.packages) ? rootPkg.workspaces.packages : ["apps/*", "packages/*"]);
+  for (const g of wsGlobs) {
+    if (typeof g !== "string") continue;
+    const base = normalizeRelPosix(g.replace(/\/\*+$/, ""));
+    const absBase = path.join(repo, base);
+    let entries = [];
+    try { entries = fs.readdirSync(absBase, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const candRel = normalizeRelPosix(path.posix.join(base, ent.name));
+      const pkg = readPackageJsonSafe(path.join(repo, candRel));
+      if (pkg?.name === clean) return candRel;
+    }
+  }
+  return null;
+}
+
+function joinPosixRel(baseRel, target) {
+  const cleanTarget = String(target || "").replace(/^["']|["']$/g, "").trim();
+  if (!cleanTarget) return normalizeRelPosix(baseRel);
+  const joined = baseRel ? path.posix.normalize(path.posix.join(baseRel, cleanTarget)) : path.posix.normalize(cleanTarget);
+  return normalizeRelPosix(joined);
+}
+
+// Practical coverage rule (2.2):
+// - `tsc -p <file>` / `tsc --project <file>` covers `<file>` (resolved in cwd)
+// - bare `tsc` covers `tsconfig.json` in the directory it runs in
+// - `npm run <script>` / `npm run <script> --workspace=<dir>` reads package.json
+//   scripts and follows `npm run` chains up to 3 levels.
+// If unsure, do NOT add to covered (fail-safe: check runs).
+export function collectCoveredTsconfigs(repo, commands) {
+  const covered = new Set();
+  const visited = new Set();
+
+  const inspectCommand = (rawCmd, cwdRel, depth) => {
+    if (depth > 3 || typeof rawCmd !== "string" || !rawCmd.trim()) return;
+    const visitKey = `${depth}:${cwdRel}:${rawCmd.trim()}`;
+    if (visited.has(visitKey)) return;
+    visited.add(visitKey);
+
+    let activeCwd = cwdRel;
+    for (const part of splitCompoundCommand(rawCmd)) {
+      const cdMatch = part.match(/^cd\s+("([^"]+)"|'([^']+)'|(\S+))\s*$/);
+      if (cdMatch) {
+        activeCwd = joinPosixRel(activeCwd, cdMatch[2] || cdMatch[3] || cdMatch[4]);
+        continue;
+      }
+
+      // Direct tsc / vue-tsc invocation
+      const isTsc = /(?:^|\s)(?:(?:npx|pnpm\s+exec|yarn|bunx)\s+)?(?:\.\/node_modules\/\.bin\/)?(?:vue-)?tsc(?:\s|$)/.test(part);
+      if (isTsc) {
+        const projMatches = [...part.matchAll(/(?:^|\s)(?:-p|--project)(?:=|\s+)("([^"]+)"|'([^']+)'|([^\s;|&]+))/g)];
+        if (projMatches.length > 0) {
+          for (const m of projMatches) {
+            const target = m[2] || m[3] || m[4];
+            let resolved = joinPosixRel(activeCwd, target);
+            if (!resolved.endsWith(".json")) {
+              resolved = normalizeRelPosix(path.posix.join(resolved, "tsconfig.json"));
+            }
+            if (resolved) covered.add(resolved);
+          }
+        } else {
+          covered.add(activeCwd ? normalizeRelPosix(path.posix.join(activeCwd, "tsconfig.json")) : "tsconfig.json");
+        }
+        continue;
+      }
+
+      // npm run <script> [--workspace=<dir> | -w <dir>]
+      const npmRunMatch = part.match(/\bnpm\b.*?\brun\s+([^\s;|&]+)/);
+      if (npmRunMatch) {
+        const scriptName = npmRunMatch[1].replace(/^["']|["']$/g, "");
+        const wsMatch = part.match(/(?:--workspace|-w)(?:=|\s+)("([^"]+)"|'([^']+)'|([^\s;|&]+))/);
+        let targetDir = activeCwd;
+        if (wsMatch) {
+          const wsDir = resolveWorkspaceDir(repo, wsMatch[2] || wsMatch[3] || wsMatch[4], activeCwd);
+          if (!wsDir) continue;
+          targetDir = wsDir;
+        }
+        const pkg = readPackageJsonSafe(path.join(repo, targetDir));
+        const body = pkg?.scripts?.[scriptName];
+        if (typeof body === "string" && body.trim()) {
+          inspectCommand(body, targetDir, depth + 1);
+        }
+        continue;
+      }
+
+      // pnpm --filter <ws> [run] <script> or pnpm -C <dir> [run] <script>
+      const pnpmMatch = part.match(/\bpnpm\s+(?:(?:-C|--dir)\s+("([^"]+)"|'([^']+)'|(\S+))|(?:--filter|-F)\s+("([^"]+)"|'([^']+)'|(\S+)))\s+(?:run\s+)?([^\s;|&-][^\s;|&]*)/);
+      if (pnpmMatch) {
+        const wsToken = pnpmMatch[2] || pnpmMatch[3] || pnpmMatch[4] || pnpmMatch[6] || pnpmMatch[7] || pnpmMatch[8];
+        const scriptName = pnpmMatch[9];
+        const wsDir = resolveWorkspaceDir(repo, wsToken, activeCwd);
+        if (wsDir) {
+          const pkg = readPackageJsonSafe(path.join(repo, wsDir));
+          const body = pkg?.scripts?.[scriptName];
+          if (typeof body === "string" && body.trim()) {
+            inspectCommand(body, wsDir, depth + 1);
+          }
+        }
+        continue;
+      }
+
+      // yarn --cwd <dir> [run] <script>
+      const yarnMatch = part.match(/\byarn\s+--cwd\s+("([^"]+)"|'([^']+)'|(\S+))\s+(?:run\s+)?([^\s;|&-][^\s;|&]*)/);
+      if (yarnMatch) {
+        const wsToken = yarnMatch[2] || yarnMatch[3] || yarnMatch[4];
+        const scriptName = yarnMatch[5];
+        const wsDir = resolveWorkspaceDir(repo, wsToken, activeCwd);
+        if (wsDir) {
+          const pkg = readPackageJsonSafe(path.join(repo, wsDir));
+          const body = pkg?.scripts?.[scriptName];
+          if (typeof body === "string" && body.trim()) {
+            inspectCommand(body, wsDir, depth + 1);
+          }
+        }
+      }
+    }
+  };
+
+  for (const cmd of Array.isArray(commands) ? commands : []) {
+    inspectCommand(cmd, "", 0);
+  }
+  return covered;
+}
+
+function scanTsconfigFiles(dir, repo, out) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (TSCONFIG_SKIP_DIRS.has(entry.name) || entry.name.startsWith(".tmp")) continue;
+      scanTsconfigFiles(path.join(dir, entry.name), repo, out);
+    } else if (entry.isFile() && TSCONFIG_FILE_RE.test(entry.name)) {
+      const rel = normalizeRelPosix(path.relative(repo, path.join(dir, entry.name)));
+      if (rel) out.push(rel);
+    }
+  }
+}
+
+// Auto-detect uncovered tsconfig*.json files at check time (nothing written to config).
+export function detectUncoveredTsconfigs(repo, config = {}, existingCommands = null) {
+  if (!repo || typeof repo !== "string") return [];
+  const allCandidates = [];
+  scanTsconfigFiles(repo, repo, allCandidates);
+  if (!allCandidates.length) return [];
+
+  const commandsToInspect = Array.isArray(existingCommands)
+    ? existingCommands
+    : buildBaselineCommandList(config).map((e) => e.command);
+  const covered = collectCoveredTsconfigs(repo, commandsToInspect);
+  const skipPatterns = Array.isArray(config?.gates?.baseline_skip)
+    ? config.gates.baseline_skip
+    : (Array.isArray(config?.tests?.baseline_skip) ? config.tests.baseline_skip : []);
+
+  const detected = [];
+  for (const rel of allCandidates) {
+    if (covered.has(rel)) continue;
+    if (matchesBaselineSkip(rel, skipPatterns)) continue;
+    let raw = "";
+    try { raw = fs.readFileSync(path.join(repo, rel), "utf8"); } catch { continue; }
+    const parsed = parseJsonc(raw);
+    if (isSettingsOnlyTsconfig(parsed)) continue;
+    detected.push({
+      kind: "auto",
+      command: `npx tsc --noEmit -p ${rel}`,
+      note: "auto-detected",
+      tsconfig: rel,
+    });
+  }
+  return detected;
+}
+
+function isAutopilotInternalPath(relPath) {
+  const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\.\/+/, "");
+  return norm === ".autopilot" || norm.startsWith(".autopilot/");
+}
+
+function hashFileInto(hash, repo, relPath) {
+  const abs = path.join(repo, relPath);
+  let st;
+  try {
+    st = fs.lstatSync(abs);
+  } catch {
+    hash.update(`MISSING:${relPath}\0`);
+    return;
+  }
+  if (st.isSymbolicLink()) {
+    let target = "";
+    try { target = fs.readlinkSync(abs); } catch {}
+    hash.update(`LINK:${relPath}->${target}\0`);
+    return;
+  }
+  if (st.isDirectory()) {
+    hash.update(`DIR:${relPath}\0`);
+    return;
+  }
+  if (st.isFile()) {
+    hash.update(`FILE:${relPath}:${st.size}\0`);
+    hash.update(fs.readFileSync(abs));
+    hash.update("\0");
+  }
+}
+
+function walkTreeFiles(dir, repo, out) {
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.name === ".git" || entry.name === ".autopilot" || entry.name === "node_modules") continue;
+    const abs = path.join(dir, entry.name);
+    const rel = path.relative(repo, abs).replace(/\\/g, "/");
+    if (entry.isDirectory()) {
+      walkTreeFiles(abs, repo, out);
+    } else {
+      out.push(rel);
+    }
+  }
+}
+
+// Compute a deterministic digest of the real working tree, excluding `.autopilot/`
+// so saving state/watch/gate logs during the baseline check does not invalidate it.
+export function computeRepoTreeDigest(repo) {
+  const hasGit = fs.existsSync(path.join(repo, ".git"));
+  if (hasGit) {
+    let head = "UNBORN";
+    try {
+      head = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: repo,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim() || "UNBORN";
+    } catch (err) {
+      const stderr = String(err?.stderr || err?.message || "");
+      // Unborn HEAD (fresh `git init` with no commits) is valid; other git errors must fail closed.
+      if (!/ambiguous argument 'HEAD'|unknown revision|needed a single revision/i.test(stderr)) {
+        throw new Error(`baseline tree digest failed (git rev-parse HEAD): ${stderr.trim() || err?.message}`);
+      }
+    }
+
+    let statusRaw = "";
+    try {
+      statusRaw = execFileSync("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], {
+        cwd: repo,
+        encoding: "utf8",
+        maxBuffer: 32 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      const stderr = String(err?.stderr || err?.message || "");
+      throw new Error(`baseline tree digest failed (git status): ${stderr.trim() || err?.message}`);
+    }
+
+    const hash = crypto.createHash("sha256");
+    hash.update(`GIT:${head}\0`);
+
+    const tokens = statusRaw.split("\0");
+    const dirtyEntries = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok) continue;
+      const xy = tok.slice(0, 2);
+      const filePath = tok.slice(3);
+      let origPath = null;
+      if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") {
+        origPath = tokens[++i] || null;
+      }
+      if (!filePath || isAutopilotInternalPath(filePath)) continue;
+      dirtyEntries.push({ xy, filePath, origPath });
+    }
+    dirtyEntries.sort((a, b) => a.filePath.localeCompare(b.filePath));
+    for (const item of dirtyEntries) {
+      hash.update(`STATUS:${item.xy}:${item.filePath}:${item.origPath || ""}\0`);
+      hashFileInto(hash, repo, item.filePath);
+    }
+    return hash.digest("hex");
+  }
+
+  // Non-git directory fallback (e.g. unit test fixtures without `.git`).
+  const hash = crypto.createHash("sha256");
+  hash.update("FS:\0");
+  const files = [];
+  walkTreeFiles(repo, repo, files);
+  for (const rel of files) {
+    hashFileInto(hash, repo, rel);
+  }
+  return hash.digest("hex");
+}
+
+export function computeBaselineConfigDigest(entries, config = {}) {
+  const baselineSkip = Array.isArray(config?.gates?.baseline_skip)
+    ? config.gates.baseline_skip
+    : (Array.isArray(config?.tests?.baseline_skip) ? config.tests.baseline_skip : []);
+  const payload = {
+    entries: (Array.isArray(entries) ? entries : []).map((e) => ({
+      kind: e.kind || "gate",
+      command: e.command,
+    })),
+    baselineSkip: [...baselineSkip],
+    networkIsolation: config?.gates?.network_isolation !== false,
+    envAllowlist: Array.isArray(config?.gates?.env_allowlist) ? [...config.gates.env_allowlist].sort() : [],
+    timeoutRerunCommand: config?.gates?.timeout_rerun_command ?? null,
+    appServer: config?.app_server ?? config?.tests?.app_server ?? null,
+  };
+  return sha256Hex(JSON.stringify(payload));
+}
+
+export function computeBaselineDigest({ treeDigest, entries, config = {} }) {
+  if (typeof treeDigest !== "string" || !treeDigest) {
+    throw new Error("computeBaselineDigest requires a non-empty treeDigest");
+  }
+  const configDigest = computeBaselineConfigDigest(entries, config);
+  return sha256Hex(`${treeDigest}|${configDigest}`);
+}
+
+// Check whether implementation has already started (any phase progress:
+// phaseIndex > 0, a phase checkpoint, or implementation runs recorded).
+export function hasImplementationStarted(state, { checkpoint = null, implementationRunsCount = 0 } = {}) {
+  if (typeof state?.phaseIndex === "number" && state.phaseIndex > 0) return true;
+  if (checkpoint || state?.phaseExecutionCheckpoint || state?.checkpoint) return true;
+  if (typeof implementationRunsCount === "number" && implementationRunsCount > 0) return true;
+  return false;
+}
+
+// Decide whether the baseline check should run at this point in the mission.
+// - Planning-only commands (`ap plan`, `ap spec`, `ap run --stage planning`) skip it.
+// - Missions started before this feature (no `state.baselineCheck`) skip it so a
+//   mid-mission resume never runs the baseline check on an in-progress tree.
+// - Once passed (or accepted in Part 4) for this mission, never runs twice.
+// - At pre-implementation sites, skip if implementation already started.
+// - Runs ONLY when `state.baselineCheck` exists with status `pending|running|failed`.
+export function isBaselineCheckEnabled(config) {
+  return config?.gates?.baseline_check !== false && config?.tests?.baseline_check !== false;
+}
+
+export function shouldRunBaselineCheck(state, {
+  command = null,
+  activeStage = null,
+  config = null,
+  enabled = null,
+  digest = null,
+  requireSameDigest = false,
+  site = null,
+  checkpoint = null,
+  implementationRunsCount = 0,
+  implementationStarted = null,
+} = {}) {
+  const cmd = command ?? state?.command ?? null;
+  const stopAfter = cmd?.stopAfter ?? null;
+  if (stopAfter === "planning" || activeStage === "planning") {
+    return { run: false, reason: "planning_only" };
+  }
+  const isEnabled = enabled !== null ? Boolean(enabled) : (config !== null ? isBaselineCheckEnabled(config) : true);
+  if (!isEnabled) {
+    return { run: false, reason: "disabled" };
+  }
+  const prev = state?.baselineCheck;
+  if (!prev || typeof prev !== "object") {
+    return { run: false, reason: "mission_started_before_baseline_check" };
+  }
+  if (prev.status === "passed" || prev.status === "accepted") {
+    if (!requireSameDigest || !digest || prev.digest === digest) {
+      return { run: false, reason: prev.status === "accepted" ? "already_accepted" : "already_passed" };
+    }
+  }
+  if (prev.status === "skipped" && prev.reason !== "disabled") {
+    return { run: false, reason: prev.reason || "skipped" };
+  }
+  if (site === "pre_implementation") {
+    const started = implementationStarted === true || hasImplementationStarted(state, { checkpoint, implementationRunsCount });
+    if (started) {
+      return { run: false, reason: "implementation_started" };
+    }
+  }
+  if (prev.status === "failed") {
+    return { run: true, reason: "retry_after_failed" };
+  }
+  if (prev.status === "running") {
+    return { run: true, reason: "resume_running" };
+  }
+  if (prev.status === "pending" || (prev.status === "skipped" && prev.reason === "disabled")) {
+    return { run: true, reason: "pending" };
+  }
+  return { run: false, reason: "mission_started_before_baseline_check" };
+}
+
+// Pure resume-plan helper: given an existing resume record (same shape as gate-resume.mjs),
+// expected digest key, and current command list, decides which commands can be reused
+// (already finished on the exact same tree+config) and which must run.
+export function planBaselineResume({ resumeRecord, expectedKey, entries }) {
+  const list = Array.isArray(entries) ? entries : [];
+  const commands = list.map((e) => e.command);
+  const fullRun = () => ({
+    resumed: false,
+    skippedIndices: [],
+    remainingIndices: list.map((_, i) => i),
+    reusedByIndex: {},
+  });
+  if (!resumeRecord || typeof resumeRecord !== "object") return fullRun();
+  if (resumeRecord.completed !== false) return fullRun();
+  if (!expectedKey || resumeRecord.key !== expectedKey) return fullRun();
+  if (!Array.isArray(resumeRecord.commands) || resumeRecord.commands.length !== commands.length) return fullRun();
+  for (let i = 0; i < commands.length; i++) {
+    if (resumeRecord.commands[i] !== commands[i]) return fullRun();
+  }
+  const resultsMap = resumeRecord.commandResults && typeof resumeRecord.commandResults === "object"
+    ? resumeRecord.commandResults
+    : {};
+  const skippedIndices = [];
+  const remainingIndices = [];
+  const reusedByIndex = {};
+  for (let i = 0; i < list.length; i++) {
+    const saved = resultsMap[String(i)];
+    if (saved && typeof saved.ok === "boolean" && saved.command === list[i].command) {
+      skippedIndices.push(i);
+      reusedByIndex[i] = saved;
+    } else {
+      remainingIndices.push(i);
+    }
+  }
+  return {
+    resumed: skippedIndices.length > 0,
+    skippedIndices,
+    remainingIndices,
+    reusedByIndex,
+  };
+}
+
+const COMMAND_NOT_FOUND_RE = /\bcommand not found\b|\bnot recognized as an internal or external command\b|spawn\s+\S+\s+ENOENT|sh:.*:\s*not found\b/i;
+const PERMISSION_EXEC_RE = /\bPermission denied\b.*\b(?:cannot execute|exec)\b|cannot execute binary file/i;
+const OOM_CRASH_RE = /JavaScript heap out of memory|Allocation failed/i;
+const SIGNAL_CRASH_RE = /\bKilled\b|Segmentation fault/i;
+
+export function detectInfraFailure(result, logText = "") {
+  if (!result || typeof result !== "object") {
+    return { infra: true, infraReason: "baseline check internal error" };
+  }
+  if (result.ok === true) return { infra: false, infraReason: null };
+  if (result.internalError === true) {
+    return { infra: true, infraReason: result.reason || "baseline check error" };
+  }
+  if (result.timedOut === true) {
+    const ms = Number(result.timeoutMs) > 0
+      ? Number(result.timeoutMs)
+      : (Number(result.durationMs) > 0 ? Number(result.durationMs) : DEFAULT_AUTO_BASELINE_TIMEOUT_MS);
+    const mins = Math.max(1, Math.round(ms / 60000));
+    return { infra: true, infraReason: `timed out after ${mins} min` };
+  }
+  if (result.command === "app_server.start_command" || result.reason === "app-server-start-failed") {
+    return { infra: true, infraReason: "app server did not start" };
+  }
+  if (result.shellBlocked === true) {
+    return { infra: true, infraReason: result.reason ? `shell blocked (${result.reason})` : "shell blocked" };
+  }
+  const combined = stripAnsi(`${result.tail || ""}\n${logText || ""}`);
+  if (result.exitCode === 127 || COMMAND_NOT_FOUND_RE.test(combined)) {
+    return { infra: true, infraReason: "command not found" };
+  }
+  if (result.exitCode === 126 || PERMISSION_EXEC_RE.test(combined)) {
+    return { infra: true, infraReason: "command not executable" };
+  }
+  const hasExitCrash = typeof result.exitCode === "number" && result.exitCode >= 128;
+  const hasOom = OOM_CRASH_RE.test(combined);
+  if (hasOom) {
+    return {
+      infra: true,
+      infraReason: hasExitCrash
+        ? `command crashed (exit ${result.exitCode}, out of memory)`
+        : "command crashed (out of memory)",
+    };
+  }
+  if (hasExitCrash) {
+    const detail = result.exitCode === 137
+      ? ", killed"
+      : (result.exitCode === 139 ? ", segfault" : (result.exitCode === 134 ? ", aborted" : ""));
+    return { infra: true, infraReason: `command crashed (exit ${result.exitCode}${detail})` };
+  }
+  if (SIGNAL_CRASH_RE.test(combined)) {
+    return { infra: true, infraReason: "command crashed" };
+  }
+  return { infra: false, infraReason: null };
+}
+
+// Extract concise failure items (e.g. `file:line TS2339` or failing test files)
+// from a command log for WATCH-REPORT and REPORT.md.
+export function extractFailureItemsFromLog(logText, { maxItems = 5 } = {}) {
+  const clean = stripAnsi(logText);
+  if (!clean.trim()) return { items: [], totalCount: 0, errorCount: null };
+
+  const items = [];
+  const seen = new Set();
+  const addItem = (text) => {
+    const norm = String(text || "").replace(/\s+/g, " ").trim();
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    items.push(norm);
+  };
+
+  // 1. TypeScript errors: `path/to/file.ts(12,5): error TS2339: ...` or `path/to/file.ts:12:5 - error TS2339: ...`
+  let tsErrorCount = 0;
+  const tsErrorFiles = [];
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const m1 = line.match(/^([^\s(:]+)\((\d+),\d+\):\s*error\s+(TS\d+):/i);
+    if (m1) {
+      tsErrorCount++;
+      tsErrorFiles.push(m1[1].replace(/\\/g, "/"));
+      addItem(`${m1[1]}:${m1[2]} ${m1[3]}`);
+      continue;
+    }
+    const m2 = line.match(/^([^\s:]+):(\d+):\d+\s*-\s*error\s+(TS\d+):/i);
+    if (m2) {
+      tsErrorCount++;
+      tsErrorFiles.push(m2[1].replace(/\\/g, "/"));
+      addItem(`${m2[1]}:${m2[2]} ${m2[3]}`);
+      continue;
+    }
+  }
+
+  // 2. Test failures via red-gate-classifier's extractor.
+  if (items.length === 0) {
+    try {
+      const extracted = extractGateTestFailures(clean);
+      if (extracted && Array.isArray(extracted.failures) && extracted.failures.length) {
+        for (const f of extracted.failures) {
+          if (f.file && f.firstCheck && f.firstCheck !== "test failed") {
+            addItem(`${f.file} (${f.firstCheck.slice(0, 60)})`);
+          } else if (f.file) {
+            addItem(f.file);
+          }
+        }
+      }
+    } catch { /* best-effort */ }
+  }
+
+  // 3. Generic file:line error fallback (eslint, build tools, node syntax errors).
+  if (items.length === 0) {
+    for (const rawLine of clean.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      const gm = line.match(/^([^\s:]+\.[a-z0-9]+):(\d+)(?::\d+)?\s+(.{3,80})$/i);
+      if (gm && /error|fail|syntax|unexpected/i.test(gm[3])) {
+        addItem(`${gm[1]}:${gm[2]} ${gm[3].slice(0, 48)}`);
+      }
+    }
+  }
+
+  const totalCount = tsErrorCount > items.length ? tsErrorCount : items.length;
+  const nodeModulesOnly = tsErrorCount > 0 && tsErrorFiles.every((f) => /(?:^|\/)node_modules\//.test(f));
+  return {
+    items: items.slice(0, maxItems),
+    totalCount,
+    errorCount: tsErrorCount > 0 ? tsErrorCount : null,
+    nodeModulesOnly,
+  };
+}
+
+export const NODE_MODULES_ONLY_TS_NOTE = "errors only in node_modules type files (missing skipLibCheck?)";
+
+export function buildBaselineNote(result, { kind = "gate", counts = null, errorCount = null, nodeModulesOnly = false, infra = false, infraReason = null, entryNote = null } = {}) {
+  const parts = [];
+  const isAuto = kind === "auto" || entryNote === "auto-detected";
+  if (infra) {
+    if (entryNote && !isAuto) parts.push(entryNote);
+    parts.push(`infrastructure: ${infraReason || "infrastructure failure"}`);
+    if (isAuto) parts.push(AUTO_DETECTED_SKIP_HINT);
+    return parts.join(" · ");
+  }
+  if (entryNote && !(isAuto && result?.ok === false)) parts.push(entryNote);
+  if (Array.isArray(result?.flakyFiles) && result.flakyFiles.length) {
+    parts.push(`flaky (${result.flakyFiles.length} passed on rerun)`);
+  } else if (result?.flakyRerunPassed) {
+    parts.push("flaky (passed on rerun)");
+  }
+  if (Array.isArray(result?.slowFiles) && result.slowFiles.length) {
+    parts.push(`${result.slowFiles.length} slow (passed on rerun)`);
+  }
+  if (counts?.tests && counts.tests.total > 0) {
+    if (counts.tests.failed > 0) {
+      parts.push(`${counts.tests.failed} of ${counts.tests.total} tests failed`);
+    } else {
+      parts.push(`${counts.tests.passed}/${counts.tests.total} tests`);
+    }
+  } else if (counts?.files && counts.files.total > 0) {
+    if (counts.files.failed > 0) {
+      parts.push(`${counts.files.failed} of ${counts.files.total} files failed`);
+    } else {
+      parts.push(`${counts.files.passed}/${counts.files.total} files`);
+    }
+  } else if (nodeModulesOnly) {
+    parts.push(NODE_MODULES_ONLY_TS_NOTE);
+  } else if (errorCount != null && errorCount > 0) {
+    parts.push(`${errorCount} error${errorCount === 1 ? "" : "s"}`);
+  } else if (result?.ok === false && result?.exitCode != null) {
+    parts.push(`exit ${result.exitCode}`);
+  }
+  if (isAuto && result?.ok === false) {
+    parts.push(AUTO_DETECTED_SKIP_HINT);
+  }
+  return parts.join(" · ");
+}
+
+export function classifyBaselineResult(result, { kind = "gate", entryNote = null, logText = "" } = {}) {
+  const text = logText || String(result?.tail || "");
+  const { infra, infraReason } = detectInfraFailure(result, text);
+  const counts = parseGateCountsFromLog(text);
+  const extracted = result?.ok === true ? { items: [], totalCount: 0, errorCount: null, nodeModulesOnly: false } : extractFailureItemsFromLog(text);
+  const note = buildBaselineNote(result, {
+    kind,
+    counts,
+    errorCount: extracted.errorCount,
+    nodeModulesOnly: extracted.nodeModulesOnly === true,
+    infra,
+    infraReason,
+    entryNote,
+  });
+  return {
+    command: result?.command || "",
+    kind,
+    ok: result?.ok === true,
+    status: result?.ok === true ? "passed" : "failed",
+    exitCode: result?.exitCode ?? null,
+    durationMs: typeof result?.durationMs === "number" && Number.isFinite(result.durationMs) ? result.durationMs : 0,
+    logFile: result?.logFile ?? null,
+    tail: typeof result?.tail === "string" ? result.tail : "",
+    infra,
+    infraReason,
+    shellBlocked: result?.shellBlocked === true,
+    timedOut: result?.timedOut === true,
+    nodeModulesOnly: extracted.nodeModulesOnly === true,
+    flakyFiles: Array.isArray(result?.flakyFiles) ? result.flakyFiles : [],
+    flakyRerunPassed: result?.flakyRerunPassed === true,
+    slowFiles: Array.isArray(result?.slowFiles) ? result.slowFiles : [],
+    counts: counts || null,
+    errorCount: extracted.errorCount,
+    failingItems: extracted.items,
+    failingTotalCount: extracted.totalCount,
+    note,
+  };
+}
+
+function defaultReadLog(logFile) {
+  if (!logFile || typeof logFile !== "string") return "";
+  try { return fs.readFileSync(logFile, "utf8"); } catch { return ""; }
+}
+
+export function classifyBaselineRun({ entries = [], results = [], readLog = defaultReadLog } = {}) {
+  const rawResults = Array.isArray(results) ? results : [];
+  const entryList = Array.isArray(entries) ? entries : [];
+  const classified = [];
+
+  for (let i = 0; i < rawResults.length; i++) {
+    const r = rawResults[i];
+    const entry = entryList.find((e) => e.command === r.command) || entryList[i] || null;
+    const kind = r.command === "app_server.start_command" ? "gate" : (entry?.kind || "gate");
+    const logText = r?.logFile ? readLog(r.logFile) : "";
+    classified.push(classifyBaselineResult(r, {
+      kind,
+      entryNote: entry?.note || null,
+      logText: logText || String(r?.tail || ""),
+    }));
+  }
+
+  const passedCount = classified.filter((r) => r.ok).length;
+  const failedResults = classified.filter((r) => !r.ok);
+  const failedCount = failedResults.length;
+  const infraCount = failedResults.filter((r) => r.infra).length;
+  const hasInfraFailure = infraCount > 0;
+  const ok = failedCount === 0;
+
+  const failureSummary = failedResults.map((r) => ({
+    command: r.command,
+    kind: r.kind,
+    infra: r.infra,
+    infraReason: r.infraReason,
+    nodeModulesOnly: r.nodeModulesOnly === true,
+    exitCode: r.exitCode,
+    items: r.failingItems,
+    totalCount: r.failingTotalCount,
+    note: r.note,
+  }));
+
+  return {
+    ok,
+    status: ok ? "passed" : "failed",
+    passedCount,
+    failedCount,
+    infraCount,
+    hasInfraFailure,
+    canAccept: !ok && !hasInfraFailure,
+    results: classified,
+    failureSummary,
+  };
+}
+
+export function formatFailureSummaryLines(failureSummary, { indent = "  ", maxItemsPerCommand = 3 } = {}) {
+  const list = Array.isArray(failureSummary) ? failureSummary : [];
+  return list.map((f) => {
+    const autoSuffix = f.kind === "auto" ? ` (${AUTO_DETECTED_SKIP_HINT})` : "";
+    if (f.infra) {
+      return `${indent}${f.command} → [infrastructure] ${f.infraReason || "infrastructure failure"}${autoSuffix}`;
+    }
+    const items = Array.isArray(f.items) ? f.items.slice(0, maxItemsPerCommand) : [];
+    const total = Number.isFinite(f.totalCount) ? f.totalCount : items.length;
+    const extra = total > items.length ? `, +${total - items.length} more` : "";
+    const libHint = f.nodeModulesOnly ? ` [${NODE_MODULES_ONLY_TS_NOTE}]` : "";
+    if (items.length) {
+      return `${indent}${f.command} → ${items.join(", ")}${extra}${libHint}${autoSuffix}`;
+    }
+    const detail = f.note || (f.exitCode != null ? `exit ${f.exitCode}` : "failed");
+    const suffix = f.kind === "auto" && !detail.includes(AUTO_DETECTED_SKIP_HINT) ? autoSuffix : "";
+    return `${indent}${f.command} → ${detail}${suffix}`;
+  });
+}
+
+// Exact stop message from Part 1 (1.5) + Part 3 (3.3) fix prompt pointer:
+//   One choice (Part 1 or infra failure — no "Choose one:"):
+//     BASELINE CHECK: <N> checks already fail before the mission starts (list below).
+//       Fix them first, then run: ap run   (Recommended)
+//   Two choices (Part 4 when acceptAvailable && !hasInfraFailure):
+//     BASELINE CHECK: <N> checks already fail before the mission starts (list below).
+//     Choose one:
+//       1) Fix them first, then run: ap run   (Recommended)
+//       2) Continue with the old failures: ap run --accept-baseline
+export function formatBaselineStopMessage(classified, { acceptAvailable = false, fixPromptPath = null } = {}) {
+  const failedCount = classified?.failedCount ?? (Array.isArray(classified?.failureSummary) ? classified.failureSummary.length : 0);
+  const hasInfraFailure = classified?.hasInfraFailure === true;
+  const lines = [
+    `BASELINE CHECK: ${failedCount} checks already fail before the mission starts (list below).`,
+  ];
+  if (acceptAvailable && !hasInfraFailure) {
+    lines.push("Choose one:");
+    lines.push("  1) Fix them first, then run: ap run   (Recommended)");
+    lines.push("  2) Continue with the old failures: ap run --accept-baseline");
+  } else {
+    lines.push("  Fix them first, then run: ap run   (Recommended)");
+  }
+  if (hasInfraFailure) {
+    lines.push("Note: Infrastructure failure(s) detected — fix the environment/command first (cannot be accepted).");
+  }
+  if (typeof fixPromptPath === "string" && fixPromptPath.trim()) {
+    lines.push(`Ready-to-paste fix prompt: ${fixPromptPath.trim()}`);
+  }
+  const summaryLines = formatFailureSummaryLines(classified?.failureSummary || [], { indent: "  " });
+  if (summaryLines.length) {
+    lines.push("", "Failing before the mission starts:", ...summaryLines);
+  }
+  return lines.join("\n");
+}
+
+export function formatBaselineReportSection(classified, { acceptAvailable = false, fixPromptPath = null } = {}) {
+  return `\n## Baseline Check Failed\n\n\`\`\`\n${formatBaselineStopMessage(classified, { acceptAvailable, fixPromptPath })}\n\`\`\`\n`;
+}
+
+// Redact secrets in baseline fix output by reusing verifier-browser's
+// redactBrowserOutput (credential-named env values + JWT + auth/apikey/cookie),
+// also catching inline `SECRET_NAME=value` tokens that appear directly in logs.
+export function redactBaselineText(text, secrets = {}, credentialVars = null) {
+  const raw = String(text ?? "");
+  const merged = { ...(secrets && typeof secrets === "object" ? secrets : {}) };
+  const inlineRe = /\b([A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASS|COOKIE|AUTH)[A-Z0-9_]*)\s*=\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"'`<>\r\n]{4,}))/gi;
+  for (const m of raw.matchAll(inlineRe)) {
+    const name = m[1];
+    const val = m[2] || m[3] || m[4];
+    if (name && val && val.length >= 8 && !merged[name]) {
+      merged[name] = val;
+    }
+  }
+  let out = redactBrowserOutput(raw, merged, credentialVars);
+  // Also redact short (4-7 char) inline secret assignments that are below redactBrowserOutput's 8-char env threshold.
+  out = out.replace(
+    /\b([A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASS|COOKIE|AUTH)[A-Z0-9_]*)(=)(?:"([^"\r\n]{4,7})"|'([^'\r\n]{4,7})'|([^\s"'`<>\r\n]{4,7}))/gi,
+    (full, name, eq, v1, v2, v3) => {
+      const v = v1 || v2 || v3 || "";
+      if (v.startsWith("<") && v.endsWith(">")) return full;
+      return `${name}${eq}<${name}>`;
+    }
+  );
+  return out;
+}
+
+// Extract detailed error lines from a failing command's log for BASELINE-FIX.md:
+// - tsc / lint / build: file:line code message lines
+// - test runs: failing test titles + first error line
+// - fallback: error/fail-matching lines or trailing lines
+export function extractDetailedErrorLinesFromLog(logText) {
+  const clean = stripAnsi(logText);
+  if (!clean.trim()) return [];
+  const rawLines = clean.split(/\r?\n/);
+
+  const structured = [];
+  const seen = new Set();
+  const pushUnique = (line) => {
+    const trimmed = String(line || "").trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    structured.push(trimmed);
+  };
+
+  // 1. TypeScript errors (full `file:line code message` line)
+  for (const rawLine of rawLines) {
+    const line = rawLine.trim();
+    const m1 = line.match(/^([^\s(:]+)\((\d+),\d+\):\s*error\s+(TS\d+):\s*(.+)$/i);
+    if (m1) {
+      pushUnique(`${m1[1]}:${m1[2]} ${m1[3]} ${m1[4]}`);
+      continue;
+    }
+    const m2 = line.match(/^([^\s:]+):(\d+):\d+\s*-\s*error\s+(TS\d+):\s*(.+)$/i);
+    if (m2) {
+      pushUnique(`${m2[1]}:${m2[2]} ${m2[3]} ${m2[4]}`);
+      continue;
+    }
+  }
+  if (structured.length > 0) return structured;
+
+  // 2. Test runner failures: failing test titles + first error line
+  try {
+    const titles = parseFailingTestTitles(clean);
+    const errorsMap = parseFailingTestErrors(clean);
+    if (Array.isArray(titles) && titles.length > 0) {
+      for (const t of titles) {
+        const k = `${t.file || ""}\0${t.title || ""}`;
+        const err = errorsMap instanceof Map ? errorsMap.get(k) : null;
+        const label = t.file ? `${t.file} > ${t.title}` : t.title;
+        pushUnique(err ? `${label} — ${err}` : label);
+      }
+    } else {
+      const extracted = extractGateTestFailures(clean);
+      if (extracted && Array.isArray(extracted.failures) && extracted.failures.length > 0) {
+        for (const f of extracted.failures) {
+          pushUnique(f.firstCheck ? `${f.file} — ${f.firstCheck}` : f.file);
+        }
+      }
+    }
+  } catch { /* best-effort */ }
+  if (structured.length > 0) return structured;
+
+  // 3. Lint / build / generic error lines
+  for (const rawLine of rawLines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/\berror\b|\bTS\d+\b|^FAIL\b|\bfailed\b|AssertionError|TypeError|SyntaxError|ReferenceError|RangeError|Exception/i.test(line)) {
+      pushUnique(line);
+    }
+  }
+  if (structured.length > 0) return structured;
+
+  // 4. Last non-empty lines fallback
+  return rawLines.map((l) => l.trim()).filter(Boolean).slice(-20);
+}
+
+// Part 3 (3.1–3.2): Pure builder for BASELINE-FIX.md — a ready-to-paste prompt
+// for any model to fix pre-existing baseline failures outside the skill.
+export function buildBaselineFixPrompt(classified, {
+  repoRoot = null,
+  readLog = defaultReadLog,
+  secrets = {},
+  credentialVars = null,
+  maxLines = DEFAULT_BASELINE_FIX_MAX_LINES,
+} = {}) {
+  const results = Array.isArray(classified?.results) ? classified.results : [];
+  const codeFailures = results.filter((r) => !r.ok && !r.infra);
+  const infraFailures = results.filter((r) => !r.ok && r.infra);
+  const cap = Number.isInteger(maxLines) && maxLines > 0 ? maxLines : DEFAULT_BASELINE_FIX_MAX_LINES;
+  let remaining = cap;
+
+  const relLogPath = (logFile) => {
+    if (!logFile || typeof logFile !== "string") return "baseline log";
+    if (repoRoot) {
+      const rel = path.relative(repoRoot, logFile).replace(/\\/g, "/");
+      if (rel && !rel.startsWith("..")) return rel;
+    }
+    return logFile.replace(/\\/g, "/");
+  };
+
+  const out = [
+    "# Baseline Check Failures — Fix Prompt",
+    "",
+    "The repository had failing baseline checks before this mission started. Fix only the listed errors below.",
+  ];
+
+  if (codeFailures.length > 0) {
+    out.push("", "## Failing Commands");
+    for (const r of codeFailures) {
+      const kindTag = r.kind || "gate";
+      const autoHint = r.kind === "auto" ? ` (${AUTO_DETECTED_SKIP_HINT})` : "";
+      out.push("", `### \`${r.command}\` [${kindTag}]${autoHint}`);
+      if (r.nodeModulesOnly) {
+        out.push(`Note: ${NODE_MODULES_ONLY_TS_NOTE}`);
+      }
+      const rawLog = (r.logFile ? readLog(r.logFile) : "") || String(r.tail || "");
+      const redactedLog = redactBaselineText(rawLog, secrets, credentialVars);
+      const errorLines = extractDetailedErrorLinesFromLog(redactedLog);
+      const emitted = remaining > 0 ? errorLines.slice(0, remaining) : [];
+      remaining = Math.max(0, remaining - emitted.length);
+      const omitted = errorLines.length - emitted.length;
+
+      out.push("```");
+      if (emitted.length > 0) {
+        out.push(...emitted);
+      } else if (omitted === 0) {
+        out.push(`(exit ${r.exitCode ?? "?"}; see ${relLogPath(r.logFile)})`);
+      }
+      if (omitted > 0) {
+        out.push(`(+${omitted} more, see ${relLogPath(r.logFile)})`);
+      }
+      out.push("```");
+    }
+  }
+
+  if (infraFailures.length > 0) {
+    out.push("", "## Environment problems (not code)");
+    out.push("Do NOT change code for these environment problems — fix the environment/tooling or exclude them in config:");
+    for (const r of infraFailures) {
+      const reason = redactBaselineText(r.infraReason || "infrastructure failure", secrets, credentialVars);
+      const autoHint = r.kind === "auto" ? ` (${AUTO_DETECTED_SKIP_HINT})` : "";
+      out.push(`- \`${r.command}\`: ${reason}${autoHint}`);
+    }
+  }
+
+  out.push(
+    "",
+    "## Rules",
+    "- Fix only the listed errors.",
+    "- No behaviour changes or new features.",
+    "- Do not weaken tests (no skip, no deleted assertions).",
+    "- Run each listed command until it passes and show the output.",
+    "- Report changed files and why.",
+    ""
+  );
+
+  return out.join("\n");
+}
+
+// ── Part 4: structured diagnostics, acceptance, comparison & final report ──
+
+export function normalizeDiagnosticPath(file, repoRoot = null) {
+  let p = typeof file === "string" ? file.trim() : "";
+  if (!p) return "";
+  p = p.replace(/\\/g, "/");
+  if (repoRoot) {
+    const root = String(repoRoot).replace(/\\/g, "/").replace(/\/+$/, "");
+    if (root && (p === root || p.startsWith(root + "/"))) {
+      p = p.slice(root.length).replace(/^\/+/, "");
+    }
+  }
+  p = p.replace(/^\.\/+/, "");
+  return p;
+}
+
+export function normalizeDiagnosticMessage(message, repoRoot = null) {
+  let text = String(message ?? "");
+  if (repoRoot) {
+    const root = String(repoRoot).replace(/\\/g, "/").replace(/\/+$/, "");
+    if (root) text = text.replaceAll(root + "/", "").replaceAll(root, "");
+  }
+  // Strip line/column numbers so line shifts do not change diagnostic identity.
+  text = text
+    .replace(/\(\d+,\s*\d+\)/g, "(<loc>)")
+    .replace(/:\d+:\d+\b/g, ":<loc>")
+    .replace(/\bline\s+\d+(?:,\s*col(?:umn)?\s+\d+)?\b/gi, "line <loc>");
+  return normalizeErrorMessage(text);
+}
+
+export function diagnosticKey(d) {
+  if (!d || typeof d !== "object") return "";
+  return `${d.command || ""}\0${d.file || ""}\0${d.code || ""}\0${d.message || ""}`;
+}
+
+export function testEntryKey(e) {
+  if (!e || typeof e !== "object") return "";
+  const file = normalizeKnownFailurePath(e.file || "");
+  const title = typeof e.title === "string" ? e.title.trim() : "";
+  const err = typeof e.error === "string" ? e.error.trim() : "";
+  return `${file}\0${title}\0${err}`;
+}
+
+// Parse structured diagnostics from a failing non-test command (tsc, eslint, build).
+// Returns [] when output cannot be parsed -> callers fail closed.
+export function parseNonTestDiagnostics(command, logText, repoRoot = null) {
+  const clean = stripAnsi(logText);
+  if (!clean.trim()) return [];
+  const cmd = String(command || "").trim();
+  const rawLines = clean.split(/\r?\n/);
+  const diagnostics = [];
+  const seen = new Set();
+
+  const addDiag = (file, code, msg) => {
+    const normFile = normalizeDiagnosticPath(file, repoRoot);
+    const normCode = String(code || "").trim();
+    const normMsg = normalizeDiagnosticMessage(msg, repoRoot);
+    if (!normMsg) return;
+    if (!normFile && !normCode) return;
+    const d = { command: cmd, file: normFile, code: normCode, message: normMsg };
+    const k = diagnosticKey(d);
+    if (seen.has(k)) return;
+    seen.add(k);
+    diagnostics.push(d);
+  };
+
+  // 1. TypeScript (tsc): `file(line,col): error TS####: msg` or `file:line:col - error TS####: msg`
+  for (const rawLine of rawLines) {
+    const line = rawLine.trim();
+    const m1 = line.match(/^([^\s(:]+)\(\d+,\d+\):\s*error\s+(TS\d+):\s*(.+)$/i);
+    if (m1) {
+      addDiag(m1[1], m1[2].toUpperCase(), m1[3]);
+      continue;
+    }
+    const m2 = line.match(/^([^\s:]+):\d+:\d+\s*-\s*error\s+(TS\d+):\s*(.+)$/i);
+    if (m2) {
+      addDiag(m2[1], m2[2].toUpperCase(), m2[3]);
+      continue;
+    }
+  }
+  if (diagnostics.length > 0) return diagnostics;
+
+  // 2. ESLint unix format: `file:line:col: msg [Error/rule]`
+  for (const rawLine of rawLines) {
+    const line = rawLine.trim();
+    const um = line.match(/^([^\s:]+):\d+:\d+:\s*(.+?)\s+\[Error(?:\/([^\]]+))?\]$/);
+    if (um) {
+      addDiag(um[1], um[3] || "eslint", um[2]);
+    }
+  }
+  if (diagnostics.length > 0) return diagnostics;
+
+  // 3. ESLint stylish format: file header line followed by `  line:col  error  msg  rule`
+  let currentFile = null;
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      currentFile = null;
+      continue;
+    }
+    const sm = rawLine.match(/^\s+\d+:\d+\s+error\s+(.+?)(?:\s{2,}([\w@/-]+))?\s*$/);
+    if (sm && currentFile) {
+      addDiag(currentFile, sm[2] || "eslint", sm[1]);
+      continue;
+    }
+    if (!/^\s/.test(rawLine) && /\.[a-z0-9]{1,8}$/i.test(trimmed) && !/\s/.test(trimmed)) {
+      currentFile = trimmed;
+    }
+  }
+  if (diagnostics.length > 0) return diagnostics;
+
+  // 4. Generic build/compiler fallback: `file:line:col: error: msg` or `Module not found: ...`
+  for (const rawLine of rawLines) {
+    const line = rawLine.trim();
+    const gm = line.match(/^([^\s:]+\.[a-z0-9]{1,8}):\d+(?::\d+)?:\s*(?:error(?:\s+([A-Z0-9_-]+))?:\s*)?(.+)$/i);
+    if (gm && !/^https?:\/\//i.test(line)) {
+      addDiag(gm[1], gm[2] || "build-error", gm[3]);
+      continue;
+    }
+    const modNotFound = line.match(/^(Module not found):\s*(.+)$/i);
+    if (modNotFound) {
+      addDiag("", "MODULE_NOT_FOUND", modNotFound[2]);
+    }
+  }
+  return diagnostics;
+}
+
+export function extractAcceptedTestEntries(logText, repoRoot = null) {
+  const clean = stripAnsi(logText);
+  if (!clean.trim()) return [];
+  const entries = [];
+  const seen = new Set();
+  const pushEntry = (file, title, error) => {
+    const normFile = normalizeKnownFailurePath(normalizeDiagnosticPath(file, repoRoot));
+    if (!normFile) return;
+    const normTitle = typeof title === "string" ? title.trim() : "";
+    const normErr = error ? normalizeDiagnosticMessage(error, repoRoot) : "";
+    const entry = {
+      file: normFile,
+      ...(normTitle ? { title: normTitle } : {}),
+      ...(normErr ? { error: normErr } : {}),
+    };
+    const k = testEntryKey(entry);
+    if (seen.has(k)) return;
+    seen.add(k);
+    entries.push(entry);
+  };
+
+  try {
+    const titles = parseFailingTestTitles(clean);
+    const errorsMap = parseFailingTestErrors(clean);
+    if (Array.isArray(titles) && titles.length > 0) {
+      for (const t of titles) {
+        const k = `${t.file || ""}\0${t.title || ""}`;
+        const err = errorsMap instanceof Map ? errorsMap.get(k) : "";
+        pushEntry(t.file, t.title, err || "");
+      }
+    }
+  } catch { /* fallback below */ }
+
+  if (entries.length === 0) {
+    try {
+      const extracted = extractGateTestFailures(clean);
+      for (const f of extracted?.failures || []) {
+        pushEntry(f.file, f.title || "", f.firstCheck || "");
+      }
+    } catch { /* ignore */ }
+  }
+  return entries;
+}
+
+export function compareNonTestDiagnostics({ command, currentDiagnostics = [], acceptedDiagnostics = [] }) {
+  const cmd = String(command || "").trim();
+  const acceptedForCmd = (Array.isArray(acceptedDiagnostics) ? acceptedDiagnostics : [])
+    .filter((d) => d && String(d.command || "").trim() === cmd);
+  const current = Array.isArray(currentDiagnostics) ? currentDiagnostics : [];
+  if (current.length === 0) {
+    return {
+      status: "unparseable",
+      allKnown: false,
+      known: [],
+      newDiagnostics: [],
+      resolved: [],
+    };
+  }
+  const acceptedKeys = new Set(acceptedForCmd.map(diagnosticKey));
+  const currentKeys = new Set(current.map(diagnosticKey));
+  const known = [];
+  const newDiagnostics = [];
+  for (const d of current) {
+    if (acceptedKeys.has(diagnosticKey(d))) known.push(d);
+    else newDiagnostics.push(d);
+  }
+  const resolved = acceptedForCmd.filter((d) => !currentKeys.has(diagnosticKey(d)));
+  return {
+    status: newDiagnostics.length === 0 ? "all_known" : "has_new",
+    allKnown: newDiagnostics.length === 0,
+    known,
+    newDiagnostics,
+    resolved,
+  };
+}
+
+export function prepareBaselineAcceptance(classified, { repoRoot = null, readLog = defaultReadLog } = {}) {
+  if (!classified || classified.ok === true) {
+    return { ok: false, reason: "already_green", message: "Baseline check is already green; nothing to accept." };
+  }
+  if (classified.hasInfraFailure === true) {
+    return {
+      ok: false,
+      reason: "infrastructure_failure",
+      message: "Cannot accept baseline: infrastructure failure(s) detected and can never be accepted.",
+    };
+  }
+  const failedResults = (Array.isArray(classified.results) ? classified.results : []).filter((r) => r && !r.ok);
+  const testEntries = [];
+  const nonTestDiagnostics = [];
+  const unparseableCommands = [];
+
+  for (const r of failedResults) {
+    const rawLog = (r.logFile ? readLog(r.logFile) : "") || String(r.tail || "");
+    const kind = classifyGateCommandKind(r.command);
+    if (kind === "test") {
+      const parsedTests = extractAcceptedTestEntries(rawLog, repoRoot);
+      if (!parsedTests.length) unparseableCommands.push(r.command);
+      else testEntries.push(...parsedTests);
+    } else {
+      const parsedDiags = parseNonTestDiagnostics(r.command, rawLog, repoRoot);
+      if (!parsedDiags.length) unparseableCommands.push(r.command);
+      else nonTestDiagnostics.push(...parsedDiags);
+    }
+  }
+
+  if (unparseableCommands.length > 0) {
+    return {
+      ok: false,
+      reason: "unparseable_output",
+      unparseableCommands,
+      message: `Cannot accept baseline: output from ${unparseableCommands.join(", ")} could not be parsed into structured diagnostics.`,
+    };
+  }
+  return {
+    ok: true,
+    testEntries,
+    nonTestDiagnostics,
+    accepted: nonTestDiagnostics,
+  };
+}
+
+export function formatAcceptedBaselineLines(baselineCheck, { indent = "  " } = {}) {
+  if (!baselineCheck || baselineCheck.status !== "accepted") return [];
+  const resolvedKeys = new Set((Array.isArray(baselineCheck.resolved) ? baselineCheck.resolved : []).map(diagnosticKey));
+  const resolvedTestKeys = new Set((Array.isArray(baselineCheck.resolvedTests) ? baselineCheck.resolvedTests : []).map(testEntryKey));
+  const lines = [];
+  for (const t of Array.isArray(baselineCheck.acceptedTests) ? baselineCheck.acceptedTests : []) {
+    const res = resolvedTestKeys.has(testEntryKey(t)) ? " [resolved]" : "";
+    const title = t.title ? ` > ${t.title}` : "";
+    const err = t.error ? ` — ${t.error}` : "";
+    lines.push(`${indent}[test] ${t.file}${title}${err}${res}`);
+  }
+  for (const d of Array.isArray(baselineCheck.accepted) ? baselineCheck.accepted : []) {
+    const res = resolvedKeys.has(diagnosticKey(d)) ? " [resolved]" : "";
+    const loc = d.file ? `${d.file} ` : "";
+    const code = d.code ? `${d.code} ` : "";
+    lines.push(`${indent}[${d.command}] ${loc}${code}${d.message}${res}`);
+  }
+  return lines;
+}
+
+export function formatAcceptedBaselineReportSection(baselineCheck) {
+  const lines = formatAcceptedBaselineLines(baselineCheck, { indent: "- " });
+  if (!lines.length) return "";
+  return `\n## ${COMPLETED_WITH_ACCEPTED_BASELINE}\n\nAccepted baseline failures:\n${lines.join("\n")}\n`;
+}

@@ -2102,6 +2102,73 @@ export function guardBeforeSnapshotAllows(argumentList,commandIndex,discardForm,
   }catch(e){return false;}
 }
 
+// Backlog #4 (2026-12-06): read-only `git tag` queries (bare `git tag`,
+// `git tag -l/--list`, `git tag -v/--verify`, or pure listing flags like
+// `--sort`/`--points-at`/`--contains` with no tag-creation operand and no
+// mutating flags) are read-only inspections, never history/ref mutations.
+// Closure-free by design (parameters only; no module-scope reads) so the
+// generated PATH-shim wrapper can embed this function verbatim via
+// `.toString()`, keeping the wrapper and classifyGitBlocks in lockstep.
+// Any mutating flag (-a/-s/-u/-f/-d/-m/-F/-e/--create-reflog/--cleanup),
+// any positional operand without -l/--list/-v/--verify, or any unrecognised
+// flag fails closed (returns false).
+export function isReadOnlyTagCommand(argumentList,commandIndex){
+  if(!Array.isArray(argumentList)||typeof commandIndex!=="number"||commandIndex<0) return false;
+  if(String(argumentList[commandIndex]||"").toLowerCase()!=="tag") return false;
+  const rest=argumentList.slice(commandIndex+1);
+  const MUTATING_FLAGS=new Set([
+    "-a","--annotate","-s","--sign","-u","--local-user",
+    "-f","--force","-d","--delete","-m","--message",
+    "-F","--file","-e","--edit","--create-reflog","--cleanup"
+  ]);
+  const LIST_OR_VERIFY_FLAGS=new Set(["-l","--list","-v","--verify","-h","--help"]);
+  const REQUIRED_VALUE_FLAGS=new Set(["--sort","--format"]);
+  const OPTIONAL_VALUE_FLAGS=new Set([
+    "--contains","--no-contains","--merged","--no-merged","--points-at"
+  ]);
+  const BOOLEAN_READONLY_FLAGS=new Set([
+    "-i","--ignore-case","--omit-empty","--column","--no-column","--color","--no-color"
+  ]);
+  let explicitListOrVerify=false;
+  let positionalCount=0;
+  let afterSep=false;
+  for(let i=0;i<rest.length;i+=1){
+    const token=String(rest[i]);
+    if(afterSep){positionalCount+=1;continue;}
+    if(token==="--"){afterSep=true;continue;}
+    if(token.charAt(0)==="-"){
+      const eq=token.indexOf("=");
+      const base=eq>=0?token.slice(0,eq):token;
+      if(MUTATING_FLAGS.has(base)) return false;
+      if(/^-[A-Za-z]+$/.test(token)&&/[asufdmFe]/.test(token.slice(1))) return false;
+      if(LIST_OR_VERIFY_FLAGS.has(base)){explicitListOrVerify=true;continue;}
+      if(/^-n\d*$/.test(token)){
+        if(token==="-n"&&i+1<rest.length&&/^\d+$/.test(String(rest[i+1]))) i+=1;
+        continue;
+      }
+      if(REQUIRED_VALUE_FLAGS.has(base)){
+        if(eq<0){
+          if(i+1>=rest.length) return false;
+          i+=1;
+        }
+        continue;
+      }
+      if(OPTIONAL_VALUE_FLAGS.has(base)){
+        if(eq<0&&i+1<rest.length&&String(rest[i+1]).charAt(0)!=="-") i+=1;
+        continue;
+      }
+      if(BOOLEAN_READONLY_FLAGS.has(base)) continue;
+      if(/^-[lvih]+$/.test(token)){
+        if(token.indexOf("l")>=0||token.indexOf("v")>=0||token.indexOf("h")>=0) explicitListOrVerify=true;
+        continue;
+      }
+      return false;
+    }
+    positionalCount+=1;
+  }
+  return explicitListOrVerify||positionalCount===0;
+}
+
 export function createGitMutationGuard(runDir,repositoryRoot=null){
   const guardDir=path.join(runDir,"git-guard");
   fs.mkdirSync(guardDir,{recursive:true});
@@ -2124,14 +2191,14 @@ export function createGitMutationGuard(runDir,repositoryRoot=null){
   // explicitWrapperSource() sets on purpose to drop the orchestrator's own entries.
   const wrapper=path.join(guardDir,"git-guard.mjs");
   const blockedList=JSON.stringify([...BLOCKED_SUBCOMMANDS]);
-  fs.writeFileSync(wrapper,`import fs from "node:fs"; import path from "node:path"; import {spawnSync} from "node:child_process"; import crypto from "node:crypto"; import {fileURLToPath} from "node:url";\nconst SCOPE_FILE=new URL("./git-scope.conf",import.meta.url);const GUARD_LOG=(()=>{const inherited=process.env.AUTOPILOT_GIT_GUARD_LOG;if(typeof inherited===\"string\"&&(process.platform===\"win32\"?inherited.toUpperCase()===\"NUL\":inherited===\"/dev/null\"))return inherited;return fileURLToPath(new URL(\"./blocked.log\",import.meta.url));})();const REAL_GIT=${JSON.stringify(realGit)};const GUARD_ENV_ALLOWLIST=${JSON.stringify(GUARD_ENV_ALLOWLIST)};if(process.argv[2]==="--autopilot-hook-scope-check"){let allow=false;try{allow=classifyGuardTarget(process.cwd(),SCOPE_FILE,process.env,REAL_GIT)==="outside";}catch{allow=false;}process.exit(allow?0:1);}\nif(process.argv[2]===\"--autopilot-hook-target\"){let t=\"unproven\";try{t=classifyGuardTarget(process.cwd(),SCOPE_FILE,process.env,REAL_GIT);}catch{}process.stdout.write(t);process.exit(0);}\nconst args=process.argv.slice(2);\nconst blocked=new Set(${blockedList});\nconst GLOBAL_VALUE_FLAGS=new Set(["-C","-c","--git-dir","--work-tree","--namespace","--super-prefix","--config-env"]);\nconst GLOBAL_VALUE_PREFIXES=[\"--git-dir=\",\"--work-tree=\",\"--namespace=\",\"--super-prefix=\",\"--config-env=\"];\nconst SAFE_SYMBOLIC_REF_OPTIONS=new Set([\"--quiet\",\"-q\",\"--short\",\"--no-recurse\"]);\nfunction isSafeSymbolicRefQuery(argumentList,commandIndex){\nlet operand=null;\nfor(let i=commandIndex+1;i<argumentList.length;i+=1){\nconst token=argumentList[i];\nif(token.startsWith(\"-\")){if(!SAFE_SYMBOLIC_REF_OPTIONS.has(token))return false;continue;}\nif(operand!==null)return false;\noperand=token;\n}\nreturn operand===\"HEAD\"||(typeof operand===\"string\"&&operand.startsWith(\"refs/\")&&operand.length>5);\n}\nconst MUTATING_BRANCH=new Set(["-d","-D","-m","-M","-c","-C","-f","--force","--delete","--move","--copy","--set-upstream-to","-u","--unset-upstream"]);\nconst READONLY_BRANCH_QUERY=new Set(["--list","-l","--show-current","--contains","--no-contains","--merged","--no-merged","--points-at","--format","-v","--verbose","-a","--all","-r","--remotes","--column","--sort"]);\nlet subcommandIndex=-1;\nfor(let index=0;index<args.length;index+=1){\n  const argument=args[index];\n  if(GLOBAL_VALUE_FLAGS.has(argument)){index+=1;continue;}\n  if(GLOBAL_VALUE_PREFIXES.some(prefix=>argument.startsWith(prefix)))continue;\n  if(argument.startsWith("-"))continue;\n  subcommandIndex=index;\n  break;\n}\nconst subcommand=subcommandIndex>=0?args[subcommandIndex]:null;\nlet readOnlyBranch=false;\nif(subcommand==="branch"){\n  const rest=args.slice(subcommandIndex+1);\n  readOnlyBranch=rest.some(a=>READONLY_BRANCH_QUERY.has(a.split("=")[0]))||(rest.every(a=>a.startsWith("-"))&&rest.every(a=>!MUTATING_BRANCH.has(a.split("=")[0])));\n}\nconst safeSymbolicRefQuery=subcommand===\"symbolic-ref\"&&subcommandIndex>=0&&isSafeSymbolicRefQuery(args,subcommandIndex);\nconst guardBlocks=!!(subcommand && blocked.has(subcommand) && !(subcommand===\"branch\"&&readOnlyBranch) && !safeSymbolicRefQuery);\nlet allowOutsideProtected=false;\nlet blockTarget="unproven";\nconst sanitizedArgs=stripOverridingConfigArgs(args,subcommandIndex);\nlet discardForm=null;\ntry{discardForm=classifyWorktreeDiscarding(args,subcommandIndex,function(operand){try{const allowNames={};for(let k=0;k<GUARD_ENV_ALLOWLIST.length;k+=1){allowNames[String(GUARD_ENV_ALLOWLIST[k]).toUpperCase()]=true;}const probeEnv={};const srcEnv=process.env||{};for(const name of Object.keys(srcEnv)){if(allowNames[String(name).toUpperCase()]){probeEnv[name]=srcEnv[name];}}const r=spawnSync(REAL_GIT,["rev-parse","--verify","--quiet",String(operand)+"^{commit}"],{stdio:["ignore","pipe","pipe"],timeout:5000,env:probeEnv,shell:false});return r.status===0;}catch(e){return false;}});}catch(e){discardForm=null;}\nif((guardBlocks||discardForm)&&SCOPE_FILE){\n  let probeCwd=process.cwd();\n  let gitDirOverride=null;\n  let workTreeOverride=null;\n  for(let index=0;index<args.length;index+=1){\n    const argument=args[index];\n    if(argument==="-C"){const target=args[index+1];if(typeof target==="string"&&target)probeCwd=path.resolve(probeCwd,target);index+=1;continue;}\n    if(argument==="--git-dir"){gitDirOverride=args[index+1];index+=1;continue;}\n    if(argument.startsWith("--git-dir=")){gitDirOverride=argument.slice("--git-dir=".length);continue;}\n    if(argument==="--work-tree"){workTreeOverride=args[index+1];index+=1;continue;}\n    if(argument.startsWith("--work-tree=")){workTreeOverride=argument.slice("--work-tree=".length);continue;}\n  }\n  const probeEnv={...process.env};\n  if(typeof gitDirOverride==="string"&&gitDirOverride)probeEnv.GIT_DIR=gitDirOverride;\n  if(typeof workTreeOverride==="string"&&workTreeOverride)probeEnv.GIT_WORK_TREE=workTreeOverride;\n  try{const wrappedClassification=classifyGuardTarget(probeCwd,SCOPE_FILE,probeEnv,REAL_GIT);allowOutsideProtected=wrappedClassification==="outside";blockTarget=allowOutsideProtected?"unproven":wrappedClassification;}catch{allowOutsideProtected=false;blockTarget="unproven";}\n}\nlet snapshotAllowsRestore=false;\ntry{if(discardForm&&!guardBlocks&&!allowOutsideProtected){snapshotAllowsRestore=guardBeforeSnapshotAllows(args,subcommandIndex,discardForm,SCOPE_FILE.href,REAL_GIT,GUARD_ENV_ALLOWLIST)===true;}}catch{snapshotAllowsRestore=false;}\nif((guardBlocks||discardForm)&&!allowOutsideProtected&&!snapshotAllowsRestore){\n  fs.appendFileSync(GUARD_LOG,JSON.stringify({time:new Date().toISOString(),args:args,layer:"path-shim",subcommand:subcommand,reason:discardForm?"worktree-restore":"history-ref-mutation",form:discardForm||subcommand,target:blockTarget})+"\\n");\n  console.error("AUTOPILOT GIT GUARD: '"+subcommand+"' is forbidden ("+(discardForm?"worktree restore":"history/ref mutation")+").");\n  process.exit(97);\n}\nconst env={...process.env,GIT_PAGER:"cat",PAGER:"cat",GIT_TERMINAL_PROMPT:"0"};\nconst result=spawnSync(REAL_GIT,["--no-pager",...sanitizedArgs],{stdio:"inherit",shell:false,env});\nif(result.error){console.error(result.error.message);process.exit(127);}\nprocess.exit(result.status??1);\n`);
+  fs.writeFileSync(wrapper,`import fs from "node:fs"; import path from "node:path"; import {spawnSync} from "node:child_process"; import crypto from "node:crypto"; import {fileURLToPath} from "node:url";\nconst SCOPE_FILE=new URL("./git-scope.conf",import.meta.url);const GUARD_LOG=(()=>{const inherited=process.env.AUTOPILOT_GIT_GUARD_LOG;if(typeof inherited===\"string\"&&(process.platform===\"win32\"?inherited.toUpperCase()===\"NUL\":inherited===\"/dev/null\"))return inherited;return fileURLToPath(new URL(\"./blocked.log\",import.meta.url));})();const REAL_GIT=${JSON.stringify(realGit)};const GUARD_ENV_ALLOWLIST=${JSON.stringify(GUARD_ENV_ALLOWLIST)};if(process.argv[2]==="--autopilot-hook-scope-check"){let allow=false;try{allow=classifyGuardTarget(process.cwd(),SCOPE_FILE,process.env,REAL_GIT)==="outside";}catch{allow=false;}process.exit(allow?0:1);}\nif(process.argv[2]===\"--autopilot-hook-target\"){let t=\"unproven\";try{t=classifyGuardTarget(process.cwd(),SCOPE_FILE,process.env,REAL_GIT);}catch{}process.stdout.write(t);process.exit(0);}\nconst args=process.argv.slice(2);\nconst blocked=new Set(${blockedList});\nconst GLOBAL_VALUE_FLAGS=new Set(["-C","-c","--git-dir","--work-tree","--namespace","--super-prefix","--config-env"]);\nconst GLOBAL_VALUE_PREFIXES=[\"--git-dir=\",\"--work-tree=\",\"--namespace=\",\"--super-prefix=\",\"--config-env=\"];\nconst SAFE_SYMBOLIC_REF_OPTIONS=new Set([\"--quiet\",\"-q\",\"--short\",\"--no-recurse\"]);\nfunction isSafeSymbolicRefQuery(argumentList,commandIndex){\nlet operand=null;\nfor(let i=commandIndex+1;i<argumentList.length;i+=1){\nconst token=argumentList[i];\nif(token.startsWith(\"-\")){if(!SAFE_SYMBOLIC_REF_OPTIONS.has(token))return false;continue;}\nif(operand!==null)return false;\noperand=token;\n}\nreturn operand===\"HEAD\"||(typeof operand===\"string\"&&operand.startsWith(\"refs/\")&&operand.length>5);\n}\nconst MUTATING_BRANCH=new Set(["-d","-D","-m","-M","-c","-C","-f","--force","--delete","--move","--copy","--set-upstream-to","-u","--unset-upstream"]);\nconst READONLY_BRANCH_QUERY=new Set(["--list","-l","--show-current","--contains","--no-contains","--merged","--no-merged","--points-at","--format","-v","--verbose","-a","--all","-r","--remotes","--column","--sort"]);\nlet subcommandIndex=-1;\nfor(let index=0;index<args.length;index+=1){\n  const argument=args[index];\n  if(GLOBAL_VALUE_FLAGS.has(argument)){index+=1;continue;}\n  if(GLOBAL_VALUE_PREFIXES.some(prefix=>argument.startsWith(prefix)))continue;\n  if(argument.startsWith("-"))continue;\n  subcommandIndex=index;\n  break;\n}\nconst subcommand=subcommandIndex>=0?args[subcommandIndex]:null;\nlet readOnlyBranch=false;\nif(subcommand==="branch"){\n  const rest=args.slice(subcommandIndex+1);\n  readOnlyBranch=rest.some(a=>READONLY_BRANCH_QUERY.has(a.split("=")[0]))||(rest.every(a=>a.startsWith("-"))&&rest.every(a=>!MUTATING_BRANCH.has(a.split("=")[0])));\n}\nconst safeSymbolicRefQuery=subcommand===\"symbolic-ref\"&&subcommandIndex>=0&&isSafeSymbolicRefQuery(args,subcommandIndex);\nconst readOnlyTag=subcommand===\"tag\"&&subcommandIndex>=0&&isReadOnlyTagCommand(args,subcommandIndex);\nconst guardBlocks=!!(subcommand && blocked.has(subcommand) && !(subcommand===\"branch\"&&readOnlyBranch) && !readOnlyTag && !safeSymbolicRefQuery);\nlet allowOutsideProtected=false;\nlet blockTarget="unproven";\nconst sanitizedArgs=stripOverridingConfigArgs(args,subcommandIndex);\nlet discardForm=null;\ntry{discardForm=classifyWorktreeDiscarding(args,subcommandIndex,function(operand){try{const allowNames={};for(let k=0;k<GUARD_ENV_ALLOWLIST.length;k+=1){allowNames[String(GUARD_ENV_ALLOWLIST[k]).toUpperCase()]=true;}const probeEnv={};const srcEnv=process.env||{};for(const name of Object.keys(srcEnv)){if(allowNames[String(name).toUpperCase()]){probeEnv[name]=srcEnv[name];}}const r=spawnSync(REAL_GIT,["rev-parse","--verify","--quiet",String(operand)+"^{commit}"],{stdio:["ignore","pipe","pipe"],timeout:5000,env:probeEnv,shell:false});return r.status===0;}catch(e){return false;}});}catch(e){discardForm=null;}\nif((guardBlocks||discardForm)&&SCOPE_FILE){\n  let probeCwd=process.cwd();\n  let gitDirOverride=null;\n  let workTreeOverride=null;\n  for(let index=0;index<args.length;index+=1){\n    const argument=args[index];\n    if(argument==="-C"){const target=args[index+1];if(typeof target==="string"&&target)probeCwd=path.resolve(probeCwd,target);index+=1;continue;}\n    if(argument==="--git-dir"){gitDirOverride=args[index+1];index+=1;continue;}\n    if(argument.startsWith("--git-dir=")){gitDirOverride=argument.slice("--git-dir=".length);continue;}\n    if(argument==="--work-tree"){workTreeOverride=args[index+1];index+=1;continue;}\n    if(argument.startsWith("--work-tree=")){workTreeOverride=argument.slice("--work-tree=".length);continue;}\n  }\n  const probeEnv={...process.env};\n  if(typeof gitDirOverride==="string"&&gitDirOverride)probeEnv.GIT_DIR=gitDirOverride;\n  if(typeof workTreeOverride==="string"&&workTreeOverride)probeEnv.GIT_WORK_TREE=workTreeOverride;\n  try{const wrappedClassification=classifyGuardTarget(probeCwd,SCOPE_FILE,probeEnv,REAL_GIT);allowOutsideProtected=wrappedClassification==="outside";blockTarget=allowOutsideProtected?"unproven":wrappedClassification;}catch{allowOutsideProtected=false;blockTarget="unproven";}\n}\nlet snapshotAllowsRestore=false;\ntry{if(discardForm&&!guardBlocks&&!allowOutsideProtected){snapshotAllowsRestore=guardBeforeSnapshotAllows(args,subcommandIndex,discardForm,SCOPE_FILE.href,REAL_GIT,GUARD_ENV_ALLOWLIST)===true;}}catch{snapshotAllowsRestore=false;}\nif((guardBlocks||discardForm)&&!allowOutsideProtected&&!snapshotAllowsRestore){\n  fs.appendFileSync(GUARD_LOG,JSON.stringify({time:new Date().toISOString(),args:args,layer:"path-shim",subcommand:subcommand,reason:discardForm?"worktree-restore":"history-ref-mutation",form:discardForm||subcommand,target:blockTarget})+"\\n");\n  console.error("AUTOPILOT GIT GUARD: '"+subcommand+"' is forbidden ("+(discardForm?"worktree restore":"history/ref mutation")+").");\n  process.exit(97);\n}\nconst env={...process.env,GIT_PAGER:"cat",PAGER:"cat",GIT_TERMINAL_PROMPT:"0"};\nconst result=spawnSync(REAL_GIT,["--no-pager",...sanitizedArgs],{stdio:"inherit",shell:false,env});\nif(result.error){console.error(result.error.message);process.exit(127);}\nprocess.exit(result.status??1);\n`);
   // TASK 6: embed the Layer-1 scoping helpers. Function declarations are
   // hoisted, so the wrapper body above can call them; all are closure-free by
   // design. The GUARD_ENV_ALLOWLIST they consult is emitted at the TOP of the
   // wrapper (not here) — a `const` appended after the body would still be in its
   // temporal dead zone when the body runs, which would make every decision fail
   // closed.
-  fs.appendFileSync(wrapper,"\n"+normalizeGuardPath.toString()+"\n"+isOutsideProtectedIdentity.toString()+"\n"+classifyGuardTarget.toString()+"\n"+classifyWorktreeDiscarding.toString()+"\n"+stripOverridingConfigArgs.toString()+"\n"+hashBytes.toString()+"\n"+eolNormalizedFileHash.toString()+"\n"+extractRestorePathspecs.toString()+"\n"+isBroadRestorePathspec.toString()+"\n"+guardBeforeSnapshotAllows.toString()+"\n");
+  fs.appendFileSync(wrapper,"\n"+normalizeGuardPath.toString()+"\n"+isOutsideProtectedIdentity.toString()+"\n"+classifyGuardTarget.toString()+"\n"+classifyWorktreeDiscarding.toString()+"\n"+stripOverridingConfigArgs.toString()+"\n"+hashBytes.toString()+"\n"+eolNormalizedFileHash.toString()+"\n"+extractRestorePathspecs.toString()+"\n"+isBroadRestorePathspec.toString()+"\n"+guardBeforeSnapshotAllows.toString()+"\n"+isReadOnlyTagCommand.toString()+"\n");
 
   // TASK 6 (review round 2): the environment is reduced to an explicit
   // allowlist BEFORE Node is started, in both shims and in every deny hook. The
@@ -2865,6 +2932,22 @@ function blockedEventMutatesRepo(event){
     // command is normally mutating; only an explicit read-only query flag
     // downgrades it. No recognised action/flags stays fail-closed.
     return args.some((value)=>MUTATING_BRANCH_FLAGS.has(value.split("=")[0])) || !args.some((value)=>["--list","-l","--show-current","--contains","--no-contains","--merged","--no-merged","--points-at","--format","-v","--verbose","-a","--all","-r","--remotes","--column","--sort"].includes(value.split("=")[0]));
+  }
+  if(subcommand==="tag"){
+    if(!Array.isArray(event.args)||event.args.length===0) return true;
+    const rawArgs=event.args.map((value)=>String(value));
+    const globalValueFlags=new Set(["-C","-c","--git-dir","--work-tree","--namespace","--super-prefix","--config-env"]);
+    const globalValuePrefixes=["--git-dir=","--work-tree=","--namespace=","--super-prefix=","--config-env="];
+    let tagIndex=-1;
+    for(let i=0;i<rawArgs.length;i+=1){
+      const tok=rawArgs[i];
+      if(globalValueFlags.has(tok)){i+=1;continue;}
+      if(globalValuePrefixes.some((p)=>tok.startsWith(p))) continue;
+      if(tok.startsWith("-")) continue;
+      tagIndex=i;
+      break;
+    }
+    return tagIndex<0 || !isReadOnlyTagCommand(rawArgs,tagIndex);
   }
   return true;
 }

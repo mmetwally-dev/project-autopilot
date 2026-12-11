@@ -14,8 +14,10 @@ import {
   extractGateTestFailures,
   classifyRedGate,
   buildRedGateFindings,
+  extractTestFailuresForBaseline,
   mergeIsolatedGateFindings,
   formatRedGateReportLine,
+  gateFailureSignature,
 } from "./red-gate-classifier.mjs";
 import { gateCommandsRun } from "./autopilot.mjs";
 import { applyRedGateOverride } from "./verifier-red-gate-override.mjs";
@@ -436,6 +438,78 @@ if (mode === "vitest") {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+}
+
+// 7. Backlog #7: mixed type-check + vitest failure (26 pre-existing + 2 new + passing ✓ lines)
+{
+  const preLines = [];
+  const preEntries = [];
+  for (let i = 1; i <= 26; i++) {
+    const file = `tests/unit/pre-${i}.test.ts`;
+    preLines.push(` FAIL  ${file} > pre suite > pre check ${i}`);
+    preLines.push(`AssertionError: pre-existing failure ${i}`);
+    preEntries.push({ file, title: `pre suite > pre check ${i}`, firstCheck: `AssertionError: pre-existing failure ${i}`, checks: 1 });
+  }
+  const newEntries = [
+    { file: "tests/unit/account-access.freeze.test.ts", title: "account access > freezes inactive account", firstCheck: "AssertionError: expected 200 to be 403", checks: 1 },
+    { file: "tests/unit/account-access.freeze.test.ts", title: "account access > rejects stale token", firstCheck: "AssertionError: expected true to be false", checks: 1 },
+  ];
+  const vitestLog = [
+    " ✓ tests/unit/passing-a.test.ts (3 tests) 10ms",
+    " ✓ renders loading, error, and empty states cleanly",
+    " ✓ opens permission-independent branch detail dialog",
+    ...preLines,
+    " FAIL  tests/unit/account-access.freeze.test.ts > account access > freezes inactive account",
+    "AssertionError: expected 200 to be 403",
+    " FAIL  tests/unit/account-access.freeze.test.ts > account access > rejects stale token",
+    "AssertionError: expected true to be false",
+    " ✓ renders loading, error, and empty states cleanly",
+    " ✓ opens permission-independent branch detail dialog",
+    " Test Files  27 failed | 1 passed (28)",
+    " Tests  28 failed | 2 passed (30)",
+  ].join("\n");
+  const tscLog = "src/guard.ts(14,5): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.\n";
+  const mixedGate = {
+    ok: false,
+    command: "npm test",
+    results: [
+      { command: "npm test", ok: false, exitCode: 1, tail: vitestLog },
+      { command: "npx tsc --noEmit", ok: false, exitCode: 2, tail: tscLog },
+    ],
+    tail: vitestLog,
+  };
+
+  const candidate = extractTestFailuresForBaseline({ gate: mixedGate });
+  assert.equal(candidate.eligible, true, "mixed type-check + vitest must still be eligible for baseline split");
+  assert.deepEqual(candidate.failedTestCommands, ["npm test"]);
+  assert.ok(candidate.passingFiles.includes("tests/unit/passing-a.test.ts"));
+
+  const baselineSplit = {
+    outcome: "ok",
+    preExisting: preEntries,
+    newFailures: newEntries,
+    attempts: [],
+  };
+  const cls = classifyRedGate({ gate: mixedGate, baselineSplit });
+  assert.equal(cls.classification, "BLOCKING");
+  assert.equal(cls.reason, "type-check");
+  assert.equal(cls.failures.length, 2);
+  assert.equal(cls.preExistingFailures.length, 26);
+
+  const findings = buildRedGateFindings({ gate: mixedGate, classification: cls });
+  const sig = gateFailureSignature({ redGate: { ...cls, gateFindings: findings } });
+  const parsedSig = JSON.parse(sig);
+
+  assert.ok(findings.some((f) => f.includes("account-access.freeze.test.ts > account access > freezes inactive account")), "findings must name new test 1");
+  assert.ok(findings.some((f) => f.includes("account-access.freeze.test.ts > account access > rejects stale token")), "findings must name new test 2");
+  assert.ok(findings.some((f) => f.includes("TS2345")), "findings must include type-check error");
+  assert.ok(!findings.some((f) => f.includes("✓")), "findings must never include passing ✓ lines");
+  assert.ok(!findings.some((f) => f.includes("renders loading")), "findings must not include passing test log tail");
+  assert.ok(!findings.some((f) => f.includes("pre-1.test.ts")), "findings must exclude pre-existing test failures");
+  assert.ok(!findings.some((f) => f.includes("pre-26.test.ts")), "findings must exclude pre-existing test failures");
+  assert.ok(parsedSig.nonTestCommands.includes("npx tsc --noEmit"), "signature must include failing non-test command");
+  assert.ok(parsedSig.failures.some((f) => f.includes("account-access.freeze.test.ts")), "signature must include new failing test");
+  console.log("PASS backlog #7 mixed type-check + vitest baseline split and findings");
 }
 
 console.log("red-gate classifier tests passed");

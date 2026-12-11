@@ -110,6 +110,7 @@ async function runTest() {
     writeConfig(repo2, { 
       planningFramework: "standalone", 
       gatesCommands: ["false"],
+      baselineCheck: false,
       failureBudgets: { implementationFailureBudget: 1 }
     });
     setScenario(repo2, "standalone_basic");
@@ -316,7 +317,7 @@ async function runTest() {
   const repo6 = makeFixtureRepo("ops-path");
   const binDir6 = makeFixtureBin("ops-path");
   try {
-    writeConfig(repo6, { planningFramework: "standalone", gatesCommands: ["false"], failureBudgets: { implementationFailureBudget: 1 } });
+    writeConfig(repo6, { planningFramework: "standalone", gatesCommands: ["false"], failureBudgets: { implementationFailureBudget: 1 }, baselineCheck: false });
     setScenario(repo6, "standalone_basic");
     runAutopilot(repo6, binDir6, { request: "implement the fixture task", timeoutMs: 120000 });
     const state6 = JSON.parse(fs.readFileSync(path.join(repo6, ".autopilot", "state.json"), "utf8"));

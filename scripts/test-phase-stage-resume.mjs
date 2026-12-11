@@ -320,7 +320,7 @@ function tasksText(repo) {
 {
   const gateCommand = `if [ ! -f .autopilot/.gate-count ]; then touch .autopilot/.gate-count; exit 1; fi; printf 'gate ran\n' > gate-output.txt`;
   const {repo, binDir} = setupMission("stage-resume-c6b", "success", SINGLE_PHASE_TASKS,
-    {gatesCommands: [gateCommand], networkIsolation: false});
+    {gatesCommands: [gateCommand], networkIsolation: false, baselineCheck: false});
   try {
     const run = runAutopilot(repo, binDir, {request: REQUEST, timeoutMs: MISSION_TIMEOUT_MS});
     check("c6b: mission completed", run.status === 0, {status: run.status, stderrTail: (run.stderr || "").slice(-500)});
@@ -649,7 +649,7 @@ if (process.platform === "win32") {
 {
   const gateCommand = `if [ ! -f .autopilot/.gate-count ]; then touch .autopilot/.gate-count; exit 1; fi; printf 'gate ran\n' > gate-output.txt`;
   const {repo, binDir} = setupSpeckitMission("speckit-resume-s7", "success",
-    {gatesCommands: [gateCommand], networkIsolation: false});
+    {gatesCommands: [gateCommand], networkIsolation: false, baselineCheck: false});
   try {
     const run = runAutopilot(repo, binDir, {request: SPECKIT_REQUEST, timeoutMs: SPECKIT_MISSION_TIMEOUT_MS});
     check("s7: mission completed", run.status === 0, {status: run.status, stderrTail: (run.stderr || "").slice(-500)});

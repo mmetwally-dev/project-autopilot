@@ -66,7 +66,7 @@ check("threading: review() accepts capEnabled and passes to relay",
 // site is matched on one line and the count pins both (a single stray match
 // can no longer satisfy two identical cross-line regexes).
 check("implementer: GSD loop relayAsync passes capEnabled:true",
-  /relayAsync\("implementer"[\s\S]{0,300}?capEnabled:true/.test(src));
+  /relayAsync\("implementer"[\s\S]{0,800}?capEnabled:true\}\)/.test(src));
 
 check("implementer: Standalone + SpecKit loops and the final-review fix helper relay pass capEnabled:true (3 sites)",
   count(/relay\("implementer",[^\n]*capEnabled:true/g) === 3);
@@ -137,7 +137,9 @@ check("relay: finalMessage semantics unchanged (digest is additive)",
 
 // ── Backlog #26 Step A: hand-off note wiring (both loops) ──
 check("note: previous note read at both prompt builds",
-  count(/handoffNote:readHandoffNote\((mission|missionIdentity),taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\)\)/g) === 2);
+  callArgs(src, "buildTaskPrompt({").filter((a) =>
+    /handoffNote:readHandoffNote\((mission|missionIdentity),taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\),taskIndex\)/.test(a)
+  ).length === 2);
 check("note: operator note limit passed at both prompt builds",
   count(/handoffNoteMaxChars:resolveHandoffNoteMaxChars\(c\.policy\)/g) === 2);
 check("note: removed on task completion (converge + carry, both loops)",
@@ -293,8 +295,8 @@ check("no-progress: `ap reset` of a continuation also clears the counter (idle +
   /clearNoProgress\(s,contScope\);/.test(src)
   && /if\(s\.noProgressGenerations\) delete s\.noProgressGenerations\[fullKey\];/.test(src));
 check("note excerpts: both loops quote the note's cited code into the brief",
-  /handoffNoteExcerpts:handoffNoteExcerptsFor\(mission,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\)\)/.test(src)
-  && /handoffNoteExcerpts:handoffNoteExcerptsFor\(missionIdentity,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\)\)/.test(src));
+  /handoffNoteExcerpts:handoffNoteExcerptsFor\(mission,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\),taskIndex\)/.test(src)
+  && /handoffNoteExcerpts:handoffNoteExcerptsFor\(missionIdentity,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\),taskIndex\)/.test(src));
 check("note excerpts: reads are confined to the repo",
   /function handoffNoteExcerptsFor[\s\S]*?abs!==root && !abs\.startsWith\(root\+path\.sep\)/.test(src));
 check("reset: continuation clear drops allowance + dead-ends and keeps the note",
@@ -431,7 +433,7 @@ check("031 P4.1: standalone code_reviewer capped branch exists (1 site standalon
     const rvVol = speckitPart.indexOf("parseIncompleteSignal(rv.review ?? rv)");
     const rvPass = speckitPart.indexOf('rv.status==="completed"&&rv.review?.decision==="PASS"', rvVol);
     const vvVol = speckitPart.indexOf("parseIncompleteSignal(vv.review ?? vv)");
-    const vvPass = speckitPart.indexOf("g.ok&&vv.status", vvVol);
+    const vvPass = speckitPart.indexOf("(g.ok||g.baselineExonerated===true)&&vv.status", vvVol);
     check("031 P5.3: speckit voluntary stops precede PASS/FAIL handling (INCOMPLETE skips FAIL routing)",
       rvVol !== -1 && vvVol !== -1 && rvVol < rvPass && vvVol < vvPass);
   }
@@ -529,7 +531,7 @@ check("031 P4.3: voluntary incomplete stop consumes continuation at both review 
   const rvVol = src.indexOf("parseIncompleteSignal(rv.review ?? rv)");
   const rvPass = src.indexOf('rv.status==="completed"&&rv.review?.decision==="PASS"', rvVol);
   const vvVol = src.indexOf("parseIncompleteSignal(vv.review ?? vv)");
-  const vvPass = src.indexOf("g.ok&&vv.status", vvVol);
+  const vvPass = src.indexOf("(g.ok||g.baselineExonerated===true)&&vv.status", vvVol);
   check("031 P4.3: voluntary stops precede PASS/FAIL handling (INCOMPLETE skips FAIL routing)",
     rvVol !== -1 && vvVol !== -1 && rvVol < rvPass && vvVol < vvPass);
 }
@@ -864,7 +866,7 @@ check("031 P10.3: plan_reviewer capped x2 (pre/post-retry) + incomplete x1 plann
     && !/readHandoffNote\(mission, 'standalone-.*verifier'\)/.test(standalonePart)
     && /verifyDeadEndsText/.test(standalonePart)
     && /verifyHandoffNoteText/.test(standalonePart)
-     && /relayVerifierWithApp\(`[^`]*\$\{verifyHandoff\.text\}[^`]*\$\{verifyDeadEndsText\}[^`]*\$\{verifyHandoffNoteText\}[^`]*\$\{verifyBudget\.note\}/.test(standalonePart));
+     && /relayVerifierWithApp\(`[\s\S]{0,400}?\$\{verifyHandoff\.text\}[\s\S]{0,400}?\$\{verifyDeadEndsText\}[\s\S]{0,400}?\$\{verifyHandoffNoteText\}[\s\S]{0,400}?\$\{verifyBudget\.note\}/.test(standalonePart));
 }
 
 // ── Mission 039 task 1.2: speckit review roles inject dead-ends + handoff note ──
@@ -919,7 +921,7 @@ check("031 P10.3: plan_reviewer capped x2 (pre/post-retry) + incomplete x1 plann
   check("backlog #62: standalone code_reviewer review() appends the reminder under reviewRef",
     // #37 inserts the unexpected-new-files note ahead of the dead-ends text,
     // which moves this call past the default anchor window; keep the bound tight.
-    reminderCall(/const reviewRef=roleHandoffRef\(reviewTaskRef\(s,phaseKey,/g, 0, /review\("code_reviewer"/, "mission", "reviewRef", 1400));
+    reminderCall(/const reviewRef=roleHandoffRef\(reviewTaskRef\(s,phaseKey,/g, 0, /review\("code_reviewer"/, "mission", "reviewRef", 1500));
   check("backlog #62: standalone verifier relay appends the reminder under verifyRef",
     reminderCall(/const verifyRef=roleHandoffRef\(allPhaseTaskRef\(phaseTasks\),/g, 0, /relayVerifierWithApp\(/, "mission", "verifyRef"));
   check("backlog #62: speckit code_reviewer review() appends the reminder under reviewRef",

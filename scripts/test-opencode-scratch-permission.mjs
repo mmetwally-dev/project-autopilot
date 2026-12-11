@@ -63,20 +63,25 @@
 //     denied (bwrap's read-only bind, untouched by this fix), and the
 //     AUTOPILOT_REVIEW sentinel is still captured from stdout. Does NOT
 //     exercise OpenCode's real permission engine (the fake binary has none).
-//   - Test E: the REAL installed `opencode` CLI, invoked for real through a
-//     real `node scripts/autopilot.mjs run` mission (plan_reviewer only —
-//     every other role is the deterministic fake `cursor-agent`), reviewing
-//     a trivially-approvable fixture plan. Asserts the exact production
-//     sentinel `AUTOPILOT_REVIEW={"decision":"PASS","findings":[]}` resolves
-//     all the way through the orchestrator to `result.verdict.decision ===
-//     "PASS"` — not merely that the sentinel string appears somewhere in
-//     stdout. This is the one test in this file that spends real API budget
-//     (a single tiny call on an explicit opencode/*-free model — backlog #12:
-//     never the CLI default, which can be a paid provider) and requires real
-//     `opencode auth` credentials in this environment; it fails closed (not
-//     skip) if either is unavailable on Linux/WSL2, matching this file's
-//     existing policy for tests A/B. No free model, or an exhausted free
-//     quota, prints one `LIVE SKIPPED:` line instead of failing.
+//   - Test E (OPT-IN ONLY — set AP_LIVE_OPENCODE=1 to run on demand): the REAL
+//     installed `opencode` CLI, invoked for real through a real
+//     `node scripts/autopilot.mjs run` mission (plan_reviewer only — every
+//     other role is the deterministic fake `cursor-agent`), reviewing a
+//     trivially-approvable fixture plan. Asserts the exact production sentinel
+//     `AUTOPILOT_REVIEW={"decision":"PASS","findings":[]}` resolves all the
+//     way through the orchestrator to `result.verdict.decision === "PASS"` —
+//     not merely that the sentinel string appears somewhere in stdout. Because
+//     a real free-model OpenCode process can run for several minutes and spike
+//     RSS on a loaded host (backlog #4), Test E is skipped in the default suite
+//     with one `LIVE SKIPPED:` line unless `AP_LIVE_OPENCODE=1` is explicitly
+//     set (and `AP_TEST_SKIP_LIVE` is not `1`). Parts A–D and the E unit checks
+//     always run in the default suite. When opted in, Test E spends a single
+//     tiny call on an explicit opencode/*-free model (backlog #12: never the
+//     CLI default, which can be a paid provider; override with
+//     `AP_LIVE_TEST_OPENCODE_MODEL`) and requires real `opencode auth`
+//     credentials in this environment; it fails closed (not skip) if either is
+//     unavailable on Linux/WSL2. No free model, or an exhausted free quota,
+//     prints one `LIVE SKIPPED:` line instead of failing.
 // Requires Linux/WSL: A/B/E need the real `opencode` CLI (installed only in
 // this environment's WSL2 distro, not natively on Windows); C additionally
 // needs bubblewrap; E additionally needs real opencode auth credentials.
@@ -698,11 +703,17 @@ function reportFrom(entry) {
 //    `result.verdict.decision === "PASS"` — not merely that the sentinel
 //    string appears somewhere in stdout.
 // ==========================================================================
-const LIVE_E_ATTEMPT_TIMEOUT_MS = 420000;
+const LIVE_E_OPT_IN_ENV = "AP_LIVE_OPENCODE";
+const LIVE_E_ATTEMPT_TIMEOUT_MS = 240000;
 const LIVE_E_RETRYABLE_SENTINEL_CLASSES = new Set([
   "STRUCTURED_OUTPUT_INVALID",
   "STRUCTURED_OUTPUT_MISSING"
 ]);
+
+function shouldRunLivePartE(env = process.env) {
+  if (String(env?.AP_TEST_SKIP_LIVE ?? "").trim() === "1") return false;
+  return String(env?.[LIVE_E_OPT_IN_ENV] ?? "").trim() === "1";
+}
 
 function isRetryableSentinelFailureClass(failureClass) {
   return typeof failureClass === "string" && LIVE_E_RETRYABLE_SENTINEL_CLASSES.has(failureClass);
@@ -754,12 +765,20 @@ function killLeftoverAttemptProcesses(repoPath) {
     shouldRetryLiveAttempt({pr: {result: {status: "completed", failure: null, verdict: {decision: "PASS", findings: []}}}, timedOut: false}) === false);
   check("E unit: shouldRetryLiveAttempt returns false for PERMISSION_DENIED",
     shouldRetryLiveAttempt({pr: {result: {status: "failed", failure: {class: "PERMISSION_DENIED"}, verdict: {decision: null}}}, timedOut: false}) === false);
+  check("E unit: shouldRunLivePartE is false by default (no opt-in env)",
+    shouldRunLivePartE({}) === false);
+  check("E unit: shouldRunLivePartE is true when AP_LIVE_OPENCODE=1",
+    shouldRunLivePartE({[LIVE_E_OPT_IN_ENV]: "1"}) === true);
+  check("E unit: shouldRunLivePartE respects AP_TEST_SKIP_LIVE=1 even when opted in",
+    shouldRunLivePartE({[LIVE_E_OPT_IN_ENV]: "1", AP_TEST_SKIP_LIVE: "1"}) === false);
 }
 
 function opencodeAuthConfigured() {
   return fs.existsSync(path.join(os.homedir(), ".local", "share", "opencode", "auth.json"));
 }
-if (!opencodeAvailable()) {
+if (!shouldRunLivePartE(process.env)) {
+  console.log(liveSkipLine(`E: real live-model plan_reviewer probe skipped by default (set ${LIVE_E_OPT_IN_ENV}=1 to run on demand)`));
+} else if (!opencodeAvailable()) {
   console.error("FAIL E prerequisite: the real `opencode` CLI is not available on PATH in this Linux/WSL2 environment. Failing closed rather than skipping.");
   failures += 1;
 } else if (!opencodeAuthConfigured()) {

@@ -219,6 +219,29 @@ export function getLastGateResult(checkpoint, key) {
   return result;
 }
 
+// Backlog #6: on operator resume (new process), a recorded lastGate may be
+// reused only when the result is clean: green (ok:true), OR red where every
+// failure is a known mission failure (baselineExonerated:true), AND neither
+// slowFiles nor timeoutRerunFiles is non-empty.
+export function isCleanLastGateForResume(gateResult) {
+  if (!gateResult || typeof gateResult !== "object" || Array.isArray(gateResult)) return false;
+  if (typeof gateResult.ok !== "boolean") return false;
+  const hasSlow = (Array.isArray(gateResult.slowFiles) && gateResult.slowFiles.length > 0)
+    || (Array.isArray(gateResult.results) && gateResult.results.some((r) => Array.isArray(r?.slowFiles) && r.slowFiles.length > 0));
+  const hasTimeoutRerun = (Array.isArray(gateResult.timeoutRerunFiles) && gateResult.timeoutRerunFiles.length > 0)
+    || (Array.isArray(gateResult.results) && gateResult.results.some((r) => Array.isArray(r?.timeoutRerunFiles) && r.timeoutRerunFiles.length > 0));
+  if (hasSlow || hasTimeoutRerun) return false;
+  if (gateResult.ok === true) return true;
+  if (gateResult.baselineExonerated === true) {
+    const code = gateResult.exitCode;
+    if (gateResult.shellBlocked === true || gateResult.timedOut === true || code === 124 || code === 137 || code === 143) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 // Single consult entry point for verifier gate blocks: on a key hit the
 // stashed result is returned (consumed via take) without calling `runGate`;
 // on a miss `runGate()` is called and its return value passed through as-is

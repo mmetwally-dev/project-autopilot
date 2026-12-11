@@ -9,6 +9,7 @@ export const RED_GATE_OVERRIDE = "red_gate";
 
 export function isRedGate(gate) {
   if (!gate || typeof gate !== "object") return false;
+  if (gate.baselineExonerated === true) return false;
   if (Array.isArray(gate.results) && gate.results.length) return gate.results.some((r) => r && r.ok === false);
   return gate.ok === false && typeof gate.command === "string";
 }
@@ -29,6 +30,9 @@ function gateLogText(gate) {
 }
 
 export function redGateFindings(gate, phaseTasks = []) {
+  if (Array.isArray(gate?.redGateFindings) && gate.redGateFindings.length) {
+    return [...gate.redGateFindings];
+  }
   const out = [];
   let failures = [];
   try { failures = parseGateFailures(gateLogText(gate)).failures; } catch {}

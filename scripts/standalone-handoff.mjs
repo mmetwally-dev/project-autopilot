@@ -1,4 +1,5 @@
 import { gateCommandLines } from "./gate-command-report.mjs";
+import { formatRelatedGateVerifierLine } from "./related-gate.mjs";
 import path from "node:path";
 import {buildSecurityChecklistSection} from "./security-checklist.mjs";
 import {scopedDeltaBeginMarker, SCOPED_DELTA_END_MARKER} from "./implementation-baseline.mjs";
@@ -214,8 +215,10 @@ export function formatGateResult(gateResult) {
       ? [{command: gateResult.command, ok: !!gateResult.ok, exitCode: gateResult.exitCode ?? null, durationMs: gateResult.durationMs ?? null, logFile: gateResult.logFile ?? null, tail: gateResult.tail ?? ""}]
       : []);
   if (!results.length) return "";
+  const relatedLine = formatRelatedGateVerifierLine(gateResult);
   const lines = [
     "Gate result (the full configured gate already ran; this is its recorded output — do not re-run it):",
+    ...(relatedLine ? [relatedLine] : []),
     ...gateCommandLines(gateResult?.commands, results).map((line, i) => results[i] ? `- ${line} — ${results[i].ok ? `exit ${results[i].exitCode ?? "?"}, ` : ""}${results[i].durationMs ?? "?"} ms, log: ${results[i].logFile ?? "(none)"}` : `- ${line}`),
   ];
   for (const file of gateResult?.slowFiles || []) lines.push(`- ${file}: slow under load (passed on isolated rerun)`);
@@ -226,6 +229,19 @@ export function formatGateResult(gateResult) {
   lines.push(shown.tail && String(shown.tail).trim() ? String(shown.tail) : "(no output)");
   lines.push("");
   if (failed) {
+    const preExisting = Array.isArray(gateResult?.preExistingFailures) && gateResult.preExistingFailures.length
+      ? gateResult.preExistingFailures
+      : [];
+    if (preExisting.length) {
+      lines.push("Known pre-existing gate failures (also fail on the phase baseline — NOT caused by this phase; do NOT report these as findings):");
+      for (const f of preExisting) {
+        const file = typeof f === "string" ? f : (f?.file || "unknown");
+        const title = typeof f === "object" && f?.title ? ` > ${f.title}` : "";
+        const check = typeof f === "object" && f?.firstCheck && f.firstCheck !== f.title ? ` — ${f.firstCheck}` : "";
+        lines.push(`- ${file}${title}${check}`);
+      }
+      lines.push("");
+    }
     const preFindings = Array.isArray(gateResult?.redGateFindings) && gateResult.redGateFindings.length
       ? gateResult.redGateFindings
       : [];
@@ -234,7 +250,11 @@ export function formatGateResult(gateResult) {
       for (const f of preFindings) lines.push(`- ${f}`);
       lines.push("");
     }
-    lines.push(`Instructions: the full suite has already run as the phase gate. Do not re-run the whole suite; re-run a single test only if a specific claim is in doubt. ${formatRedGateVerdictRule(gateResult)}`);
+    if (gateResult?.baselineExonerated === true) {
+      lines.push("Instructions: the full suite has already run as the phase gate. All failing gate checks above are pre-existing on the phase baseline (not caused by this phase). Do not fail verification for these pre-existing failures; evaluate the phase delta on its merits.");
+    } else {
+      lines.push(`Instructions: the full suite has already run as the phase gate. Do not re-run the whole suite; re-run a single test only if a specific claim is in doubt. ${formatRedGateVerdictRule(gateResult)}`);
+    }
     const networkSignals = networkGateFailureSignals(failed.tail + " " + (gateResult?.tail || ""));
     if (networkSignals.length) {
       lines.push(`Network: the gate output shows network errors (${networkSignals.join(", ")}) and the gate runs offline. For each test that fails only because it reaches the network or a remote service, report the finding as "<file>: needs network/a remote service, but the gate is offline — make it use an in-process fake or mock (or skip only when no offline option exists)". Never ask to restore connectivity or rerun with network.`);

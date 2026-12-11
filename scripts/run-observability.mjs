@@ -190,6 +190,8 @@ export function initRun(dir, meta = {}) {
     // hand-off run). Shown in the watch report so the extra run after a cap
     // reads as the note-writing turn, not another generation.
     note: meta.note ?? null,
+    // Reason for a re-run / whole-phase pass (shown in LIVE PROGRESS START).
+    reason: typeof meta.reason === "string" && meta.reason.trim() ? meta.reason.trim() : null,
     // Mission 093 Part 1 task 2.2: model actually used vs configured at
     // launch. configuredModel is the effective role model at launch (null
     // when the CLI chose its default); resolvedModel/modelMismatch are
@@ -235,7 +237,10 @@ export function initRun(dir, meta = {}) {
   };
   fs.writeFileSync(path.join(dir, "status.json"), JSON.stringify(status, null, 2));
   if (meta.deferStart !== true) {
-    appendProgress(dir, `START | ROLE=${meta.role ?? "-"} | PHASE=${meta.phase ?? "-"} | TASK=${meta.taskRef ?? "-"} | ATTEMPT=${meta.attempt ?? "-"} | PID=${meta.pid ?? "-"}`);
+    const cleanReason = typeof meta.reason === "string" && meta.reason.trim()
+      ? meta.reason.replace(/[\r\n|]+/g, " ").replace(/\s+/g, " ").trim()
+      : "";
+    appendProgress(dir, `START | ROLE=${meta.role ?? "-"} | PHASE=${meta.phase ?? "-"} | TASK=${meta.taskRef ?? "-"} | ATTEMPT=${meta.attempt ?? "-"} | PID=${meta.pid ?? "-"}${cleanReason ? ` | REASON=${cleanReason}` : ""}`);
   } else {
     // Seed an empty progress.log so readers can tail it while the pre-run
     // steps write their PREPARE lines; no fake START with PID=-.

@@ -457,6 +457,18 @@ export function detectAgyInvalidModel(events) {
   return observations;
 }
 
+// Transient agy CLI/server rejection ("invalid model selection ..."):
+// returns true only for antigravity's agy_invalid_model_selection, leaving
+// other INVOCATION_MISMATCH causes (e.g. OpenCode agent_not_found / invalid_model)
+// untouched.
+export function isAgyInvalidModelSelectionFailure(failure, adapter = null) {
+  if (failure?.class !== "INVOCATION_MISMATCH") return false;
+  const evidence = Array.isArray(failure?.evidence) ? failure.evidence : [];
+  if (evidence.some((entry) => entry?.reason === "agy_invalid_model_selection")) return true;
+  if (adapter === "antigravity" && evidence.some((entry) => entry?.source === "stderr_text_fallback" && entry?.pattern === "invalid_model")) return true;
+  return false;
+}
+
 // Canonical observation vocabulary (the same types failure-contract.mjs's
 // classifyObservedFailure consumes): tool ACTIVE/DONE/ERROR step states map to
 // attempted/observed/failed, denials to permission_denied, quota pressure to

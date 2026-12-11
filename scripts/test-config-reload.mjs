@@ -117,13 +117,14 @@ const here = path.dirname(fileURLToPath(import.meta.url));
   const runRelayIdx = src.indexOf("async function runRelay(");
   assert.ok(runRelayIdx !== -1, "runRelay function definition must exist");
   const runRelayBody = src.slice(runRelayIdx, runRelayIdx + 2000);
-  const reloadCallIdx = runRelayBody.indexOf("reloadConfigIfChanged(c)");
+  const reloadCallMatch = /reloadConfigIfChanged\(\s*c\s*,\s*cfgPath\s*,\s*s\s*\)/.exec(runRelayBody);
+  const reloadCallIdx = reloadCallMatch ? reloadCallMatch.index : -1;
   const rolesReadIdx = runRelayBody.indexOf("c.roles");
-  assert.ok(reloadCallIdx !== -1, "runRelay must call reloadConfigIfChanged(c)");
+  assert.ok(reloadCallIdx !== -1, "runRelay must call reloadConfigIfChanged(c, cfgPath, s)");
   assert.ok(rolesReadIdx !== -1, "runRelay must read c.roles");
   assert.ok(
     reloadCallIdx < rolesReadIdx,
-    "runRelay must call reloadConfigIfChanged(c) before reading c.roles"
+    "runRelay must call reloadConfigIfChanged(c, cfgPath, s) before reading c.roles"
   );
   console.log("PASS source: runRelay calls reloadConfigIfChanged before reading c.roles");
 

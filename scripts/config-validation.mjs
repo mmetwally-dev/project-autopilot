@@ -24,6 +24,7 @@ import {
 } from "./per-task-budget.mjs";
 import {FALLBACK_RETRY_PRIMARY_MINUTES} from "./role-fallback.mjs";
 import {DEFAULTS, ROLE_NAMES, REVIEW_ROLES, CONFIG_SCHEMA_VERSION} from "./config-layout.mjs";
+import {isEmptyEscalationModel} from "./escalation-model.mjs";
 // The allowed values for enumerated settings come from the schema generator,
 // which is also the source of the shipped config.schema.json — one list, so
 // validation can never accept a value the schema forbids (or vice versa).
@@ -81,7 +82,7 @@ export async function validateRoleSelection({roleName, role, adapter, agents, no
     }
     // Pending #22: optional stronger model for one fix round (planner and
     // implementer only). Absent = feature off; validated like a fallback entry.
-    if (role.escalation_model !== undefined) {
+    if (role.escalation_model !== undefined && !isEmptyEscalationModel(role.escalation_model)) {
       const label = `${roleName}.escalation_model`;
       const em = role.escalation_model;
       if (roleName !== "planner" && roleName !== "implementer") {
@@ -562,6 +563,13 @@ const LEGACY_KEY_TARGETS = {
   gates: {
     commands: "tests.gate_commands",
     final_commands: "tests.final_gate_commands",
+    baseline_check: "tests.baseline_check",
+    baseline_extra_commands: "tests.baseline_extra_commands",
+    baseline_skip: "tests.baseline_skip",
+    retry_gate: "tests.retry_gate",
+    retry_test_command: "tests.retry_test_command",
+    retry_max_files: "tests.retry_max_files",
+    retry_full_gate_paths: "tests.retry_full_gate_paths",
     timeout_rerun_command: "tests.timeout_rerun_command",
     docs_only_skip: "tests.docs_only_skip",
     network_isolation: "tests.gate_network",
@@ -659,6 +667,13 @@ const WORKFLOW_KEYS = new Set([
 const TESTS_KEYS = new Set([
   "gate_commands",
   "final_gate_commands",
+  "baseline_check",
+  "baseline_extra_commands",
+  "baseline_skip",
+  "retry_gate",
+  "retry_test_command",
+  "retry_max_files",
+  "retry_full_gate_paths",
   "timeout_rerun_command",
   "docs_only_skip",
   "precheck_commands",
@@ -878,7 +893,7 @@ function validateRoleConfig(roleConfig, roleName, path, errors, warnings) {
   if (roleConfig.escalation_model !== undefined) {
     const em = roleConfig.escalation_model;
     const emPath = `${path}.escalation_model`;
-    if (em === null) {
+    if (em === null || isEmptyEscalationModel(em)) {
     } else if (!isObject(em)) {
       errors.push(`${emPath}: must be an object or null.`);
     } else {
@@ -1113,6 +1128,53 @@ function validateTestsConfig(tests, path, errors, warnings) {
       for (let i = 0; i < tests.final_gate_commands.length; i++) {
         if (typeof tests.final_gate_commands[i] !== "string") {
           errors.push(`${path}.final_gate_commands[${i}]: must be a string.`);
+        }
+      }
+    }
+  }
+  if (tests.baseline_check !== undefined) validateType(tests.baseline_check, "boolean", `${path}.baseline_check`, errors);
+  if (tests.baseline_extra_commands !== undefined) {
+    if (!Array.isArray(tests.baseline_extra_commands)) {
+      errors.push(`${path}.baseline_extra_commands: must be an array.`);
+    } else {
+      for (let i = 0; i < tests.baseline_extra_commands.length; i++) {
+        if (typeof tests.baseline_extra_commands[i] !== "string") {
+          errors.push(`${path}.baseline_extra_commands[${i}]: must be a string.`);
+        }
+      }
+    }
+  }
+  if (tests.baseline_skip !== undefined) {
+    if (!Array.isArray(tests.baseline_skip)) {
+      errors.push(`${path}.baseline_skip: must be an array.`);
+    } else {
+      for (let i = 0; i < tests.baseline_skip.length; i++) {
+        if (typeof tests.baseline_skip[i] !== "string") {
+          errors.push(`${path}.baseline_skip[${i}]: must be a string.`);
+        }
+      }
+    }
+  }
+  if (tests.retry_gate !== undefined) {
+    if (tests.retry_gate !== "full" && tests.retry_gate !== "related") {
+      errors.push(`${path}.retry_gate: must be "full" or "related".`);
+    }
+  }
+  if (tests.retry_test_command !== undefined && tests.retry_test_command !== null && (typeof tests.retry_test_command !== "string" || (tests.retry_test_command !== "" && !tests.retry_test_command.includes("{files}")))) {
+    errors.push(`${path}.retry_test_command: must be null, empty, or a string containing {files}.`);
+  }
+  if (tests.retry_max_files !== undefined) {
+    if (typeof tests.retry_max_files !== "number" || !Number.isInteger(tests.retry_max_files) || tests.retry_max_files < 1) {
+      errors.push(`${path}.retry_max_files: must be an integer >= 1.`);
+    }
+  }
+  if (tests.retry_full_gate_paths !== undefined) {
+    if (!Array.isArray(tests.retry_full_gate_paths)) {
+      errors.push(`${path}.retry_full_gate_paths: must be an array.`);
+    } else {
+      for (let i = 0; i < tests.retry_full_gate_paths.length; i++) {
+        if (typeof tests.retry_full_gate_paths[i] !== "string") {
+          errors.push(`${path}.retry_full_gate_paths[${i}]: must be a string.`);
         }
       }
     }

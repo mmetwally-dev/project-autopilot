@@ -32,7 +32,7 @@ import { normalizePreviousStatuses } from "./code-review-rounds.mjs";
 // unchanged, so a run that finishes (its status.json is rewritten) or a new
 // event forces a rebuild.
 
-export const SUMMARY_VERSION = 7;
+export const SUMMARY_VERSION = 8;
 
 // Mission-scoped cache path, with the flat legacy fallback used elsewhere in
 // run-history.mjs (watchRunsDir).
@@ -131,6 +131,7 @@ function readRunExtras(dir) {
     escalated: false,
     interrupted_at: null,
     interruption_reason: null,
+    reason: null,
   };
   if (typeof dir !== "string" || !dir) return extras;
   try {
@@ -152,6 +153,7 @@ function readRunExtras(dir) {
       if (st.note !== undefined) extras.note = st.note;
       if (st.interrupted_at !== undefined) extras.interrupted_at = st.interrupted_at;
       if (st.interruption_reason !== undefined) extras.interruption_reason = st.interruption_reason;
+      if (typeof st.reason === "string" && st.reason.trim()) extras.reason = st.reason.trim();
     }
   } catch { /* missing/invalid status.json is fine */ }
   try {
@@ -212,6 +214,7 @@ function compactRun(run) {
     escalated: base.escalated !== undefined ? base.escalated : extras.escalated,
     interrupted_at: base.interrupted_at !== undefined ? base.interrupted_at : extras.interrupted_at,
     interruption_reason: base.interruption_reason !== undefined ? base.interruption_reason : extras.interruption_reason,
+    reason: base.reason !== undefined ? base.reason : extras.reason,
   };
 }
 
@@ -239,6 +242,7 @@ function normalizeRecord(record) {
   if (r.escalated === undefined) r.escalated = false;
   if (r.interrupted_at === undefined) r.interrupted_at = null;
   if (r.interruption_reason === undefined) r.interruption_reason = null;
+  if (r.reason === undefined) r.reason = null;
   return r;
 }
 

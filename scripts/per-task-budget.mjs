@@ -725,7 +725,7 @@ export function checkWrapupTrigger({usage, perTaskMaxTurns, perTaskMaxTokens, wr
 export const REVIEW_HANDOFF_NOTE_LINES = [
   "1. Checked and clear — file:line ranges + topics reviewed and found OK.",
   "2. Findings (final) — each BLOCKING/minor finding with file:line evidence.",
-  "3. Remaining — concrete files/sections still to review.",
+  "3. Remaining — concrete files/sections still to review. For any partially read file, record partial results (file:range read, what it showed, what is left) so the next session does not re-read it.",
   "4. Dead ends — what you tried that did not work, and why.",
 ];
 
@@ -790,6 +790,7 @@ export function sessionStoreSandboxSubpath(adapterId) {
 // capped sandboxed/read-only role's resume sees the capped run's session files.
 export function wrapUpSessionStoreSubpath(adapterId) {
   if (adapterId === "claude") return ".claude";
+  if (adapterId === "codex") return ".codex";
   if (adapterId === "opencode") return ".local/share/opencode";
   if (adapterId === "antigravity" || adapterId === "agy") return ".gemini/antigravity-cli";
   return null;
@@ -804,6 +805,18 @@ export function wrapUpSessionStoreSubpath(adapterId) {
 export function handoffNoteRelPath(mission, taskRef) {
   const safe = String(taskRef ?? "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "task";
   return `.autopilot/missions/${String(mission ?? "mission").replace(/\\/g, "/")}/handoff/${safe}.md`;
+}
+
+// Only letter-digit suffixes previously fell back to a positional filename.
+export function readTaskHandoffNote(root, mission, taskRef, taskIndex) {
+  if (!mission || !taskRef) return "";
+  const refs = [taskRef];
+  if (/^T\d+(?:\.\d+)*[a-z]\d+$/i.test(taskRef) && Number.isInteger(taskIndex) && taskIndex >= 0) refs.push(`T${taskIndex + 1}`);
+  for (const ref of refs) {
+    try { return fs.readFileSync(path.join(root, handoffNoteRelPath(mission, ref)), "utf8"); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
+  return "";
 }
 
 // Backlog #22 (TASK-32): operator override for the single per-entry
@@ -1124,7 +1137,7 @@ export function handoffNoteCitedExcerpts(note, readFile, {
   const cites = [];
   const seen = new Set();
   for (const scope of scopes) {
-    const re = /(?<![\w/.-])((?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]+):~?(\d+)(?:-(\d+))?/g;
+    const re = /(?<![\w/.@+~\[\]()-])((?:[\w.@+~\[\]()-]+\/)*[\w.@+~\[\]()-]+\.[A-Za-z0-9]+):~?(\d+)(?:-(\d+))?/g;
     for (const m of scope.matchAll(re)) {
       const file = m[1];
       if (file.startsWith("/") || file.split("/").includes("..")) continue;

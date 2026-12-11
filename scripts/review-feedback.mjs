@@ -273,6 +273,7 @@ function clampFindingString(collapsed) {
 // ── Backlog item #4: Still-open findings tracking across review rounds ──
 
 export const OPEN_FINDINGS_STATE_KEY = "reviewOpenFindings";
+export const DROPPED_FINDINGS_STATE_KEY = "droppedFindings";
 
 function normMatchText(text) {
   return String(text || "")
@@ -424,14 +425,58 @@ export function matchFinding(newItem, existing) {
   return false;
 }
 
+export function loadDroppedFindings(state, key) {
+  const slot = state?.[DROPPED_FINDINGS_STATE_KEY]?.[key];
+  if (!Array.isArray(slot)) return [];
+  return slot.filter(e => e && typeof e === "object" && (typeof e.text === "string" || typeof e.id === "string"));
+}
+
+export function recordDroppedFinding(state, key, entry) {
+  if (!state || typeof state !== "object" || !key || !entry) return [];
+  const id = typeof entry === "object" && typeof entry.id === "string" ? entry.id.trim() : "";
+  const raw = typeof entry === "object" && "raw" in entry ? entry.raw : entry;
+  const text = typeof entry === "string"
+    ? collapse(entry)
+    : collapse(entry.text ?? entry.finding ?? renderFinding(raw));
+  const rawText = typeof raw === "string" ? collapse(raw) : renderFinding(raw);
+  if (!id && !text && !rawText) return loadDroppedFindings(state, key);
+  if (!state[DROPPED_FINDINGS_STATE_KEY] || typeof state[DROPPED_FINDINGS_STATE_KEY] !== "object") {
+    state[DROPPED_FINDINGS_STATE_KEY] = {};
+  }
+  const existing = loadDroppedFindings(state, key);
+  const candidate = { id, text: text || rawText, ...(rawText && rawText !== text ? { raw: rawText } : {}) };
+  if (!existing.some(e => (id && e.id === id) || (candidate.text && e.text === candidate.text))) {
+    existing.push(candidate);
+  }
+  state[DROPPED_FINDINGS_STATE_KEY][key] = existing.slice(-50);
+  return state[DROPPED_FINDINGS_STATE_KEY][key];
+}
+
+export function isDroppedFinding(state, key, item) {
+  if (!item) return false;
+  const dropped = loadDroppedFindings(state, key);
+  if (!dropped.length) return false;
+  const itemText = typeof item === "object" && "text" in item
+    ? String(item.text || "")
+    : (typeof item === "object" && "finding" in item ? String(item.finding || "") : String(item || ""));
+  for (const d of dropped) {
+    if (matchFinding(item, d)) return true;
+    if (d.text && sameOrOverlappingFinding(itemText, d.text, false)) return true;
+    if (d.raw && sameOrOverlappingFinding(itemText, d.raw, false)) return true;
+  }
+  return false;
+}
+
 // Compute the merged open findings after a review round driven by reviewer's "previous" statuses:
 // On FAIL:
 // - dropped if reviewer's "previous" marks it fixed (or needs_run).
 // - carried (kept in openFindings) if marked not_fixed OR missing from "previous".
 // - re-raised duplicates in newFindings deduplicate with existing entries.
 export function updateReviewOpenFindings(state, key, { newFindings = [], previous = [] } = {}) {
-  const earlierOpen = loadReviewOpenFindings(state, key);
-  const normalizedPrev = normalizePreviousEntries(previous);
+  const earlierOpen = loadReviewOpenFindings(state, key)
+    .filter(ef => !isDroppedFinding(state, key, ef));
+  const normalizedPrev = normalizePreviousEntries(previous)
+    .filter(p => !isDroppedFinding(state, key, p.finding));
 
   const matchedPrevIdx = new Set();
   const dropped = [];
@@ -503,7 +548,7 @@ export function updateReviewOpenFindings(state, key, { newFindings = [], previou
   const normalizedNew = normalizeFindingsWithSource(newFindings);
 
   let maxSeq = 0;
-  for (const f of earlierOpen) {
+  for (const f of [...earlierOpen, ...loadDroppedFindings(state, key)]) {
     const m = String(f.id || "").match(/^F(\d+)$/i);
     if (m) {
       const n = parseInt(m[1], 10);
@@ -516,6 +561,7 @@ export function updateReviewOpenFindings(state, key, { newFindings = [], previou
   const updatedOpen = [...remainingEarlier];
 
   for (const item of normalizedNew) {
+    if (isDroppedFinding(state, key, item)) continue;
     const rendered = item.text;
     const raw = (item.raw && typeof item.raw === "object") ? JSON.parse(JSON.stringify(item.raw)) : item.raw;
     const matchIdx = updatedOpen.findIndex(ef => matchFinding(item, ef));

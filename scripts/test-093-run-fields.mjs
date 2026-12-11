@@ -150,10 +150,11 @@ check("wire: relay/runRelay/relayAsync thread contScope",
       && retryCalls.every((o) => hasOpts(o, ["capEnabled", "contScope", "__fallbackDepth"]))
       && hasOpts(asyncCall, ["taskFacts", "taskRef", "timeoutMs", "capEnabled", "contScope"]);
   })());
-check("wire: standalone attempt passes its continuation scope",
-  /contScope:`task:standalone:phase-\$\{s\.phaseIndex\}:\$\{taskId\}`/.test(autopilotSource));
-check("wire: speckit attempt passes its continuation scope",
-  /contScope:`task:speckit:phase-\$\{s\.phaseIndex\}:\$\{taskId\}`/.test(autopilotSource));
+const hasAttemptContScope = (fw) =>
+  new RegExp(`contScope:\`task:${fw}:phase-\\$\\{s\\.phaseIndex\\}:\\$\\{taskId\\}\``).test(autopilotSource)
+  || new RegExp(`const taskContScope=\`task:${fw}:phase-\\$\\{s\\.phaseIndex\\}:\\$\\{taskId\\}\`;[\\s\\S]{0,1200}?relay\\("implementer",[\\s\\S]{0,600}?contScope:taskContScope\\b`).test(autopilotSource);
+check("wire: standalone attempt passes its continuation scope", hasAttemptContScope("standalone"));
+check("wire: speckit attempt passes its continuation scope", hasAttemptContScope("speckit"));
 check("wire: makeRelayResult carries the trio onto the result",
   callArgs(autopilotSource, "function makeRelayResult(").some((c) => hasOpts(callOptions(c), ["snapshotBeforeAt", "snapshotAfterAt", "sessionNumber", "planRevision", "carriedForwardTasks"], ["snapshotBeforeAt=null", "snapshotAfterAt=null", "sessionNumber=null"]))
   && /snapshotBeforeAt:snapshotBeforeAt\?\?null,/.test(autopilotSource)

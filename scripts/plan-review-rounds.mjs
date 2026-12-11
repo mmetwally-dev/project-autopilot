@@ -70,7 +70,7 @@ export const PLAN_REVIEW_CONFIRMATION_LINE =
   `This is a confirmation full review after a scoped re-review PASS: no previous findings are listed, so review the whole plan again from scratch. Make it EXHAUSTIVE: go through the WHOLE plan and report EVERY blocking problem in this one round, not one batch at a time. A later full round that raises a blocking problem in text that is unchanged since this round means this round missed it. Report only BLOCKING problems in "findings" — do not pad them with small issues; put minor points in "notes". ${PLAN_REVIEW_UNCHANGED_TEXT_RULE} ${PLAN_REVIEW_SEVERITY_LINE}`;
 
 export const REVIEW_CONTINUATION_LINE =
-  "This session continues a review that was stopped by the turn cap: start from the hand-off note above, do not reopen files/sections listed under Checked and clear, carry the Findings without re-verifying them, and review only Remaining.";
+  "This session continues a review that was stopped by the turn cap: start from the hand-off note above, do not reopen files/sections listed under Checked and clear, do not re-read ranges listed under Checked and clear or already-recorded partial results under Remaining unless a finding needs it, carry the Findings without re-verifying them, review only Remaining, and do not re-read the whole spec within the same review round unless it changed.";
 
 export const PLAN_REVIEW_CONFIRMATION_CONTINUATION_LINE =
   `This is a confirmation full review after a scoped re-review PASS: ${REVIEW_CONTINUATION_LINE} Go through the WHOLE plan and report EVERY blocking problem in this one round, not one batch at a time. A later full round that raises a blocking problem in text that is unchanged since this round means this round missed it. Report only BLOCKING problems in "findings" — do not pad them with small issues; put minor points in "notes". ${PLAN_REVIEW_UNCHANGED_TEXT_RULE} ${PLAN_REVIEW_SEVERITY_LINE}`;
@@ -693,7 +693,7 @@ export function parseTaskBlocks(tasksText) {
     if (m) {
       commit();
       const rest = m[1].trim();
-      const idMatch = rest.match(/^(?:(T\d+(?:\.[a-zA-Z0-9]+)?|\*{0,2}\d+\.\d+\*{0,2}|T\d+[a-zA-Z0-9_.-]*))\b/i);
+      const idMatch = rest.match(/^(?:(T\d+(?:\.[a-zA-Z0-9]+)?(?:[a-z]\d*)?|\*{0,2}\d+\.\d+\*{0,2}|T\d+[a-zA-Z0-9_.-]*))\b/i);
       if (idMatch) {
         currentTaskId = idMatch[1].replace(/^\*{0,2}|\*{0,2}$/g, "");
       }
@@ -743,7 +743,7 @@ export function extractCitedTaskIds(f) {
     const loc = typeof f.location === "string" ? f.location.trim() : (f.location != null ? String(f.location).trim() : "");
     text = p || loc;
   }
-  const matches = String(text).match(/\bT\d+(?:\.[a-zA-Z0-9]+)?\b/gi);
+  const matches = String(text).match(/\bT\d+(?:\.[a-zA-Z0-9]+)?(?:[a-z]\d*)?\b/gi);
   return matches ? [...matches] : [];
 }
 

@@ -108,12 +108,16 @@
       "write": [
         "exec",
         "--json",
+        "--disable",
+        "unified_exec",
         "--sandbox",
         "workspace-write"
       ],
       "read_only": [
         "exec",
         "--json",
+        "--disable",
+        "unified_exec",
         "--sandbox",
         "read-only"
       ],
@@ -168,6 +172,10 @@
         "browser.playwright.deterministic": true,
         "browser.server.prestartTrusted": true
       },
+      "resume_session": [
+        "exec",
+        "resume"
+      ],
       "resume_last": [
         "exec",
         "resume",

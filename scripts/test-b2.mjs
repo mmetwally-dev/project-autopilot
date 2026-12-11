@@ -105,7 +105,7 @@ try {
     const source = fs.readFileSync(autopilot, "utf8");
     check("rebase --note: implementer + reviewer briefs render the note",
       (source.match(/operatorPhaseNoteLine\(s\)/g) || []).length >= 4
-      && source.includes("Operator note: ${n.text.trim()}"), "operatorPhaseNoteLine call sites");
+      && source.includes("Owner decision (ap rebase note): ${text}"), "operatorPhaseNoteLine call sites");
   }
 
   // ---- #40 d: finding list/drop removes everywhere -----------------------

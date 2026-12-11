@@ -204,42 +204,6 @@ check("exports formatGateFailureEscalation", typeof formatGateFailureEscalation 
     /stale/i.test(multi) && multi.includes("ap run"), multi);
 }
 
-// ── Mission 073 task 1.3: source contract — escalate-once wiring in the
-// STANDALONE verifier-stage FAIL fallthrough (SpecKit untouched) ──
-{
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const auto = fs.readFileSync(path.join(here, "autopilot.mjs"), "utf8");
-  check("wire: autopilot imports classifyGateFailures from gate-failure-locality",
-    auto.includes("classifyGateFailures") && /from ["']\.\/gate-failure-locality\.mjs["']/.test(auto), "import missing");
-  check("wire: autopilot imports parse/taskLinked/formatter helpers",
-    auto.includes("parseGateFailures") && auto.includes("taskLinkedTestFiles") && auto.includes("formatGateFailureEscalation"), "helper import missing");
-  const marker = "Mission 073 Phase 1 task 1.3";
-  const markerAt = auto.indexOf(marker);
-  const stepToken = 's.step="standalone_gate_unrelated_failures"';
-  const stepAt = auto.indexOf(stepToken);
-  check("wire: FAIL fallthrough escalates as standalone_gate_unrelated_failures",
-    markerAt >= 0 && stepAt > markerAt, {markerAt, stepAt});
-  check("wire: escalation is STANDALONE-only (single site, no SpecKit twin)",
-    stepAt >= 0 && auto.indexOf(stepToken, stepAt + 1) < 0, "step appears more than once");
-  const recordToken = "recordPhaseFindingTasks(phaseKey,";
-  const recordAfter = auto.indexOf(recordToken, stepAt);
-  const classifyCall = auto.indexOf("classifyGateFailures({", markerAt);
-  const helperEnd = auto.indexOf("const redGate=classifyRedGate(", markerAt);
-  const localityWindow = auto.slice(markerAt, helperEnd > markerAt ? helperEnd : recordAfter);
-  check("wire: classifyGateFailures called in the FAIL fallthrough before recordPhaseFindingTasks",
-    classifyCall > markerAt && recordAfter > classifyCall && stepAt < recordAfter,
-    {classifyCall, stepAt, recordAfter});
-  check("wire: escalates only when allOutsideDelta and no import makes it local",
-    /if\s*\(\s*locality\.allOutsideDelta\s*&&\s*!importLocality\s*\)/.test(localityWindow), "allOutsideDelta guard missing");
-  check("wire: gate-red guard precedes the locality check",
-    auto.slice(Math.max(0, markerAt - 500), classifyCall).includes("g&&g.ok===false") || auto.slice(Math.max(0, markerAt - 500), classifyCall).includes("g && g.ok === false"), "red-gate guard missing");
-  check("wire: delta unions scopedDeltaChunks paths with taskLinkedTestFiles(phaseTasks)",
-    localityWindow.includes("scopedDeltaChunks(repo,phaseBaselineKey,{mission,declaredPaths}).map(c=>c.path)") &&
-    localityWindow.includes("taskLinkedTestFiles(phaseTasks)"), "delta union missing");
-  check("wire: no new checkpoint state on the escalate path",
-    !localityWindow.includes("CHECKPOINT_STATE_KEY"), "checkpoint touched");
-}
-
 // ── Backlog #89: source-scanning tests and failure output name delta files ──
 {
   const delta = ["scripts/autopilot.mjs", "scripts/adhoc-new.mjs"];

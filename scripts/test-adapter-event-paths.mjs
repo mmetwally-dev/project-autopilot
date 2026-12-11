@@ -41,10 +41,14 @@ const probe = {
 const driver = adapterDriver("codex");
 const scratchInvocation = driver.buildInvocation({binary: "codex", cwd: root, scratchDir: null, model: null, reasoning: null, mode: "scratch"});
 assert.deepEqual(scratchInvocation.args.slice(scratchInvocation.args.indexOf("--sandbox"), scratchInvocation.args.indexOf("--sandbox") + 2), ["--sandbox", "workspace-write"]);
+assert.ok(scratchInvocation.args.indexOf("--disable") >= 0 && scratchInvocation.args[scratchInvocation.args.indexOf("--disable") + 1] === "unified_exec", "codexInvocation must pass --disable unified_exec");
+assert.ok(scratchInvocation.args.indexOf("--disable") < scratchInvocation.args.lastIndexOf("-"), "--disable unified_exec must precede trailing -");
 const readOnlyInvocation = driver.buildInvocation({binary: "codex", cwd: root, scratchDir: null, model: null, reasoning: null, mode: "read"});
 assert.deepEqual(readOnlyInvocation.args.slice(readOnlyInvocation.args.indexOf("--sandbox"), readOnlyInvocation.args.indexOf("--sandbox") + 2), ["--sandbox", "read-only"]);
+assert.ok(readOnlyInvocation.args.indexOf("--disable") >= 0 && readOnlyInvocation.args[readOnlyInvocation.args.indexOf("--disable") + 1] === "unified_exec", "read-only codexInvocation must pass --disable unified_exec");
 const trustedEnvelopeInvocation = driver.buildInvocation({binary: "codex", cwd: root, scratchDir: null, model: null, reasoning: null, mode: "read", trustedEnvelope: true});
 assert.deepEqual(trustedEnvelopeInvocation.args.slice(trustedEnvelopeInvocation.args.indexOf("--sandbox"), trustedEnvelopeInvocation.args.indexOf("--sandbox") + 2), ["--sandbox", "danger-full-access"]);
+assert.ok(trustedEnvelopeInvocation.args.indexOf("--disable") >= 0 && trustedEnvelopeInvocation.args[trustedEnvelopeInvocation.args.indexOf("--disable") + 1] === "unified_exec", "trustedEnvelope codexInvocation must pass --disable unified_exec");
 const trustedRelayArgs = driver.trustedEnvelopeArgs(["exec", "--sandbox", "read-only", "--json"]);
 assert.deepEqual(trustedRelayArgs, ["exec", "--sandbox", "danger-full-access", "--json"]);
 assert.throws(() => driver.trustedEnvelopeArgs(["exec", "--json"]), /explicit sandbox option/);

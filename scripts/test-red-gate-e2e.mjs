@@ -116,6 +116,7 @@ for (const framework of ["standalone", "speckit"]) {
       writeConfig(repo, {
         planningFramework: framework,
         gatesCommands: [VITEST_ISOLATED_CMD, TYPECHECK_PASS_CMD, LINT_PASS_CMD],
+        baselineCheck: false,
         networkIsolation: false,
       });
       setScenario(repo, "red_gate_isolated");
@@ -162,6 +163,7 @@ for (const framework of ["standalone", "speckit"]) {
       writeConfig(repo, {
         planningFramework: framework,
         gatesCommands: [VITEST_ISOLATED_CMD, TYPECHECK_FAIL_ONCE_CMD, LINT_PASS_CMD],
+        baselineCheck: false,
         networkIsolation: false,
       });
       setScenario(repo, "success");
@@ -198,6 +200,7 @@ for (const framework of ["standalone", "speckit"]) {
       writeConfig(repo, {
         planningFramework: framework,
         gatesCommands: [VITEST_PASS_CMD, LINT_FAIL_ONCE_CMD],
+        baselineCheck: false,
         networkIsolation: false,
       });
       setScenario(repo, "success");
@@ -230,6 +233,7 @@ for (const framework of ["standalone", "speckit"]) {
       writeConfig(repo, {
         planningFramework: framework,
         gatesCommands: [VITEST_PASS_CMD],
+        baselineCheck: false,
         networkIsolation: false,
         failureBudgets: { infrastructureRetryBudget: 2 },
       });

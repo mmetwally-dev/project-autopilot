@@ -45,6 +45,14 @@ if [ "${1:-}" = "--version" ]; then
   echo "fake-cursor-agent 1.0.0"
   exit 0
 fi
+if [ "${1:-}" = "--help" ]; then
+  printf 'Usage: opencode [command]\n  run [message..]\n    -m, --model <model>\n    --variant <level>\n    --agent <agent>\n'
+  exit 0
+fi
+if [ "${1:-}" = "models" ]; then
+  echo "opencode/fake-model"
+  exit 0
+fi
 
 PROMPT="$(cat)"
 ROLE=$(printf '%s\n' "$PROMPT" | sed -n '1s/^ROLE=//p')
@@ -369,8 +377,10 @@ case "$ROLE" in
             # TASK-24: the findings_per_task* scenarios need the same three tasks.
             elif [ "$SCENARIO" = "cross_phase_repair" ]; then
               printf '## Phase 1: Setup\n\n- [ ] T001 Do the setup task\n\n## Phase 2: Feature\n\n- [ ] T002 Do the first feature task\n- [ ] T003 Do the second feature task\n' > "specs/$WANT_DIR/tasks.md"
-            elif [ "$SCENARIO" = "carry_forward_tagged" ] || [ "$SCENARIO" = "carry_forward_untagged" ] || [ "$SCENARIO" = "carry_forward_overlap" ] || [ "$SCENARIO" = "carry_forward_gate" ] || [ "$SCENARIO" = "carry_forward_phasewide" ] || [ "$SCENARIO" = "scoped_rereview" ] || [ "$SCENARIO" = "scoped_rereview_fallback" ] || [ "$SCENARIO" = "findings_per_task" ] || [ "$SCENARIO" = "findings_per_task_phasewide" ]; then
+            elif [ "$SCENARIO" = "carry_forward_tagged" ] || [ "$SCENARIO" = "carry_forward_untagged" ] || [ "$SCENARIO" = "carry_forward_overlap" ] || [ "$SCENARIO" = "carry_forward_gate" ] || [ "$SCENARIO" = "carry_forward_phasewide" ] || [ "$SCENARIO" = "scoped_rereview" ] || [ "$SCENARIO" = "scoped_rereview_fallback" ] || [ "$SCENARIO" = "findings_per_task" ] || [ "$SCENARIO" = "findings_per_task_phasewide" ] || [ "$SCENARIO" = "unlinked_gate_multi_task" ] || [ "$SCENARIO" = "unlinked_gate_no_change" ] || [ "$SCENARIO" = "unlinked_gate_same_failures" ] || [ "$SCENARIO" = "unlinked_gate_recheck_fail" ] || [ "$SCENARIO" = "unlinked_gate_then_verifier_fail" ] || [ "$SCENARIO" = "unlinked_gate_then_verifier_fail_touch_t1" ]; then
               printf '## Phase 1: Do the fixture task\n\n- [ ] Do the first carry-forward task\n- [ ] Do the second carry-forward task\n- [ ] Do the third carry-forward task\n' > "specs/$WANT_DIR/tasks.md"
+            elif [ "$SCENARIO" = "unlinked_gate_linked_task" ]; then
+              printf '## Phase 1: Linked phase\n\n- [ ] T1: Do task 1 — accept: done ; verify: node tests/unit/linked-1.mjs\n- [ ] T2: Do task 2 — accept: done ; verify: none\n- [ ] T3: Do task 3 — accept: done ; verify: none\n' > "specs/$WANT_DIR/tasks.md"
             # TASK-25: the sentinel scenarios need a TWO-task phase (the
             # recover case asserts exactly 3 launches: T1, T1 again, T2).
             elif [ "$SCENARIO" = "impl_missing_sentinel_once" ] || [ "$SCENARIO" = "impl_missing_sentinel_always" ] || [ "$SCENARIO" = "impl_malformed_sentinel_once" ]; then
@@ -787,8 +797,10 @@ case "$ROLE" in
               # TASK-24: the findings_per_task* scenarios need the same three tasks.
               elif [ "$SCENARIO" = "cross_phase_repair" ]; then
                 printf '## Phase 1: Setup\n\n- [ ] Do the setup task — accept: done ; verify: none\n\n## Phase 2: Feature\n\n- [ ] Do the first feature task — accept: done ; verify: none\n- [ ] Do the second feature task — accept: done ; verify: none\n' > "$TASKS_FILE"
-            elif [ "$SCENARIO" = "carry_forward_tagged" ] || [ "$SCENARIO" = "carry_forward_untagged" ] || [ "$SCENARIO" = "carry_forward_overlap" ] || [ "$SCENARIO" = "carry_forward_gate" ] || [ "$SCENARIO" = "carry_forward_phasewide" ] || [ "$SCENARIO" = "scoped_rereview" ] || [ "$SCENARIO" = "scoped_rereview_fallback" ] || [ "$SCENARIO" = "findings_per_task" ] || [ "$SCENARIO" = "findings_per_task_phasewide" ]; then
+            elif [ "$SCENARIO" = "carry_forward_tagged" ] || [ "$SCENARIO" = "carry_forward_untagged" ] || [ "$SCENARIO" = "carry_forward_overlap" ] || [ "$SCENARIO" = "carry_forward_gate" ] || [ "$SCENARIO" = "carry_forward_phasewide" ] || [ "$SCENARIO" = "scoped_rereview" ] || [ "$SCENARIO" = "scoped_rereview_fallback" ] || [ "$SCENARIO" = "findings_per_task" ] || [ "$SCENARIO" = "findings_per_task_phasewide" ] || [ "$SCENARIO" = "unlinked_gate_multi_task" ] || [ "$SCENARIO" = "unlinked_gate_no_change" ] || [ "$SCENARIO" = "unlinked_gate_same_failures" ] || [ "$SCENARIO" = "unlinked_gate_recheck_fail" ] || [ "$SCENARIO" = "unlinked_gate_then_verifier_fail" ] || [ "$SCENARIO" = "unlinked_gate_then_verifier_fail_touch_t1" ]; then
                 printf '## Phase 1: General\n\n- [ ] Do the first carry-forward task — accept: done ; verify: none\n- [ ] Do the second carry-forward task — accept: done ; verify: none\n- [ ] Do the third carry-forward task — accept: done ; verify: none\n' > "$TASKS_FILE"
+              elif [ "$SCENARIO" = "unlinked_gate_linked_task" ]; then
+                printf '## Phase 1: Linked phase\n\n- [ ] T1: Do task 1 — accept: done ; verify: node tests/unit/linked-1.mjs\n- [ ] T2: Do task 2 — accept: done ; verify: none\n- [ ] T3: Do task 3 — accept: done ; verify: none\n' > "$TASKS_FILE"
               # TASK-25: the sentinel scenarios need a TWO-task phase (see the
               # twin note in plan_new_feature's single-task branch).
               elif [ "$SCENARIO" = "impl_missing_sentinel_once" ] || [ "$SCENARIO" = "impl_missing_sentinel_always" ] || [ "$SCENARIO" = "impl_malformed_sentinel_once" ]; then
@@ -799,6 +811,10 @@ case "$ROLE" in
               if printf '%s\n' "$PROMPT" | grep -q 'Every TASKS.md task cites'; then
                 sed 's/ — accept:/ (FR-001) — accept:/' "$TASKS_FILE" > "${TASKS_FILE}.tmp" && mv "${TASKS_FILE}.tmp" "$TASKS_FILE"
               fi
+            elif [ "$SCENARIO" = "unlinked_gate_multi_task" ] || [ "$SCENARIO" = "unlinked_gate_no_change" ] || [ "$SCENARIO" = "unlinked_gate_same_failures" ] || [ "$SCENARIO" = "unlinked_gate_recheck_fail" ] || [ "$SCENARIO" = "unlinked_gate_then_verifier_fail" ] || [ "$SCENARIO" = "unlinked_gate_then_verifier_fail_touch_t1" ]; then
+              printf '# Plan\n\nObjective: multi-task unlinked gate fixture.\n\n## Phase 1: Multi-task phase\n\n- [ ] Do the first fixture task\n- [ ] Do the second fixture task\n- [ ] Do the third fixture task\n\nVerification notes: none required.\n' > "$PLAN_FILE"
+            elif [ "$SCENARIO" = "unlinked_gate_linked_task" ]; then
+              printf '# Plan\n\nObjective: linked-task gate fixture.\n\n## Phase 1: Linked phase\n\n- [ ] T1: Do task 1 — verify: node tests/unit/linked-1.mjs\n- [ ] T2: Do task 2 — verify: none\n- [ ] T3: Do task 3 — verify: none\n\nVerification notes: none required.\n' > "$PLAN_FILE"
             else
               printf '# Plan\n\nObjective: fixture task.\n\n- [ ] Do the fixture task\n\nVerification notes: none required.\n' > "$PLAN_FILE"
             fi
@@ -1189,7 +1205,7 @@ case "$ROLE" in
       emit_task_result
       exit 0
     fi
-    if [ "$SCENARIO" = "carry_forward_tagged" ] || [ "$SCENARIO" = "carry_forward_untagged" ] || [ "$SCENARIO" = "carry_forward_overlap" ] || [ "$SCENARIO" = "carry_forward_gate" ] || [ "$SCENARIO" = "carry_forward_phasewide" ] || [ "$SCENARIO" = "findings_per_task" ] || [ "$SCENARIO" = "findings_per_task_phasewide" ]; then
+    if [ "$SCENARIO" = "carry_forward_tagged" ] || [ "$SCENARIO" = "carry_forward_untagged" ] || [ "$SCENARIO" = "carry_forward_overlap" ] || [ "$SCENARIO" = "carry_forward_gate" ] || [ "$SCENARIO" = "carry_forward_phasewide" ] || [ "$SCENARIO" = "findings_per_task" ] || [ "$SCENARIO" = "findings_per_task_phasewide" ] || [ "$SCENARIO" = "unlinked_gate_then_verifier_fail" ] || [ "$SCENARIO" = "unlinked_gate_then_verifier_fail_touch_t1" ]; then
       # TASK-21: per-task Implementer writing one ordinal-derived file per
       # task (the intra_role_ten mechanism: the path derives from the
       # prompt's currentTaskId, so the orchestrator's tree attribution gives
@@ -1200,8 +1216,17 @@ case "$ROLE" in
       TID=$(printf '%s\n' "$PROMPT" | sed -n 's/^currentTaskId: //p' | head -n 1)
       ORD=$(printf '%s' "$TID" | sed -n 's/.*:T\([0-9][0-9]*\):.*/\1/p')
       if [ -z "$ORD" ]; then ORD="x"; fi
-      mkdir -p output
-      printf 'task output\n' > "output/carry-T$ORD.txt"
+      mkdir -p output ./.autopilot
+      if printf '%s\n' "$PROMPT" | grep -q '## Unlinked Gate Failures To Fix'; then
+        printf 'unlinked fixed\n' > output/unlinked-fixed.txt
+        if [ "$SCENARIO" = "unlinked_gate_then_verifier_fail_touch_t1" ]; then
+          printf 'task output modified by gate fix\n' > output/carry-T0.txt
+        fi
+        printf 'UNLINKED\n' >> "./.autopilot/.autopilot-test-impl-tasks.log"
+      else
+        printf 'task output\n' > "output/carry-T$ORD.txt"
+        printf '%s\n' "$TID" >> "./.autopilot/.autopilot-test-impl-tasks.log"
+      fi
       if [ "$SCENARIO" = "carry_forward_overlap" ] && printf '%s\n' "$PROMPT" | grep -q 'Reviewer feedback from the previous attempt'; then
         # Changed content (not an identical rewrite): the orchestrator's
         # tree attribution only reports CHANGED paths, so an identical
@@ -1490,7 +1515,44 @@ case "$ROLE" in
         printf '%s\n' "$PROMPT" | grep -iE 'task14 fixture:|FEEDBACK TO ADDRESS|Reviewer feedback' || true
         emit_task_result
         ;;
+      unlinked_gate_no_change)
+        # Simulate an unlinked-gate fix run that makes NO file changes.
+        emit_task_result
+        ;;
+      unlinked_gate_same_failures)
+        # Simulate an unlinked-gate fix run that edits a dummy file without fixing the failures.
+        if printf '%s\n' "$PROMPT" | grep -q '## Unlinked Gate Failures To Fix'; then
+          mkdir -p output
+          printf 'dummy %s\n' "$ATTEMPT" > output/dummy.txt
+        fi
+        emit_task_result
+        ;;
+      unlinked_gate_recheck_fail)
+        # First unlinked-gate pass writes partial-fix.txt (quick re-check fails with different failures);
+        # second unlinked-gate pass writes unlinked-fixed.txt (quick re-check passes, then full gate passes).
+        if printf '%s\n' "$PROMPT" | grep -q '## Unlinked Gate Failures To Fix'; then
+          mkdir -p output
+          if [ ! -f output/partial-fix.txt ]; then
+            printf 'partial %s\n' "$ATTEMPT" > output/partial-fix.txt
+          else
+            printf 'fixed %s\n' "$ATTEMPT" > output/unlinked-fixed.txt
+          fi
+        fi
+        emit_task_result
+        ;;
+      unlinked_gate_linked_task)
+        if printf '%s\n' "$PROMPT" | grep -q 'Title: T1: Do task 1'; then
+          mkdir -p tests/unit
+          printf '// touched by task 1 attempt %s\nprocess.exit(0);\n' "$ATTEMPT" > tests/unit/linked-1.mjs
+        fi
+        emit_task_result
+        ;;
       *)
+        if printf '%s\n' "$PROMPT" | grep -q '## Unlinked Gate Failures To Fix'; then
+          mkdir -p output
+          printf 'fixed %s\n' "$ATTEMPT" > output/unlinked-fixed.txt
+          printf 'fixed %s\n' "$ATTEMPT" > output/typecheck-fixed.txt
+        fi
         emit_task_result
         ;;
     esac
@@ -1726,6 +1788,12 @@ case "$ROLE" in
       review_output PASS ""
     elif scoped_delta_contains_forbidden_marker; then
       review_output FAIL "forbidden baseline marker present in scoped delta"
+    elif { [ "$SCENARIO" = "unlinked_gate_then_verifier_fail" ] || [ "$SCENARIO" = "unlinked_gate_then_verifier_fail_touch_t1" ]; } && phase_review_call; then
+      if ! prior_role_result verifier; then
+        printf 'AUTOPILOT_REVIEW={"decision":"FAIL","findings":[{"tasks":["T2"],"location":"output/carry-T1.txt","problem":"Task T2 ships a stub with no implementation.","correction":"Replace the stub with the real implementation."}]}\n'
+      else
+        review_output PASS ""
+      fi
     elif [ "$SCENARIO" = "standalone_verifier_hang" ] && phase_review_call && [ "$(unfinished_role_runs verifier)" -le 1 ]; then
       # TASK-11 Phase 4 case 2: hang exactly once — the harness kills the
       # tree on deadline mid-verification. The killed run's dir persists

@@ -26,10 +26,10 @@ function checkDiffEvent(e, who) {
   assert(typeof e.stat === "string" && /\d+ files? changed/.test(e.stat), `${who}: stat should hold git diff --stat text, got ${JSON.stringify(e.stat)}`);
 }
 
-function runMission(prefix, { gate, failureBudgets }) {
+function runMission(prefix, { gate, failureBudgets, baselineCheck }) {
   const repo = makeFixtureRepo(prefix);
   const binDir = makeFixtureBin(prefix);
-  writeConfig(repo, { planningFramework: "standalone", gatesCommands: [gate], failureBudgets });
+  writeConfig(repo, { planningFramework: "standalone", gatesCommands: [gate], failureBudgets, ...(typeof baselineCheck === "boolean" ? { baselineCheck } : {}) });
   setScenario(repo, "standalone_basic");
   const run = runAutopilot(repo, binDir, { request: "implement the fixture task", timeoutMs: 90000 });
   return { repo, binDir, run };
@@ -56,7 +56,7 @@ console.log("Test 1: passing gate -> implementer diff_stat (taskRef set) and gat
 
 console.log("Test 2: failing gate -> gate failure site also emits diff_stat (taskRef null), implementer retries emit too");
 {
-  const { repo, binDir, run } = runMission("diff-fail", { gate: "false", failureBudgets: { verificationFailureBudget: 2 } });
+  const { repo, binDir, run } = runMission("diff-fail", { gate: "false", failureBudgets: { verificationFailureBudget: 2 }, baselineCheck: false });
   try {
     assert(run.status !== 0, "failing-gate run should exit non-zero");
     const events = readMissionEvents(repo);

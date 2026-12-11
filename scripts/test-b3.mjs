@@ -4,9 +4,13 @@
 // lister (#37), and the COMPLETED/CANCELLED Stage line (#43).
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { taskSizingRuleText, taskSizeReviewText } from "./per-task-budget.mjs";
 import { MAX_PHASE_TASKS, phaseTaskCountFindings } from "./verify-denylist.mjs";
-import { classifyGitBlocks } from "./relay-guards.mjs";
+import { classifyGitBlocks, createGitMutationGuard, isReadOnlyTagCommand, readGuardLog } from "./relay-guards.mjs";
 import { importsDeltaFile } from "./gate-locality-imports.mjs";
 import { findUnexpectedScratchFiles, looksLikeScratch, unexpectedNewFilesNote } from "./scratch-file-locality.mjs";
 import { stageText } from "./watch-report.mjs";
@@ -128,6 +132,89 @@ check("notes add/remove stay fatal, notes list/show and branch queries warn", ()
   assert.equal(classify({ subcommand: "notes", args: ["notes", "show", "ref"] }).blockedNoMutation, true);
   assert.equal(classify({ subcommand: "branch", args: ["branch", "-d", "tmp"] }).policyViolation, "git_mutation_blocked");
   assert.equal(classify({ subcommand: "branch", args: ["branch", "--list"] }).blockedNoMutation, true);
+});
+
+check("read-only git tag queries warn while tag creation/deletion stay fatal", () => {
+  const snap = { head: "abc", refs: "r1", indexState: "i1" };
+  const classify = (args) => classifyGitBlocks([{ target: "protected", subcommand: "tag", args }], {
+    commitDetected: false, readOnlyViolation: false, guardLogUnavailable: false, before: snap, after: { ...snap },
+  });
+  for (const args of [
+    ["tag"],
+    ["-C", "/repo", "tag"],
+    ["tag", "-l"],
+    ["tag", "--list", "v*"],
+    ["tag", "--sort=-v:refname"],
+    ["tag", "--sort", "-v:refname"],
+    ["tag", "--column"],
+    ["tag", "--column=always"],
+    ["tag", "--color=never"],
+    ["tag", "--points-at", "HEAD"],
+    ["tag", "--contains", "HEAD"],
+    ["tag", "-n", "5"],
+    ["tag", "-v", "v1.0"],
+    ["tag", "--verify", "v1.0"],
+  ]) {
+    const res = classify(args);
+    assert.equal(res.policyViolation, null, JSON.stringify(args));
+    assert.equal(res.blockedNoMutation, true, JSON.stringify(args));
+  }
+  for (const args of [
+    ["tag", "v1.0"],
+    ["tag", "--column", "v1"],
+    ["tag", "--color", "v1"],
+    ["-C", "/tmp/tag", "tag", "v1.0"],
+    ["tag", "-a", "v1.0", "-m", "release"],
+    ["tag", "-am", "release", "v1.0"],
+    ["tag", "-d", "v1.0"],
+    ["tag", "-f", "v1.0"],
+    ["tag", "-l", "-d", "v1.0"],
+    ["tag", "-s", "v1.0"],
+    ["tag", "--unknown-flag"],
+  ]) {
+    const res = classify(args);
+    assert.equal(res.policyViolation, "git_mutation_blocked", JSON.stringify(args));
+    assert.equal(res.blockedNoMutation, false, JSON.stringify(args));
+  }
+  assert.equal(isReadOnlyTagCommand(["tag"], 0), true);
+  assert.equal(isReadOnlyTagCommand(["tag", "v1.0"], 0), false);
+  assert.equal(isReadOnlyTagCommand(["tag", "--column", "v1"], 0), false);
+  assert.equal(isReadOnlyTagCommand(["tag", "--color", "v1"], 0), false);
+  assert.equal(isReadOnlyTagCommand(["tag", "--column=always"], 0), true);
+  assert.equal(isReadOnlyTagCommand(["tag", "--color=never"], 0), true);
+  assert.equal(isReadOnlyTagCommand(["tag", "--column"], 0), true);
+  assert.equal(isReadOnlyTagCommand(["tag", "--sort", "-v:refname"], 0), true);
+});
+
+check("git guard PATH shim passes read-only git tag and blocks mutating git tag", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ap-b3-tag-guard-"));
+  try {
+    const repo = path.join(tmp, "repo");
+    const runDir = path.join(tmp, "run");
+    fs.cpSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "test-fixtures", "opencode-scratch-git-template"), repo, { recursive: true });
+    fs.renameSync(path.join(repo, "git-dir"), path.join(repo, ".git"));
+    const guard = createGitMutationGuard(runDir, repo);
+
+    const listBare = spawnSync(process.execPath, [guard.pathShimWrapper, "tag"], { cwd: repo, encoding: "utf8", shell: false });
+    assert.equal(listBare.status, 0, listBare.stderr);
+    const listFlag = spawnSync(process.execPath, [guard.pathShimWrapper, "tag", "-l"], { cwd: repo, encoding: "utf8", shell: false });
+    assert.equal(listFlag.status, 0, listFlag.stderr);
+    assert.equal(readGuardLog(guard.logFile).length, 0);
+
+    const createTag = spawnSync(process.execPath, [guard.pathShimWrapper, "tag", "v1.0"], { cwd: repo, encoding: "utf8", shell: false });
+    assert.equal(createTag.status, 97);
+    const columnCreateTag = spawnSync(process.execPath, [guard.pathShimWrapper, "tag", "--column", "v1"], { cwd: repo, encoding: "utf8", shell: false });
+    assert.equal(columnCreateTag.status, 97);
+    const deleteTag = spawnSync(process.execPath, [guard.pathShimWrapper, "tag", "-d", "v1.0"], { cwd: repo, encoding: "utf8", shell: false });
+    assert.equal(deleteTag.status, 97);
+    const entries = readGuardLog(guard.logFile);
+    assert.equal(entries.length, 3);
+    assert.equal(entries[0].subcommand, "tag");
+    assert.equal(entries[1].subcommand, "tag");
+    assert.equal(entries[2].subcommand, "tag");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 check("a missing subcommand (hook/legacy entry) stays fatal", () => {

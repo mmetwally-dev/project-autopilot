@@ -105,6 +105,7 @@ export function parseRunArgs(args) {
   let stage = null;
   let seenStage = false;
   let stageError = null;
+  let acceptBaseline = false;
   const residual = [];
   for (let i = 0; i < list.length; i++) {
     const token = String(list[i]);
@@ -144,6 +145,10 @@ export function parseRunArgs(args) {
       i++;
       continue;
     }
+    if (token === "--accept-baseline") {
+      acceptBaseline = true;
+      continue;
+    }
     if (token === "--repo") {
       // Mirror the run handler's stripping (`autopilot.mjs` skips `--repo`
       // plus the next token unconditionally).
@@ -153,12 +158,12 @@ export function parseRunArgs(args) {
     residual.push(token);
   }
   const request = residual.join(" ").trim();
-  if (stageError) return { mission: "", request, stage: null, error: stageError };
-  if (missionError) return { mission: "", request, stage, error: missionError };
+  if (stageError) return { mission: "", request, stage: null, acceptBaseline, error: stageError };
+  if (missionError) return { mission: "", request, stage, acceptBaseline, error: missionError };
   if (request.startsWith("--")) {
-    return { mission, request, stage, error: `Usage error: request text must not start with a flag (${request.split(/\s+/)[0]}). Use: ap run [request] [--mission <name>] [--repo <path>]` };
+    return { mission, request, stage, acceptBaseline, error: `Usage error: request text must not start with a flag (${request.split(/\s+/)[0]}). Use: ap run [request] [--mission <name>] [--repo <path>]` };
   }
-  return { mission, request, stage, error: null };
+  return { mission, request, stage, acceptBaseline, error: null };
 }
 
 // A "usable" request is non-empty and NOT the fallback placeholder — a bare

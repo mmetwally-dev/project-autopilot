@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import { parseGateFailures, taskLinkedTestFiles } from "./gate-failure-locality.mjs";
-import { parseVitestGateLog } from "./gate-log-parser.mjs";
+import { parseVitestGateLog, parseFailingTestTitles, parseFailingTestErrors, parsePassingTestFiles } from "./gate-log-parser.mjs";
 import { gateCommandLines } from "./gate-command-report.mjs";
+import { parseNonTestDiagnostics, compareNonTestDiagnostics } from "./baseline-check.mjs";
 
 export const MAX_ISOLATED_FAILING_FILES = 10;
 export const MAX_ISOLATED_FAILING_CHECKS = 20;
@@ -66,6 +67,8 @@ function normalizeGateResults(gate) {
       ok: !!gate.ok,
       exitCode: gate.exitCode ?? null,
       logFile: gate.logFile ?? null,
+      originalLogFile: gate.originalLogFile ?? null,
+      slowFiles: Array.isArray(gate.slowFiles) ? gate.slowFiles : [],
       tail: gate.tail ?? "",
       shellBlocked: !!gate.shellBlocked,
       reason: gate.reason,
@@ -83,20 +86,48 @@ function collectResultLogText(result, gate, readLog) {
   return text;
 }
 
+// Baseline split and control check need the pre-rerun gate log so passing
+// tests (stripped from `.classified`) remain available as control files.
+function collectBaselineLogText(result, gate, readLog) {
+  const origFile = result?.originalLogFile || (!Array.isArray(gate?.results) ? gate?.originalLogFile : null);
+  if (origFile) {
+    const origText = readLog(origFile);
+    if (typeof origText === "string" && origText.trim()) return `\n${origText}`;
+  }
+  return collectResultLogText(result, gate, readLog);
+}
+
 // Parse failing test files + check count + truncation from a test command log.
 // Reuses parseGateFailures (gate-failure-locality.mjs) and parseVitestGateLog (gate-log-parser.mjs).
 export function extractGateTestFailures(logText) {
   const text = typeof logText === "string" ? logText : "";
   const parsed = parseGateFailures(text);
   const vitest = parseVitestGateLog(text);
+  const parsedTitles = parseFailingTestTitles(text);
+  const parsedTitleErrors = parseFailingTestErrors(text);
+  const passingFiles = parsePassingTestFiles(text);
   let truncated = parsed.truncated === true;
   let failures = Array.isArray(parsed.failures) ? [...parsed.failures] : [];
   let checkCount = failures.length;
+  const fileCheckCounts = new Map();
+  const titlesByFile = new Map();
+
+  for (const entry of parsedTitles) {
+    const norm = normalizePath(entry.file);
+    if (!norm || !entry.title) continue;
+    if (!titlesByFile.has(norm)) titlesByFile.set(norm, []);
+    const arr = titlesByFile.get(norm);
+    if (!arr.includes(entry.title)) arr.push(entry.title);
+  }
 
   if (vitest) {
+    const details = Array.isArray(vitest.failureDetails) ? vitest.failureDetails : [];
+    for (const detail of details) {
+      const norm = normalizePath(detail?.file);
+      if (norm) fileCheckCounts.set(norm, (fileCheckCounts.get(norm) || 0) + 1);
+    }
     if (failures.length === 0) {
       const seen = new Set();
-      const details = Array.isArray(vitest.failureDetails) ? vitest.failureDetails : [];
       for (const detail of details) {
         const norm = normalizePath(detail?.file);
         if (!norm || seen.has(norm)) continue;
@@ -116,12 +147,214 @@ export function extractGateTestFailures(logText) {
     }
     const summaryFailedFiles = vitest.summary?.files?.failed ?? 0;
     const summaryFailedTests = vitest.summary?.tests?.failed ?? 0;
-    const detailCount = Array.isArray(vitest.failureDetails) ? vitest.failureDetails.length : 0;
+    const detailCount = details.length;
     if (summaryFailedFiles > failures.length) truncated = true;
     checkCount = Math.max(failures.length, summaryFailedTests, detailCount);
   }
 
-  return { failures, checkCount, truncated };
+  failures = failures.map((f) => {
+    const norm = normalizePath(f.file);
+    const testTitles = titlesByFile.get(norm) || [];
+    const checks = Math.max(fileCheckCounts.get(norm) || 0, testTitles.length, 1);
+    const titleErrors = {};
+    for (const t of testTitles) {
+      const err = parsedTitleErrors.get(`${norm}\0${t}`);
+      if (err) titleErrors[t] = err;
+    }
+    return {
+      ...f,
+      checks,
+      testTitles,
+      ...(Object.keys(titleErrors).length ? { titleErrors } : {}),
+    };
+  });
+
+  return { failures, checkCount, truncated, isVitest: Boolean(vitest), passingFiles };
+}
+
+// Extract failing test files from a red gate's failing test commands
+// (even when a non-test command like type-check or lint also failed), so the
+// caller can check them against the phase baseline and filter out pre-existing
+// test failures from gate findings.
+export function extractTestFailuresForBaseline({ gate, logText = null, readLog = defaultReadLog } = {}) {
+  const empty = { eligible: false, failedTestCommands: [], failures: [], passingFiles: [], checkCount: 0, truncated: false, isVitest: false };
+  if (!gate || typeof gate !== "object" || gate.ok === true) return empty;
+  const results = normalizeGateResults(gate);
+  const failedResults = results.filter((r) => r && r.ok === false);
+  if (!failedResults.length) return empty;
+  if (gate.reason === "app-server-start-failed" || gate.shellBlocked || failedResults.some((r) => r.shellBlocked)) {
+    return empty;
+  }
+  const failedTestResults = failedResults.filter((r) => classifyGateCommandKind(r.command) === "test");
+  if (!failedTestResults.length) return empty;
+
+  const allFailures = [];
+  const seenFiles = new Set();
+  const passingFiles = [];
+  const seenPassing = new Set();
+  let totalChecks = 0;
+  let anyTruncated = false;
+  let anyVitest = false;
+  for (const r of failedTestResults) {
+    const text = typeof logText === "string" ? logText : collectBaselineLogText(r, gate, readLog);
+    const extracted = extractGateTestFailures(text);
+    const slowFiles = Array.isArray(r.slowFiles)
+      ? r.slowFiles
+      : (!Array.isArray(gate?.results) && Array.isArray(gate?.slowFiles) ? gate.slowFiles : []);
+    const slowSet = new Set(slowFiles.map((sf) => normalizePath(sf)).filter(Boolean));
+    const rawFailures = Array.isArray(extracted.failures) ? extracted.failures : [];
+    const removedFailures = slowSet.size ? rawFailures.filter((f) => slowSet.has(normalizePath(f.file))) : [];
+    const remainingFailures = slowSet.size ? rawFailures.filter((f) => !slowSet.has(normalizePath(f.file))) : rawFailures;
+    const removedChecks = removedFailures.reduce((acc, f) => acc + (Number(f.checks) > 0 ? Number(f.checks) : 1), 0);
+    const adjustedCheckCount = slowSet.size
+      ? Math.max(remainingFailures.length, extracted.checkCount - removedChecks)
+      : extracted.checkCount;
+    if (extracted.truncated) anyTruncated = true;
+    if (extracted.isVitest) anyVitest = true;
+    totalChecks += adjustedCheckCount;
+    for (const f of remainingFailures) {
+      if (!seenFiles.has(f.file)) {
+        seenFiles.add(f.file);
+        allFailures.push(f);
+      }
+    }
+    for (const pf of [...(extracted.passingFiles || []), ...slowFiles]) {
+      if (typeof pf === "string" && pf && !seenPassing.has(pf)) {
+        seenPassing.add(pf);
+        passingFiles.push(pf);
+      }
+    }
+  }
+  const failedTestCommands = failedTestResults.map((r) => r.command).filter((c) => typeof c === "string" && c);
+  return {
+    eligible: !anyTruncated && allFailures.length > 0,
+    failedTestCommands,
+    failures: allFailures,
+    passingFiles,
+    checkCount: Math.max(totalChecks, allFailures.length),
+    truncated: anyTruncated,
+    isVitest: anyVitest,
+  };
+}
+
+// Safety rule: a failing test whose file is new or changed in the mission delta
+// (compared with the mission baseline; untracked files included) is never
+// pre-existing — move any matching entries into newFailures.
+export function filterMissionDeltaFromBaselineSplit({ baselineSplit, missionDeltaFiles } = {}) {
+  if (!baselineSplit || baselineSplit.outcome !== "ok") return baselineSplit;
+  const deltaSet = new Set(
+    (Array.isArray(missionDeltaFiles) ? missionDeltaFiles : [...(missionDeltaFiles || [])])
+      .map((f) => normalizePath(f))
+      .filter(Boolean),
+  );
+  if (!deltaSet.size) return baselineSplit;
+
+  const rawPre = Array.isArray(baselineSplit.preExisting) ? baselineSplit.preExisting : [];
+  const rawNew = Array.isArray(baselineSplit.newFailures) ? baselineSplit.newFailures : [];
+  const preExisting = [];
+  const newFailures = [...rawNew];
+  for (const entry of rawPre) {
+    const norm = normalizePath(typeof entry === "string" ? entry : entry?.file);
+    if (norm && deltaSet.has(norm)) {
+      newFailures.push(
+        typeof entry === "string"
+          ? { file: norm, firstCheck: "test failed", checks: 1 }
+          : entry,
+      );
+    } else {
+      preExisting.push(entry);
+    }
+  }
+  return { ...baselineSplit, preExisting, newFailures };
+}
+
+function extractParsedTestFailuresFromResults(failedTestResults, gate, logText, readLog) {
+  const allFailures = [];
+  const seenFiles = new Set();
+  let totalChecks = 0;
+  let anyTruncated = false;
+  for (const r of failedTestResults) {
+    const text = typeof logText === "string" ? logText : collectResultLogText(r, gate, readLog);
+    const extracted = extractGateTestFailures(text);
+    if (extracted.truncated) anyTruncated = true;
+    totalChecks += extracted.checkCount;
+    for (const f of extracted.failures) {
+      if (!seenFiles.has(f.file)) {
+        seenFiles.add(f.file);
+        allFailures.push(f);
+      }
+    }
+  }
+  const fileCount = allFailures.length;
+  const checkCount = Math.max(totalChecks, fileCount);
+  return { allFailures, fileCount, checkCount, anyTruncated };
+}
+
+function applyBaselineSplitToFailures(allFailures, checkCount, baselineSplit) {
+  let effectiveFailures = allFailures;
+  let preExistingFailures = [];
+  let effectiveCheckCount = checkCount;
+  let preExistingCheckCount = 0;
+  let effectiveFileCount = allFailures.length;
+  let preExistingFileCount = 0;
+
+  if (baselineSplit && baselineSplit.outcome === "ok") {
+    const rawPre = Array.isArray(baselineSplit.preExisting) ? baselineSplit.preExisting : [];
+    const rawNew = Array.isArray(baselineSplit.newFailures) ? baselineSplit.newFailures : [];
+    const hasPerTestEntries = rawPre.some((e) => e && typeof e.title === "string" && e.title)
+      || rawNew.some((e) => e && typeof e.title === "string" && e.title)
+      || baselineSplit.fromMissionKnownList === true
+      || (Array.isArray(baselineSplit.flakyFiles) && baselineSplit.flakyFiles.length > 0);
+
+    if (hasPerTestEntries) {
+      preExistingFailures = rawPre.map((e) => ({
+        file: normalizePath(e.file),
+        ...(e.title ? { title: e.title } : {}),
+        firstCheck: e.firstCheck || e.title || "test failed",
+        checks: Number(e.checks) > 0 ? Number(e.checks) : 1,
+      })).filter((e) => e.file);
+      effectiveFailures = rawNew.map((e) => ({
+        file: normalizePath(e.file),
+        ...(e.title ? { title: e.title } : {}),
+        firstCheck: e.firstCheck || e.title || "test failed",
+        checks: Number(e.checks) > 0 ? Number(e.checks) : 1,
+      })).filter((e) => e.file);
+
+      preExistingFileCount = new Set(preExistingFailures.map((f) => normalizePath(f.file))).size;
+      effectiveFileCount = new Set(effectiveFailures.map((f) => normalizePath(f.file))).size;
+      preExistingCheckCount = preExistingFailures.reduce((acc, f) => acc + (Number(f.checks) > 0 ? Number(f.checks) : 1), 0);
+      effectiveCheckCount = effectiveFailures.reduce((acc, f) => acc + (Number(f.checks) > 0 ? Number(f.checks) : 1), 0);
+    } else {
+      const preSet = new Set(
+        rawPre
+          .map((f) => normalizePath(typeof f === "string" ? f : f?.file))
+          .filter(Boolean),
+      );
+      const preBaseSet = new Set([...preSet].map(basenameOf));
+      const isPreExisting = (f) => {
+        const norm = normalizePath(f.file);
+        return preSet.has(norm) || (norm && preBaseSet.has(basenameOf(norm)) && [...preSet].some((p) => p.endsWith(`/${norm}`) || norm.endsWith(`/${p}`)));
+      };
+      preExistingFailures = allFailures.filter(isPreExisting);
+      effectiveFailures = allFailures.filter((f) => !isPreExisting(f));
+      preExistingFileCount = preExistingFailures.length;
+      effectiveFileCount = effectiveFailures.length;
+
+      const newSum = effectiveFailures.reduce((acc, f) => acc + (Number(f.checks) > 0 ? Number(f.checks) : 1), 0);
+      const preSum = preExistingFailures.reduce((acc, f) => acc + (Number(f.checks) > 0 ? Number(f.checks) : 1), 0);
+      effectiveCheckCount = Math.max(effectiveFailures.length, newSum);
+      preExistingCheckCount = Math.max(preExistingFailures.length, preSum, Math.max(0, checkCount - effectiveCheckCount));
+    }
+  }
+
+  return {
+    effectiveFailures,
+    preExistingFailures,
+    effectiveCheckCount,
+    preExistingCheckCount,
+    effectiveFileCount,
+    preExistingFileCount,
+  };
 }
 
 // Classify a red gate result after timeout reruns and baseline attribution.
@@ -134,7 +367,7 @@ export function extractGateTestFailures(logText) {
 //   checkCount: number,
 //   truncated: boolean,
 // }
-export function classifyRedGate({ gate, logText = null, readLog = defaultReadLog, baselineExonerated = false } = {}) {
+export function classifyRedGate({ gate, logText = null, readLog = defaultReadLog, baselineExonerated = false, baselineSplit = null, acceptedBaseline = null, repoRoot = null } = {}) {
   if (!gate || typeof gate !== "object" || gate.ok === true) {
     return {
       classification: "GREEN",
@@ -202,73 +435,105 @@ export function classifyRedGate({ gate, logText = null, readLog = defaultReadLog
     };
   }
 
-  const kinds = failedResults.map((r) => classifyGateCommandKind(r.command));
-  if (kinds.includes("type-check")) {
-    return {
-      classification: "BLOCKING",
-      reason: "type-check",
-      failedCommands,
-      failures: [],
-      fileCount: 0,
-      checkCount: 0,
-      truncated: false,
-    };
-  }
-  if (kinds.includes("lint")) {
-    return {
-      classification: "BLOCKING",
-      reason: "lint",
-      failedCommands,
-      failures: [],
-      fileCount: 0,
-      checkCount: 0,
-      truncated: false,
-    };
-  }
-  if (kinds.includes("other")) {
-    return {
-      classification: "BLOCKING",
-      reason: "other-command",
-      failedCommands,
-      failures: [],
-      fileCount: 0,
-      checkCount: 0,
-      truncated: false,
-    };
-  }
-  if (kinds.includes("unknown") || !kinds.every((k) => k === "test")) {
-    return {
-      classification: "BLOCKING",
-      reason: "unknown",
-      failedCommands,
-      failures: [],
-      fileCount: 0,
-      checkCount: 0,
-      truncated: false,
-    };
-  }
+  const failedTestResults = failedResults.filter((r) => (r?.kind || classifyGateCommandKind(r.command)) === "test");
+  const failedNonTestResults = failedResults.filter((r) => (r?.kind || classifyGateCommandKind(r.command)) !== "test");
+  const hasAcceptedNonTest = Boolean(
+    acceptedBaseline &&
+    acceptedBaseline.status === "accepted" &&
+    Array.isArray(acceptedBaseline.accepted) &&
+    acceptedBaseline.accepted.length > 0
+  );
 
-  // Only test command(s) failed: parse the log(s) and check truncation and fixed limits.
-  const allFailures = [];
-  const seenFiles = new Set();
-  let totalChecks = 0;
-  let anyTruncated = false;
+  let nonTestExonerated = false;
+  let resolvedNonTestDiagnostics = [];
+  let nonTestUnparseable = false;
 
-  for (const r of failedResults) {
-    const text = typeof logText === "string" ? logText : collectResultLogText(r, gate, readLog);
-    const extracted = extractGateTestFailures(text);
-    if (extracted.truncated) anyTruncated = true;
-    totalChecks += extracted.checkCount;
-    for (const f of extracted.failures) {
-      if (!seenFiles.has(f.file)) {
-        seenFiles.add(f.file);
-        allFailures.push(f);
+  if (failedNonTestResults.length > 0 && hasAcceptedNonTest) {
+    let allNonTestKnown = true;
+    for (const r of failedNonTestResults) {
+      const text = typeof logText === "string" ? logText : collectResultLogText(r, gate, readLog);
+      const parsed = parseNonTestDiagnostics(r.command, text, repoRoot);
+      const cmp = compareNonTestDiagnostics({
+        command: r.command,
+        currentDiagnostics: parsed,
+        acceptedDiagnostics: acceptedBaseline.accepted,
+      });
+      if (cmp.status === "unparseable") {
+        allNonTestKnown = false;
+        nonTestUnparseable = true;
+        break;
       }
+      if (!cmp.allKnown) {
+        allNonTestKnown = false;
+        break;
+      }
+      if (cmp.resolved.length) resolvedNonTestDiagnostics.push(...cmp.resolved);
+    }
+    if (allNonTestKnown) {
+      nonTestExonerated = true;
     }
   }
 
-  const fileCount = allFailures.length;
-  const checkCount = Math.max(totalChecks, fileCount);
+  const kinds = failedResults.map((r) => r?.kind || classifyGateCommandKind(r.command));
+  const blockingNonTestReason = nonTestExonerated
+    ? null
+    : (nonTestUnparseable
+      ? "unparseable-output"
+      : (kinds.includes("type-check")
+        ? "type-check"
+        : kinds.includes("lint")
+          ? "lint"
+          : kinds.includes("other")
+            ? "other-command"
+            : (kinds.includes("unknown") || !kinds.every((k) => k === "test"))
+              ? "unknown"
+              : null));
+
+  if (nonTestExonerated && failedTestResults.length === 0) {
+    return {
+      classification: "BASELINE_EXONERATED",
+      reason: "accepted-baseline-only",
+      infrastructure: false,
+      failedCommands,
+      failures: [],
+      fileCount: 0,
+      checkCount: 0,
+      truncated: false,
+      ...(resolvedNonTestDiagnostics.length ? { resolvedDiagnostics: resolvedNonTestDiagnostics } : {}),
+    };
+  }
+
+  if (blockingNonTestReason) {
+    if (!failedTestResults.length) {
+      return {
+        classification: "BLOCKING",
+        reason: blockingNonTestReason,
+        failedCommands,
+        failures: [],
+        fileCount: 0,
+        checkCount: 0,
+        truncated: false,
+      };
+    }
+    const { allFailures, checkCount, anyTruncated } = extractParsedTestFailuresFromResults(failedTestResults, gate, logText, readLog);
+    const split = applyBaselineSplitToFailures(allFailures, checkCount, baselineSplit);
+    return {
+      classification: "BLOCKING",
+      reason: blockingNonTestReason,
+      failedCommands,
+      failures: split.effectiveFailures,
+      preExistingFailures: split.preExistingFailures,
+      fileCount: split.effectiveFileCount,
+      checkCount: split.effectiveCheckCount,
+      preExistingFileCount: split.preExistingFileCount,
+      preExistingCheckCount: split.preExistingCheckCount,
+      truncated: anyTruncated,
+    };
+  }
+
+  // Only test command(s) failed (or non-test commands were exonerated by accepted baseline):
+  // parse the test log(s) and check truncation and fixed limits.
+  const { allFailures, fileCount, checkCount, anyTruncated } = extractParsedTestFailuresFromResults(failedTestResults, gate, logText, readLog);
 
   if (anyTruncated) {
     return {
@@ -292,25 +557,66 @@ export function classifyRedGate({ gate, logText = null, readLog = defaultReadLog
       truncated: false,
     };
   }
-  if (fileCount > MAX_ISOLATED_FAILING_FILES) {
+
+  // Backlog #3: when a baseline split succeeded, exclude pre-existing failures
+  // BEFORE applying the >10 files / >20 checks caps. Pre-existing failures
+  // never block the phase, regardless of count. Supports both per-test splits
+  // (entries with `title`) and file-level splits.
+  const split = applyBaselineSplitToFailures(allFailures, checkCount, baselineSplit);
+  const {
+    effectiveFailures,
+    preExistingFailures,
+    effectiveCheckCount,
+    preExistingCheckCount,
+    effectiveFileCount,
+    preExistingFileCount,
+  } = split;
+
+  const flakyFiles = Array.isArray(baselineSplit?.flakyFiles) ? baselineSplit.flakyFiles : [];
+  if (effectiveFailures.length === 0 && (preExistingFailures.length > 0 || flakyFiles.length > 0)) {
     return {
-      classification: "BLOCKING",
-      reason: `too-many-files (${fileCount}>${MAX_ISOLATED_FAILING_FILES})`,
+      classification: "BASELINE_EXONERATED",
+      reason: preExistingFailures.length > 0 ? "pre-existing-only" : "flaky-only",
+      infrastructure: false,
       failedCommands,
-      failures: allFailures,
-      fileCount,
-      checkCount,
+      failures: [],
+      preExistingFailures,
+      ...(flakyFiles.length ? { flakyFiles } : {}),
+      fileCount: 0,
+      checkCount: 0,
+      preExistingFileCount,
+      preExistingCheckCount: flakyFiles.length > 0
+        ? preExistingCheckCount
+        : Math.max(preExistingCheckCount, checkCount),
       truncated: false,
     };
   }
-  if (checkCount > MAX_ISOLATED_FAILING_CHECKS) {
+
+  if (effectiveFileCount > MAX_ISOLATED_FAILING_FILES) {
     return {
       classification: "BLOCKING",
-      reason: `too-many-checks (${checkCount}>${MAX_ISOLATED_FAILING_CHECKS})`,
+      reason: `too-many-files (${effectiveFileCount}>${MAX_ISOLATED_FAILING_FILES})`,
       failedCommands,
-      failures: allFailures,
-      fileCount,
-      checkCount,
+      failures: effectiveFailures,
+      preExistingFailures,
+      fileCount: effectiveFileCount,
+      checkCount: effectiveCheckCount,
+      preExistingFileCount,
+      preExistingCheckCount,
+      truncated: false,
+    };
+  }
+  if (effectiveCheckCount > MAX_ISOLATED_FAILING_CHECKS) {
+    return {
+      classification: "BLOCKING",
+      reason: `too-many-checks (${effectiveCheckCount}>${MAX_ISOLATED_FAILING_CHECKS})`,
+      failedCommands,
+      failures: effectiveFailures,
+      preExistingFailures,
+      fileCount: effectiveFileCount,
+      checkCount: effectiveCheckCount,
+      preExistingFileCount,
+      preExistingCheckCount,
       truncated: false,
     };
   }
@@ -319,9 +625,12 @@ export function classifyRedGate({ gate, logText = null, readLog = defaultReadLog
     classification: "ISOLATED",
     reason: null,
     failedCommands,
-    failures: allFailures,
-    fileCount,
-    checkCount,
+    failures: effectiveFailures,
+    preExistingFailures,
+    fileCount: effectiveFileCount,
+    checkCount: effectiveCheckCount,
+    preExistingFileCount,
+    preExistingCheckCount,
     truncated: false,
   };
 }
@@ -345,7 +654,7 @@ function firstErrorSnippet(result, gate, readLog) {
   const raw = collectResultLogText(result, gate, readLog).replace(/\x1b\[[0-9;]*m/g, "");
   const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (!lines.length) return "";
-  const errorLines = lines.filter((l) => /\berror\b|\bTS\d+\b|^FAIL\b|\bfailed\b|exception/i.test(l));
+  const errorLines = lines.filter((l) => !/^[✓✔]\s/.test(l) && /\berror\b|\bTS\d+\b|^FAIL\b|\bfailed\b|exception/i.test(l));
   const selected = (errorLines.length ? errorLines : lines).slice(0, 3);
   return selected.join(" | ").slice(0, 300);
 }
@@ -356,6 +665,7 @@ export function buildRedGateFindings({ gate, classification = null, phaseTasks =
   const results = normalizeGateResults(gate);
   const failedResults = results.filter((r) => r && r.ok === false);
   const cls = classification || classifyRedGate({ gate, readLog });
+  if (cls.classification === "GREEN" || cls.classification === "BASELINE_EXONERATED") return [];
   const out = [];
 
   // 1. Add parsed test-file failures mapped to tasks where possible.
@@ -364,8 +674,10 @@ export function buildRedGateFindings({ gate, classification = null, phaseTasks =
     const cmdNote = testCmd ? ` (${String(testCmd).slice(0, 120)})` : "";
     for (const f of cls.failures.slice(0, MAX_ISOLATED_FAILING_FILES)) {
       const ref = taskRefForFile(f.file, phaseTasks);
-      const check = f.firstCheck ? ` — ${f.firstCheck}` : "";
-      out.push(`${ref}Phase gate FAIL${cmdNote}: ${f.file}${check}`);
+      const resolvedTitle = f.title || (Array.isArray(f.testTitles) && f.testTitles.length === 1 ? f.testTitles[0] : "");
+      const titleSuffix = resolvedTitle ? ` > ${resolvedTitle}` : "";
+      const check = f.firstCheck && f.firstCheck !== resolvedTitle ? ` — ${f.firstCheck}` : "";
+      out.push(`${ref}Phase gate FAIL${cmdNote}: ${f.file}${titleSuffix}${check}`);
     }
     if (cls.failures.length > MAX_ISOLATED_FAILING_FILES) {
       out.push(`Phase gate FAIL${cmdNote}: ${cls.failures.length} failing files total (showing first ${MAX_ISOLATED_FAILING_FILES}; reason: ${cls.reason || "over-limit"}).`);
@@ -376,7 +688,10 @@ export function buildRedGateFindings({ gate, classification = null, phaseTasks =
   // or for test commands whose output was unparseable/truncated.
   for (const r of failedResults) {
     const kind = classifyGateCommandKind(r.command);
-    const alreadyCovered = kind === "test" && Array.isArray(cls.failures) && cls.failures.length > 0;
+    const alreadyCovered = kind === "test" && (
+      (Array.isArray(cls.failures) && cls.failures.length > 0) ||
+      (Array.isArray(cls.preExistingFailures) && cls.preExistingFailures.length > 0)
+    );
     if (alreadyCovered) continue;
     const snippet = firstErrorSnippet(r, gate, readLog);
     const reasonSuffix = cls.reason ? ` [${cls.reason}]` : "";
@@ -413,9 +728,79 @@ export function mergeIsolatedGateFindings(verifierFindings, gateFindings) {
 
 // Format the single WATCH-REPORT / REPORT.md summary line for a classified red gate.
 export function formatRedGateReportLine({ classification, reason = null, commands = [], results = [] } = {}) {
-  const header = classification === "ISOLATED"
-    ? "GATE FAIL — verification continued (isolated)"
-    : `GATE FAIL — verification skipped (blocking: ${reason || "unknown"})`;
+  const header = classification === "BASELINE_EXONERATED"
+    ? "GATE FAIL — verification continued (baseline-exonerated: pre-existing failures only)"
+    : classification === "ISOLATED"
+      ? "GATE FAIL — verification continued (isolated)"
+      : `GATE FAIL — verification skipped (blocking: ${reason || "unknown"})`;
   const cmdLines = gateCommandLines(commands, results);
   return cmdLines.length ? `${header} · ${cmdLines.join(" · ")}` : header;
+}
+
+// ── Backlog #3: unlinked gate-failure helpers ─────────────────────────────────
+function pathMatchesAny(file, candidates) {
+  const norm = normalizePath(file);
+  if (!norm || !candidates.length) return false;
+  const base = basenameOf(norm);
+  return candidates.some((c) => c === norm || basenameOf(c) === base || c.endsWith(`/${norm}`) || norm.endsWith(`/${c}`));
+}
+
+// Returns true when NONE of the gate failures / findings are linked to any phase task.
+// When false (at least one finding is linked to a task), keep per-task re-runs.
+export function isUnlinkedGateFailure({ redGate = null, findingRecord = null, phaseTasks = [], factsByTask = null } = {}) {
+  if (findingRecord && Array.isArray(findingRecord.entries)) {
+    const anyMappedToTask = findingRecord.entries.some((entry) =>
+      ["declared", "file"].includes(entry?.source) && Array.isArray(entry.taskIds) && entry.taskIds.length > 0);
+    if (anyMappedToTask) return false;
+  }
+  const gateFindings = Array.isArray(redGate?.gateFindings) ? redGate.gateFindings : [];
+  if (gateFindings.some((f) => /^T\d+(?:\.\d+)*(?:[a-z]\d*)?:\s/.test(String(f || "").trim()))) {
+    return false;
+  }
+  const failures = Array.isArray(redGate?.failures) ? redGate.failures : [];
+  if (failures.length) {
+    const linkedFiles = taskLinkedTestFiles(Array.isArray(phaseTasks) ? phaseTasks : []).map(normalizePath).filter(Boolean);
+    const taskTouchedFiles = [];
+    if (factsByTask && typeof factsByTask === "object") {
+      for (const facts of Object.values(factsByTask)) {
+        if (Array.isArray(facts?.files)) {
+          for (const f of facts.files) {
+            const norm = normalizePath(f);
+            if (norm) taskTouchedFiles.push(norm);
+          }
+        }
+      }
+    }
+    const knownTaskFiles = [...new Set([...linkedFiles, ...taskTouchedFiles])];
+    if (knownTaskFiles.length && failures.some((f) => pathMatchesAny(f?.file, knownTaskFiles))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Deterministic signature of a red gate's NEW failures (file+title / non-test
+// command) so we can detect when the exact same failures return after a fix run.
+export function gateFailureSignature({ redGate = null, gate = null } = {}) {
+  const allCommands = (Array.isArray(redGate?.failedCommands) && redGate.failedCommands.length
+    ? redGate.failedCommands
+    : (gate?.command ? [gate.command] : []))
+    .map((c) => String(c || "").trim())
+    .filter(Boolean);
+  const nonTestCommands = [...new Set(allCommands.filter((c) => classifyGateCommandKind(c) !== "test"))].sort();
+  const failures = Array.isArray(redGate?.failures) && redGate.failures.length
+    ? [...new Set(redGate.failures.flatMap((f) => {
+        const file = normalizePath(f?.file);
+        const titles = Array.isArray(f?.titles) && f.titles.length
+          ? f.titles.map((t) => String(t || "").trim()).filter(Boolean)
+          : (Array.isArray(f?.testTitles) && f.testTitles.length
+            ? f.testTitles.map((t) => String(t || "").trim()).filter(Boolean)
+            : (f?.title ? [String(f.title).trim()] : [String(f?.firstCheck || "").trim()]));
+        return titles.map((t) => `${file}|${t}`);
+      }))].sort()
+    : [];
+  const fallbackCommands = failures.length === 0 && nonTestCommands.length === 0
+    ? [...new Set(allCommands)].sort()
+    : [];
+  return JSON.stringify({ nonTestCommands, failures, fallbackCommands });
 }

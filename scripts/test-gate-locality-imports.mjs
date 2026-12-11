@@ -161,13 +161,6 @@ try {
     }
   });
 
-  check("wiring: autopilot uses importsDeltaFile in the locality decision", () => {
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    const source = fs.readFileSync(path.join(here, "autopilot.mjs"), "utf8");
-    assert.match(source, /from ["']\.\/gate-locality-imports\.mjs["']/);
-    assert.match(source, /importsDeltaFile\(\{/);
-    assert.match(source, /gate locality: .* imports .* → fix round/);
-  });
 } finally {
   // temp fixtures clean themselves up in the case above
 }

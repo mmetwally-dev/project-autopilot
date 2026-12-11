@@ -196,8 +196,8 @@ check("1.2: hand-off pointer defined once, note text not duplicated in the block
   check("fix: pointer present when a note exists",
     fixPassHandoffPointer?.("Next: edit a.mjs") === `${POINTER_TEXT}\n`);
   check("fix: both fix-pass sites gate the pointer on the task's own note",
-    (autopilotSource.match(/fixPassHandoffPointer\(readHandoffNote\(mission,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\)\)\)/g) || []).length === 1
-    && (autopilotSource.match(/fixPassHandoffPointer\(readHandoffNote\(missionIdentity,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\)\)\)/g) || []).length === 1);
+    (autopilotSource.match(/fixPassHandoffPointer\(readHandoffNote\(mission,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\),taskIndex\)\)/g) || []).length === 1
+    && (autopilotSource.match(/fixPassHandoffPointer\(readHandoffNote\(missionIdentity,taskDisplayRef\(phaseTasks\[taskIndex\],taskIndex\),taskIndex\)\)/g) || []).length === 1);
 }
 check("1.2: no process exit hooks added",
   !autopilotSource.includes('process.on("exit")') && !autopilotSource.includes("process.on('exit')"));

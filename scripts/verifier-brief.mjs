@@ -24,6 +24,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { NETWORK_GATED_TEST_LINE } from "./task-requirements.mjs";
 import { BROWSER_WRAPPER_COMMAND } from "./verifier-browser.mjs";
+import { formatKnownFailuresForReviewBrief } from "./mission-known-failures.mjs";
 
 function playwrightGuidanceLines(playwrightRuntime) {
   const mod = playwrightRuntime?.module;
@@ -48,7 +49,7 @@ function playwrightGuidanceLines(playwrightRuntime) {
   ];
 }
 
-export function verifierTask(task, cwd = null, scratchDir = null, config = null, playwrightRuntime = null, appServerUp = false) {
+export function verifierTask(task, cwd = null, scratchDir = null, config = null, playwrightRuntime = null, appServerUp = false, knownFailures = null) {
   const gateCommands = Array.isArray(config?.gates?.commands) ? config.gates.commands.filter(Boolean) : [];
   const pwReady = playwrightRuntime?.module?.status === "discovered" && playwrightRuntime?.browser?.status === "discovered";
   // Backlog #5 correction: ap-browser-check joins the app server's network
@@ -59,6 +60,7 @@ export function verifierTask(task, cwd = null, scratchDir = null, config = null,
   const approvedCommands = browserCommandApproved
     ? [...gateCommands, `${BROWSER_WRAPPER_COMMAND} <script.mjs>`]
     : gateCommands;
+  const knownFailuresSection = knownFailures ? formatKnownFailuresForReviewBrief(knownFailures) : "";
   const lines = [
     "You are the verification/QA role.",
     "Verify independently. Do not modify repository files and never commit or push.",
@@ -75,6 +77,7 @@ export function verifierTask(task, cwd = null, scratchDir = null, config = null,
     "Return exactly one AUTOPILOT_REVIEW JSON sentinel with decision PASS or FAIL and concise findings.",
     "If a git diff shows whole-file churn, re-run it EOL-normalized (git diff --ignore-cr-at-eol or git -c core.autocrlf=input diff) and trust the normalized stat.",
     NETWORK_GATED_TEST_LINE,
+    ...(knownFailuresSection ? ["", knownFailuresSection] : []),
     "",
     "TASK/VERIFICATION TARGET:",
     task

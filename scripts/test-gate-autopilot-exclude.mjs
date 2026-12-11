@@ -177,7 +177,7 @@ check(
 check(
   "autopilot.mjs passes withAutopilotExclude(command) at gates loop (runGuardedCommand)",
   autopilotSrc.includes('const commandLabel=opts.commandLabel||"gates.commands";') &&
-    autopilotSrc.includes("runGuardedCommand(repo,withAutopilotExclude(command),env,shellGuard,{label:commandLabel,")
+    /const cmdRunOpts=\{label:commandLabel,[^\n]*\};[\s\S]{0,200}runGuardedCommand\(repo,withAutopilotExclude\(command\),env,shellGuard,cmdRunOpts\)/.test(autopilotSrc)
 );
 check(
   "autopilot.mjs passes withAutopilotExclude(command) at runGatesInCwd (runCommandInCwd)",

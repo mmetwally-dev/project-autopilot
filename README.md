@@ -192,6 +192,47 @@ A **mission** is one request carried from plan to finished code. Each mission
 has its own folder, `.autopilot/missions/<NNN>-<slug>/`, which keeps the plan,
 the task list, the logs and the report after the mission ends.
 
+### 0. Baseline check (before the mission starts)
+
+Before planning (or, after `ap plan`, before the first implementation run),
+Autopilot runs your checks once on the untouched project: `tests.gate_commands`,
+`tests.final_gate_commands`, your `tests.baseline_extra_commands`, and
+`tsc --noEmit -p <file>` for every `tsconfig*.json` the gate's type-check does
+not already cover (found automatically each time; settings-only configs and
+`node_modules`, `.next`, `dist`, `build`, `coverage` and fixture folders are
+skipped; exclude one with `tests.baseline_skip`). It uses the gate's runner, so a
+flaky test that passes on its re-run is green, and a crash (out of memory), a
+timeout or a missing command is reported as an environment problem, not as
+failing code. An interrupted check continues where it stopped while nothing has
+changed.
+
+- **Green** → planning starts.
+- **Red** → the mission stops before planning (`ESCALATED`, step `baseline_red`):
+
+  ```text
+  BASELINE CHECK: 2 checks already fail before the mission starts (list below).
+  Choose one:
+    1) Fix them first, then run: ap run   (Recommended)
+    2) Continue with the old failures: ap run --accept-baseline
+  Ready-to-paste fix prompt: .autopilot/missions/<mission>/BASELINE-FIX.md
+  ```
+
+  `BASELINE-FIX.md` lists each failing command with its errors (secrets
+  redacted, capped at 200 lines) and the rules for fixing them; paste it into any
+  model. Autopilot does not fix old failures itself. After your fix, `ap run`
+  runs the whole check again (a fix can break a check that passed).
+- **`ap run --accept-baseline`** continues with the old failures. It accepts only
+  a fresh result for the current code and never an environment problem. Old
+  failing tests join the mission's known-failures list; type-check, lint and
+  build errors are saved one by one (file + error code + message), so a new
+  error later — even in the same file — still blocks, and output that cannot be
+  parsed is never accepted. The mission then ends as
+  `COMPLETED WITH ACCEPTED BASELINE FAILURES`, with the list (and what got
+  fixed along the way) in the report.
+
+Missions started before this check existed skip it, and it never runs once
+implementation has started. Turn it off with `tests.baseline_check: false`.
+
 ### 1. Planning and plan review
 
 The spec stage is opt-in (`workflow.standalone_spec: true`); without it standalone writes `PLAN.md` + `TASKS.md` only. With the spec stage on, the planner first reads the related code and writes `SPEC.md` (user stories,
@@ -293,6 +334,26 @@ For each phase:
    type-check, lint, build, or widespread/unparseable failures) skip the
    verifier and go straight back to the implementer; **isolated** test failures
    get one full verifier review.
+   **Known old failures.** The first red gate of a mission records the tests that
+   already failed before the mission (one list per mission). Later gates compare
+   against it: a test on the list is not blamed on the phase unless its error
+   changed, and test files the mission itself changed are never "old". Reviewer
+   and verifier briefs list these tests, and findings about them are dropped.
+   **After a red gate,** failures not linked to a task get one normal implementer
+   run; before the next full gate, a quick re-check runs only the checks that
+   failed. An interrupted gate on a vitest project resumes with the failed and
+   unfinished test files only.
+   **Related retry gates (opt-in).** With `tests.retry_gate: "related"`, the first
+   gate of each phase stays full; later attempts (after a red gate or a review
+   or verifier denial) run every non-test gate command plus only the tests
+   related to the code changed since the last full gate and the tests still
+   failing from it (never known old failures). A deleted or renamed file, any
+   non-code change, a shared config/setup/fixture file
+   (`tests.retry_full_gate_paths`), more than `tests.retry_max_files` files, a new
+   commit, or an empty selection runs the full gate instead. A verifier approval
+   on a related gate is provisional: one full confirmation gate runs before any
+   task is ticked; if it fails, its failures go back to the implementer and code
+   review and verification run again. Default `"full"` keeps every retry gate full.
    If your tests need a running app, set `tests.app_server` (`ap setup` / `ap config`
    suggest a start command from your `package.json` `dev` / `start` script): the gate
    starts it on a free port, waits until it answers, opens `warmup_urls` and
@@ -363,7 +424,8 @@ review, instead of failing; only items it really found wrong go to the fix
 rounds, and each fix-round session has the same limits as a phase task. If you
 resume a mission whose phases have all passed, it goes straight back to the
 final review. When it approves, the mission is **COMPLETED** and prints
-`ALL WORK COMPLETE — HUMAN COMMIT REQUIRED`.
+`ALL WORK COMPLETE — HUMAN COMMIT REQUIRED` (`COMPLETED WITH ACCEPTED BASELINE
+FAILURES` when it was started with `ap run --accept-baseline`).
 
 ### When a mission stops: escalation
 
@@ -500,6 +562,7 @@ Every command takes `--repo <path>`; the default is the current folder.
 | `ap run ["<request>"]` | Run a mission from start to finish; with no request, resume the open one |
 | `ap run --stage <planning\|implement\|review\|verify>` | Run one stage only, then stop |
 | `ap run --detach ["<request>"]` | Run in the background (Linux/WSL2) |
+| `ap run --accept-baseline` | After a red baseline check: continue with the old failures recorded as known (see [Baseline check](#0-baseline-check-before-the-mission-starts)) |
 | `ap stop [--yes] [--dry-run]` | Stop the running mission but keep it; `ap run` continues it |
 | `ap cancel ["<reason>"] [--yes] [--dry-run]` | End the mission for good (stops a live run first) |
 | `ap reset [--scope <key>]` | Give spent retry counters a fresh start |
@@ -740,9 +803,18 @@ Budgets: implementation=0/4 (2 in earlier phases)  verification=0/4  adapter=0/3
 Total:   9.27M · elapsed 04:57:30 wall (planning 1.32M · phase 1 2.17M · …)
 ```
 
-**Status** is one of `RUNNING`, `STOPPED`, `ESCALATED`, `COMPLETED`, `CANCELLED`.
-Then one section per stage (planning, each phase with its attempts, final
-review), and one row per agent run:
+**Status** is one of `RUNNING`, `STOPPED`, `ESCALATED`, `COMPLETED`,
+`COMPLETED WITH ACCEPTED BASELINE FAILURES`, `CANCELLED`.
+Then one section per stage (the baseline check, planning, each phase with its
+attempts, final review), and one row per agent run. The
+`=== BASELINE CHECK STAGE ===` shows one live row per command (kind
+`gate`/`final`/`extra`/`auto`, status, duration, test or error counts), then
+`✓ PASSED`, `✗ FAILED` with the failing list and the two choices, or
+`– SKIPPED` with the reason. The **Retries** line counts the current phase's
+implementation and verification attempts (SpecKit phases included), and
+`(reset by operator)` appears only for a reset made during the current phase.
+Gate rows say `RELATED GATE (N files) — full confirmation pending`, then
+`FULL CONFIRMATION PASS` / `FAIL`, when related retry gates are on.
 
 ```text
 ROLE                       MODEL                     TASK         STATUS     DURATION  PRICE   CONTEXT  TURNS  NOTE
@@ -974,6 +1046,8 @@ Most-changed settings:
 | `roles.<role>.cli` / `.model` / `.reasoning` | Which agent and model does each job |
 | `tests.gate_commands` | The test commands the gate runs, e.g. `["npm test"]` |
 | `tests.app_server` | An app/dev server the gate starts before the tests and stops afterwards (`start_command`, `ready_url`, `warmup_urls`, `env_file`, `allow_hosts`, ...); off by default |
+| `tests.baseline_check`, `tests.baseline_extra_commands`, `tests.baseline_skip` | The check before a mission starts: on/off (on by default), extra project checks, tsconfigs to leave out |
+| `tests.retry_gate` | `"related"` makes retry gates run only related tests, with a full confirmation before a phase closes (default `"full"`) |
 | `workflow.plan_review`, `workflow.code_review_per_phase`, `workflow.final_review` | Turn a review stage off (all on by default) |
 | `retries.*` | More or fewer attempts before a mission escalates |
 | `time_limits.role_timeout_minutes` | Longer sessions for a slow test suite |

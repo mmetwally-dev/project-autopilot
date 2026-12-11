@@ -33,17 +33,15 @@ try {
   fs.rmSync(directory, {recursive: true, force: true});
 }
 
-// Real adapters.json codex entry must declare no resume_session at all.
-// Confirmed live against codex-cli 0.150.1: `codex exec resume` cannot
-// accept the base write/read_only args (rejects --sandbox outright) and,
-// separately, a session started with the mandatory --ephemeral flag has
-// nothing on disk to resume from ("no rollout found for thread id ...").
-// If this ever fires, someone re-added resume_session without re-proving
-// exact resume actually works under --ephemeral — see
-// test-exact-resume-adapters.mjs for the full behavioral proof.
+// Real adapters.json codex entry declares `exec resume` for wrap-up session
+// resume (since --ephemeral was removed and rollouts persist on disk).
 const skillRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const realAgents = JSON.parse(fs.readFileSync(path.join(skillRoot, "adapters", "agents.json"), "utf8")).adapters;
-assert.equal(realAgents.codex.resume_session, undefined, "codex must not declare resume_session (exact resume is unreachable under mandatory --ephemeral)");
-assert.equal((await discoverCapabilities(realAgents.codex)).resume, false, "codex capability discovery must report resume:false");
+assert.deepEqual(realAgents.codex.resume_session, ["exec", "resume"], "codex must declare resume_session: ['exec', 'resume']");
+const fakeCodexMeta = { ...realAgents.codex, binary: process.execPath, help_args: [script, "--help"], probe: ["--help"] };
+fs.mkdirSync(directory, { recursive: true });
+writeHelp("Commands: exec resume");
+assert.equal((await discoverCapabilities(fakeCodexMeta)).resume, true, "codex capability discovery must report resume:true when help lists exec and resume");
+fs.rmSync(directory, { recursive: true, force: true });
 
 console.log("Resume capability regression PASS");

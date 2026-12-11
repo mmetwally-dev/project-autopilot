@@ -20,6 +20,7 @@
 //        s.verifierHistory[key]         = [{round, findings, previous}].
 import { normalizeFindings, normalizeFindingsWithSource } from "./review-feedback.mjs";
 import { normalizePreviousStatuses } from "./code-review-rounds.mjs";
+import { loadMissionKnownFailures, filterReviewRoundsByKnownFailures } from "./mission-known-failures.mjs";
 
 export const ESCALATION_ROLES = Object.freeze(["planner", "implementer"]);
 // Reviewer role -> the fixing role it judges.
@@ -51,6 +52,22 @@ export function docFrsOfTasks(tasks) {
 }
 
 function isRecord(v) { return Boolean(v) && typeof v === "object" && !Array.isArray(v); }
+
+const ESCALATION_MODEL_KEYS = new Set(["cli", "adapter", "model", "reasoning", "variant"]);
+
+/**
+ * True when an escalation_model entry is a plain object with only known keys
+ * and all of cli/adapter/model/reasoning/variant missing or "".
+ * Returns false for null, non-objects, unknown keys, or any non-empty value.
+ */
+export function isEmptyEscalationModel(em) {
+  if (!isRecord(em)) return false;
+  for (const [k, v] of Object.entries(em)) {
+    if (!ESCALATION_MODEL_KEYS.has(k)) return false;
+    if (v !== undefined && v !== null && v !== "") return false;
+  }
+  return true;
+}
 
 export function normalizeEscalationModel(raw) {
   if (!isRecord(raw) || typeof raw.adapter !== "string" || !raw.adapter || typeof raw.model !== "string" || !raw.model) return null;
@@ -84,7 +101,11 @@ export function clearVerifierHistory(state, key) {
 // later rounds verify earlier findings.
 export function verifierRoundLines(state, key, opts = {}) {
   const docFrs = opts.docFrs || [];
-  const rounds = vslot(state, key).filter(r => Array.isArray(r?.findings) && r.findings.length);
+  const knownEntries = loadMissionKnownFailures(state)?.entries || [];
+  const rawRounds = vslot(state, key).filter(r => Array.isArray(r?.findings) && r.findings.length);
+  const rounds = knownEntries.length
+    ? filterReviewRoundsByKnownFailures(rawRounds, knownEntries).rounds
+    : rawRounds;
   if (!rounds.length) return docFrs.length ? [VERIFIER_EXHAUSTIVE_LINE, VERIFIER_DOC_FR_LINE(docFrs)] : [VERIFIER_EXHAUSTIVE_LINE];
   const body = rounds.map(r => `Round ${r.round}:\n${r.findings.map((f, i) => `${i + 1}. ${f}`).join("\n")}`).join("\n\n").slice(-8000);
   return [VERIFIER_VERIFY_LINE, ...(docFrs.length ? [VERIFIER_DOC_LATER_LINE] : []), `Earlier verifier findings (verify each):\n${body}`];
@@ -97,16 +118,21 @@ export function verifierRoundLines(state, key, opts = {}) {
 function findingLocation(raw, text) {
   const obj = raw && typeof raw === "object" ? raw : {};
   const source = String(obj.location ?? obj.file ?? obj.path ?? text);
-  const match = source.match(/(?:^|[\s`(])((?:[\w.@-]+\/)*[\w.@-]+\.[\w-]+)(?::(?:L)?(\d+)(?:\s*(?:-|–|:|\.\.)\s*(?:L)?(\d+))?)?/i);
+  const match = source.match(/(?:(?:^|[\s`])\((?=[^()\s/]+(?:\/|\.[\w-]+(?=[:\s`]|$)))|^|[\s`(])((?:[\w.@+~\[\]()-]+\/)*[\w.@+~\[\]()-]+\.[\w-]+)(?::(?:L)?(\d+)(?:\s*(?:-|–|:|\.\.)\s*(?:L)?(\d+))?)?/i);
   const explicit = [obj.task, obj.taskId, ...(Array.isArray(obj.tasks) ? obj.tasks : []), ...(Array.isArray(obj.taskIds) ? obj.taskIds : [])];
   const tasks = explicit.filter(v => typeof v === "string" && v.trim()).map(v => v.trim().toLowerCase());
-  for (const m of String(text).matchAll(/\b(?:task[\s:#-]*)?(T\d+(?:[.-]\d+)*)\b/gi)) tasks.push(m[1].toLowerCase());
+  for (const m of String(text).matchAll(/\b(?:task[\s:#-]*)?(T\d+(?:[.-]\d+)*(?:[a-z]\d*)?)\b/gi)) tasks.push(m[1].toLowerCase());
   return {file: match?.[1] || null, start: match?.[2] ? Number(match[2]) : null, end: match?.[2] ? Number(match[3] || match[2]) : null, tasks: [...new Set(tasks)].slice(0, 40)};
 }
 
 function sameLocation(a, b) {
-  if (!a.file && !b.file) return Boolean(a.tasks?.some(t => b.tasks?.includes(t)));
-  if (!a.file || a.file !== b.file || !a.start || !b.start) return false;
+  if (!a.file && !b.file) {
+    const pathLike = /[^\s`]+\/[^\s`]+\.[\w-]+/;
+    return !pathLike.test(a.text || "") && !pathLike.test(b.text || "")
+      && Boolean(a.tasks?.some(t => b.tasks?.includes(t)));
+  }
+  if (!a.file || a.file !== b.file) return false;
+  if (!a.start || !b.start) return false;
   return a.start <= b.end + 10 && b.start <= a.end + 10;
 }
 

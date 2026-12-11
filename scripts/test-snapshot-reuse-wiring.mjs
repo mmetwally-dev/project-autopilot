@@ -245,9 +245,11 @@ if (process.exitCode) {
       const clearIdx = mainGatesWindow.indexOf("clearSnapshotReuseCache(");
       const callIdx = mainGatesWindow.indexOf("gateCommandsRun(");
       const loopBody = functionBody(autopilotSource, "export async function gateCommandsRun(");
-      const loopInGates = mainGatesWindow.indexOf("for(const command of commands)");
+      const loopRe = /for\s*\(\s*(?:const\s+command\s+of\s+commands|[^;)]*;\s*[^;)]*commands\.length\s*;)/;
+      const loopInGatesMatch = loopRe.exec(mainGatesWindow);
+      const loopInGates = loopInGatesMatch ? loopInGatesMatch.index : -1;
       return clearIdx !== -1 && callIdx !== -1 && clearIdx < callIdx &&
-        loopBody.includes("for(const command of commands)") &&
+        loopRe.test(loopBody) &&
         (loopInGates === -1 || clearIdx < loopInGates);
     })()
   );

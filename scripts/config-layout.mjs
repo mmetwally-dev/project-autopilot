@@ -43,6 +43,7 @@ import {
 } from "./per-task-budget.mjs";
 import {FALLBACK_RETRY_PRIMARY_MINUTES} from "./role-fallback.mjs";
 import {MAX_FINDINGS_PER_FIX_RUN_DEFAULT} from "./finding-batches.mjs";
+import {isEmptyEscalationModel} from "./escalation-model.mjs";
 
 export const CONFIG_SCHEMA_VERSION = "4.0";
 
@@ -70,6 +71,33 @@ function defaultRole(resumeSession = true) {
     fallbacks: [],
   };
 }
+
+export const DEFAULT_RETRY_FULL_GATE_PATHS = [
+  "package.json",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "**/package.json",
+  "**/tsconfig*.json",
+  "**/vitest.config.*",
+  "**/vite.config.*",
+  "**/jest.config.*",
+  "**/eslint.config.*",
+  "**/.eslintrc*",
+  "**/next.config.*",
+  "**/messages/**",
+  "**/i18n/**",
+  "**/locales/**",
+  "**/migrations/**",
+  "**/__mocks__/**",
+  "**/fixtures/**",
+  "**/test-setup*",
+  "**/setupTests*",
+  "**/test/setup*",
+  "**/tests/setup*",
+];
 
 export const DEFAULTS = {
   project: {
@@ -171,6 +199,13 @@ export const DEFAULTS = {
   tests: {
     gate_commands: [],
     final_gate_commands: [],
+    baseline_check: true,
+    baseline_extra_commands: [],
+    baseline_skip: [],
+    retry_gate: "full",
+    retry_test_command: null,
+    retry_max_files: 40,
+    retry_full_gate_paths: [...DEFAULT_RETRY_FULL_GATE_PATHS],
     timeout_rerun_command: null,
     docs_only_skip: true,
     precheck_commands: [],
@@ -349,14 +384,16 @@ function runtimeRole(layoutRole = {}, role = "") {
   }
   if (has(layoutRole, "escalation_model")) {
     const em = layoutRole.escalation_model;
-    out.escalation_model = em == null
-      ? em
-      : {
-          adapter: em.cli || em.adapter || "",
-          model: em.model ?? "",
-          ...(em.reasoning !== undefined && em.reasoning !== "" ? {reasoning: em.reasoning} : {}),
-          ...(em.variant !== undefined && em.variant !== "" ? {variant: em.variant} : {}),
-        };
+    if (em == null) {
+      out.escalation_model = em;
+    } else if (!isEmptyEscalationModel(em)) {
+      out.escalation_model = {
+        adapter: em.cli || em.adapter || "",
+        model: em.model ?? "",
+        ...(em.reasoning !== undefined && em.reasoning !== "" ? {reasoning: em.reasoning} : {}),
+        ...(em.variant !== undefined && em.variant !== "" ? {variant: em.variant} : {}),
+      };
+    }
   }
   return out;
 }
@@ -375,9 +412,12 @@ function layoutRole(runtimeRoleEntry = {}, role = "") {
       : runtimeRoleEntry.fallbacks;
   }
   if (has(runtimeRoleEntry, "escalation_model")) {
-    out.escalation_model = runtimeRoleEntry.escalation_model == null
-      ? runtimeRoleEntry.escalation_model
-      : layoutFallbackEntry(runtimeRoleEntry.escalation_model);
+    const em = runtimeRoleEntry.escalation_model;
+    if (em == null) {
+      out.escalation_model = em;
+    } else if (!isEmptyEscalationModel(em)) {
+      out.escalation_model = layoutFallbackEntry(em);
+    }
   }
   return out;
 }
@@ -419,6 +459,13 @@ const FAILURE_BUDGET_MAP = [
 const GATES_MAP = [
   ["gate_commands", "commands"],
   ["final_gate_commands", "final_commands"],
+  ["baseline_check", "baseline_check"],
+  ["baseline_extra_commands", "baseline_extra_commands"],
+  ["baseline_skip", "baseline_skip"],
+  ["retry_gate", "retry_gate"],
+  ["retry_test_command", "retry_test_command"],
+  ["retry_max_files", "retry_max_files"],
+  ["retry_full_gate_paths", "retry_full_gate_paths"],
   ["timeout_rerun_command", "timeout_rerun_command"],
   ["docs_only_skip", "docs_only_skip"],
   ["precheck_commands", "precheck_commands"],

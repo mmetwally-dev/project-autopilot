@@ -1373,6 +1373,38 @@
       "default": {
         "gate_commands": [],
         "final_gate_commands": [],
+        "baseline_check": true,
+        "baseline_extra_commands": [],
+        "baseline_skip": [],
+        "retry_gate": "full",
+        "retry_test_command": null,
+        "retry_max_files": 40,
+        "retry_full_gate_paths": [
+          "package.json",
+          "package-lock.json",
+          "pnpm-lock.yaml",
+          "yarn.lock",
+          "bun.lock",
+          "bun.lockb",
+          "**/package.json",
+          "**/tsconfig*.json",
+          "**/vitest.config.*",
+          "**/vite.config.*",
+          "**/jest.config.*",
+          "**/eslint.config.*",
+          "**/.eslintrc*",
+          "**/next.config.*",
+          "**/messages/**",
+          "**/i18n/**",
+          "**/locales/**",
+          "**/migrations/**",
+          "**/__mocks__/**",
+          "**/fixtures/**",
+          "**/test-setup*",
+          "**/setupTests*",
+          "**/test/setup*",
+          "**/tests/setup*"
+        ],
         "timeout_rerun_command": null,
         "docs_only_skip": true,
         "precheck_commands": [],
@@ -1412,6 +1444,83 @@
           "type": "array",
           "description": "Commands run once after the last phase and before the final review as the final gate; a failing command returns to the implementer, and an empty list runs no final gate.",
           "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "baseline_check": {
+          "type": "boolean",
+          "description": "Run the mission-start baseline check before planning or implementation (true); false skips it.",
+          "default": true
+        },
+        "baseline_extra_commands": {
+          "type": "array",
+          "description": "Extra project-wide checks run during the mission-start baseline check in addition to gate_commands and final_gate_commands (any language).",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "baseline_skip": {
+          "type": "array",
+          "description": "Repository-relative tsconfig paths or globs excluded from auto-detected baseline type-check commands.",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "retry_gate": {
+          "type": "string",
+          "description": "Gate scope on phase retry attempts after a full-gate anchor: \"full\" (default, always runs the full gate) or \"related\" (opt-in, runs non-test checks plus tests related to changed code files and unresolved failures).",
+          "default": "full",
+          "enum": [
+            "full",
+            "related"
+          ]
+        },
+        "retry_test_command": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional command template containing {files} used for related retry gates; null derives `vitest related --run` from a direct vitest gate command (keeping `--exclude` flags).",
+          "default": null
+        },
+        "retry_max_files": {
+          "type": "number",
+          "description": "Maximum number of changed/unresolved files allowed before a related retry gate falls back to a full gate.",
+          "default": 40,
+          "minimum": 1
+        },
+        "retry_full_gate_paths": {
+          "type": "array",
+          "description": "Repository-relative paths or globs (shared config, setup, mocks, fixtures, i18n, migrations) that force a full gate even when tests.retry_gate is \"related\".",
+          "default": [
+            "package.json",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "bun.lock",
+            "bun.lockb",
+            "**/package.json",
+            "**/tsconfig*.json",
+            "**/vitest.config.*",
+            "**/vite.config.*",
+            "**/jest.config.*",
+            "**/eslint.config.*",
+            "**/.eslintrc*",
+            "**/next.config.*",
+            "**/messages/**",
+            "**/i18n/**",
+            "**/locales/**",
+            "**/migrations/**",
+            "**/__mocks__/**",
+            "**/fixtures/**",
+            "**/test-setup*",
+            "**/setupTests*",
+            "**/test/setup*",
+            "**/tests/setup*"
+          ],
           "items": {
             "type": "string"
           }

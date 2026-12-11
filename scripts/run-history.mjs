@@ -518,7 +518,7 @@ export function readWatchEvents(repo, mission) {
 // the last few KB, never the whole `--keep-going` suite log. `phase` null (a
 // mission-final gate) picks the newest log of any phase. Returns null when no
 // log exists so the gate CURRENT RUN keeps its event-based progress.
-export function readGateLogTail(repo, mission, phase = null, { bytes = 8192 } = {}) {
+export function newestGateLogFile(repo, mission, phase = null) {
   if (!mission) return null;
   const dir = path.join(repo, ".autopilot", "missions", String(mission), "gates");
   let names = [];
@@ -536,10 +536,13 @@ export function readGateLogTail(repo, mission, phase = null, { bytes = 8192 } = 
     })
     .filter(Boolean)
     .sort((a, b) => b.mtime - a.mtime)[0];
-  if (!newest) return null;
+  return newest?.file ?? null;
+}
+
+function readFileTail(file, bytes = 4 * 1024 * 1024) {
   let fd;
   try {
-    fd = fs.openSync(newest.file, "r");
+    fd = fs.openSync(file, "r");
     const size = fs.fstatSync(fd).size;
     const length = Math.max(0, Math.min(bytes, size));
     const buffer = Buffer.alloc(length);
@@ -550,6 +553,12 @@ export function readGateLogTail(repo, mission, phase = null, { bytes = 8192 } = 
   } finally {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
   }
+}
+
+export function readGateLogTail(repo, mission, phase = null, { bytes = 8192 } = {}) {
+  const file = newestGateLogFile(repo, mission, phase);
+  if (!file) return null;
+  return readFileTail(file, bytes);
 }
 
 export function gateLogLabel(filename) {
@@ -571,6 +580,23 @@ export function gateLogLabel(filename) {
   if (phase && attempt) return `phase ${phase} attempt ${attempt}`;
   if (phase) return `phase ${phase}`;
   return base;
+}
+
+function readGateLogSummaryTotal(file) {
+  const text = readFileTail(file, 4 * 1024 * 1024);
+  if (!text) return null;
+  const total = Number(parseVitestGateLog(text)?.summary?.files?.total);
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+function readGateResumeTotal(file) {
+  try {
+    const sidecar = JSON.parse(fs.readFileSync(`${file}.resume.json`, "utf8"));
+    const total = Number(sidecar?.total);
+    return Number.isFinite(total) && total > 0 ? total : null;
+  } catch {
+    return null;
+  }
 }
 
 // Find expected total and label from the newest finished gate log other than the
@@ -599,26 +625,19 @@ export function findPreviousGateExpected(repo, mission, openPhase = null) {
 
   const previous = files.filter((f) => f.name !== openFile);
   for (const item of previous) {
-    try {
-      const size = fs.statSync(item.file).size;
-      const readLen = Math.min(size, 4 * 1024 * 1024);
-      const buf = Buffer.alloc(readLen);
-      const fd = fs.openSync(item.file, "r");
-      try {
-        fs.readSync(fd, buf, 0, readLen, Math.max(0, size - readLen));
-      } finally {
-        fs.closeSync(fd);
-      }
-      const text = buf.toString("utf8");
-      const parsed = parseVitestGateLog(text);
-      if (parsed?.summary?.files?.total != null) {
-        return {
-          total: parsed.summary.files.total,
-          label: gateLogLabel(item.name),
-        };
-      }
-    } catch {
-      continue;
+    // Prefer .merged, then .classified, then .resume.json sidecar, then raw .log,
+    // taking the largest valid total across those sources of the same gate.
+    const candidates = [
+      readGateLogSummaryTotal(`${item.file}.merged`),
+      readGateLogSummaryTotal(`${item.file}.classified`),
+      readGateResumeTotal(item.file),
+      readGateLogSummaryTotal(item.file),
+    ].filter((n) => n !== null);
+    if (candidates.length) {
+      return {
+        total: Math.max(...candidates),
+        label: gateLogLabel(item.name),
+      };
     }
   }
   return null;
@@ -863,8 +882,10 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
     else if (e?.type === "gate_result") { openGate = false; openGatePhase = null; }
   }
   let gateLogText = gateLog;
+  let gateLogFile = null;
   if (gateLogText === undefined) {
     if (openGate) {
+      gateLogFile = newestGateLogFile(repo, mission, openGatePhase);
       gateLogText = readGateLogTail(repo, mission, openGatePhase, { bytes: 8192 });
       if (gateLogText && !/\[\d+\/\d+\]/.test(gateLogText)) {
         gateLogText = readGateLogTail(repo, mission, openGatePhase, { bytes: 4 * 1024 * 1024 });
@@ -892,6 +913,7 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
     layout: configResult?.layout ?? null,
     progress,
     gateLog: gateLogText,
+    gateLogFile,
     now: now ?? d.toISOString(),
     skill: skill ?? null,
     command: state?.command ?? null,

@@ -438,7 +438,7 @@ const autopilotSrc = fs.readFileSync(path.join("scripts", "autopilot.mjs"), "utf
   check("contract: standalone retry uses a fresh session (resume:false)",
     retryClosures.length >= 1);
   check("contract: review() helper passes resume:false",
-    /return relay\(reviewer,task\+\(feedback\?[^)]*\),c,s,\{readOnly:true,review:true,resume:false/.test(autopilotSrc));
+    /return relay\(reviewer,(?:fullTask|task\+\(feedback\?[^)]*\)),c,s,\{readOnly:true,review:true,resume:false/.test(autopilotSrc));
 
   // Escalation names the failure's class and domain.
   check("contract: escalation message carries class and domain",

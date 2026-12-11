@@ -95,7 +95,8 @@ async function runTest() {
     // Config with a failing gate command
     writeConfig(repo2, { 
       planningFramework: "standalone", 
-      gatesCommands: ["false"] 
+      gatesCommands: ["false"],
+      baselineCheck: false,
     });
     setScenario(repo2, "standalone_basic");
     

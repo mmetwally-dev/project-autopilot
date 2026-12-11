@@ -177,7 +177,7 @@ function verifierResults(events) {
   const repo = makeFixtureRepo("gate-standalone");
   const binDir = makeFixtureBin("gate-standalone");
   try {
-    writeConfig(repo, {planningFramework: "standalone", gatesCommands: [GATE_CMD]});
+    writeConfig(repo, {planningFramework: "standalone", gatesCommands: [GATE_CMD], baselineCheck: false});
     setScenario(repo, "gate_result_report");
     const run = runAutopilot(repo, binDir, {request: "implement the fixture task", timeoutMs: 120000});
     const events = readObservedEvents(repo);
@@ -204,7 +204,7 @@ function verifierResults(events) {
   const binDir = makeFixtureBin("gate-speckit");
   try {
     makeSpecKitPhaseFixture(repo);
-    writeConfig(repo, {planningFramework: "speckit", gatesCommands: [GATE_CMD], networkIsolation: process.platform !== "win32"});
+    writeConfig(repo, {planningFramework: "speckit", gatesCommands: [GATE_CMD], networkIsolation: process.platform !== "win32", baselineCheck: false});
     setScenario(repo, "gate_result_report");
     const run = runAutopilot(repo, binDir, {request: "implement the fixture task", timeoutMs: 120000});
     const events = readObservedEvents(repo);
@@ -497,7 +497,7 @@ function verifierResults(events) {
 // ---- 10. Standalone verifier gate-result cache: infra retry reuses, FAIL re-runs ----
 {
   const INFRA_COUNT_GATE = 'mkdir -p .autopilot; echo x >> .autopilot/gate-count; echo GATE-OK; exit 0';
-  const FAIL_COUNT_GATE = 'mkdir -p .autopilot; echo x >> .autopilot/gate-count; S=$(cat .autopilot/.autopilot-test-standalone-attempt 2>/dev/null || echo 0); if [ "$S" -le 1 ]; then echo FAIL-MARKER; exit 1; else echo GATE-OK; exit 0; fi';
+  const FAIL_COUNT_GATE = 'mkdir -p .autopilot; echo x >> .autopilot/gate-count; S=$(cat .autopilot/.autopilot-test-standalone-attempt 2>/dev/null || echo 0); if [ "$S" -le 1 ]; then printf " ❯ fixture.test.mjs (1 test | 1 failed) 5ms\\n FAIL  fixture.test.mjs > suite > check 1\\nAssertionError: FAIL-MARKER\\n Test Files  1 failed | 1 passed (2)\\n Tests  1 failed | 1 passed (2)\\n"; exit 1; else printf " Test Files  2 passed (2)\\n Tests  2 passed (2)\\n"; exit 0; fi # vitest';
   const gateCount = (repo) => {
     const f = path.join(repo, ".autopilot", "gate-count");
     if (!fs.existsSync(f)) return 0;
@@ -511,7 +511,7 @@ function verifierResults(events) {
     const repo = makeFixtureRepo("gate-cache-infra");
     const binDir = makeFixtureBin("gate-cache-infra");
     try {
-      writeConfig(repo, {planningFramework: "standalone", gatesCommands: [INFRA_COUNT_GATE]});
+      writeConfig(repo, {planningFramework: "standalone", gatesCommands: [INFRA_COUNT_GATE], baselineCheck: false});
       setScenario(repo, "standalone_verifier_infra_once");
       const run = runAutopilot(repo, binDir, {request: "implement the fixture task", timeoutMs: 120000});
       check("cache-infra: mission completed (exit 0)", run.status === 0);
@@ -529,7 +529,7 @@ function verifierResults(events) {
     const repo = makeFixtureRepo("gate-cache-fail");
     const binDir = makeFixtureBin("gate-cache-fail");
     try {
-      writeConfig(repo, {planningFramework: "standalone", gatesCommands: [FAIL_COUNT_GATE]});
+      writeConfig(repo, {planningFramework: "standalone", gatesCommands: [FAIL_COUNT_GATE], baselineCheck: false});
       setScenario(repo, "standalone_verifier_fail_once");
       const run = runAutopilot(repo, binDir, {request: "implement the fixture task", timeoutMs: 120000});
       check("cache-fail: mission completed (exit 0)", run.status === 0);
@@ -548,7 +548,7 @@ function verifierResults(events) {
     const repo = makeFixtureRepo("gate-cache-delta");
     const binDir = makeFixtureBin("gate-cache-delta");
     try {
-      writeConfig(repo, {planningFramework: "standalone", gatesCommands: [INFRA_COUNT_GATE]});
+      writeConfig(repo, {planningFramework: "standalone", gatesCommands: [INFRA_COUNT_GATE], baselineCheck: false});
       setScenario(repo, "standalone_verifier_delta_change");
       const run = runAutopilot(repo, binDir, {request: "implement the fixture task", timeoutMs: 120000});
       check("cache-delta: mission completed (exit 0)", run.status === 0);
@@ -568,7 +568,7 @@ function verifierResults(events) {
     const repo = makeFixtureRepo("gate-cache-filewrite");
     const binDir = makeFixtureBin("gate-cache-filewrite");
     try {
-      writeConfig(repo, {planningFramework: "standalone", gatesCommands: [FILE_WRITE_COUNT_GATE]});
+      writeConfig(repo, {planningFramework: "standalone", gatesCommands: [FILE_WRITE_COUNT_GATE], baselineCheck: false});
       setScenario(repo, "standalone_verifier_infra_once");
       const run = runAutopilot(repo, binDir, {request: "implement the fixture task", timeoutMs: 120000});
       check("cache-filewrite: mission completed (exit 0)", run.status === 0);
@@ -587,7 +587,7 @@ function verifierResults(events) {
 // ---- 11. SpecKit verifier gate-result cache: infra retry reuses, FAIL re-runs ----
 {
   const INFRA_COUNT_GATE = 'mkdir -p .autopilot; echo x >> .autopilot/gate-count; echo GATE-OK; exit 0';
-  const FAIL_COUNT_GATE = 'mkdir -p .autopilot; echo x >> .autopilot/gate-count; S=$(cat .autopilot/.autopilot-test-standalone-attempt 2>/dev/null || echo 0); if [ "$S" -le 1 ]; then echo FAIL-MARKER; exit 1; else echo GATE-OK; exit 0; fi';
+  const FAIL_COUNT_GATE = 'mkdir -p .autopilot; echo x >> .autopilot/gate-count; S=$(cat .autopilot/.autopilot-test-standalone-attempt 2>/dev/null || echo 0); if [ "$S" -le 1 ]; then printf " ❯ fixture.test.mjs (1 test | 1 failed) 5ms\\n FAIL  fixture.test.mjs > suite > check 1\\nAssertionError: FAIL-MARKER\\n Test Files  1 failed | 1 passed (2)\\n Tests  1 failed | 1 passed (2)\\n"; exit 1; else printf " Test Files  2 passed (2)\\n Tests  2 passed (2)\\n"; exit 0; fi # vitest';
   const gateCount = (repo) => {
     const f = path.join(repo, ".autopilot", "gate-count");
     if (!fs.existsSync(f)) return 0;
@@ -602,7 +602,7 @@ function verifierResults(events) {
     const binDir = makeFixtureBin("gate-cache-speckit-infra");
     try {
       makeSpecKitPhaseFixture(repo);
-      writeConfig(repo, {planningFramework: "speckit", gatesCommands: [INFRA_COUNT_GATE]});
+      writeConfig(repo, {planningFramework: "speckit", gatesCommands: [INFRA_COUNT_GATE], baselineCheck: false});
       setScenario(repo, "speckit_verifier_infra_once");
       const run = runAutopilot(repo, binDir, {request: "implement the fixture task", timeoutMs: 120000});
       check("speckit-cache-infra: mission completed (exit 0)", run.status === 0);
@@ -622,7 +622,7 @@ function verifierResults(events) {
     const binDir = makeFixtureBin("gate-cache-speckit-fail");
     try {
       makeSpecKitPhaseFixture(repo);
-      writeConfig(repo, {planningFramework: "speckit", gatesCommands: [FAIL_COUNT_GATE]});
+      writeConfig(repo, {planningFramework: "speckit", gatesCommands: [FAIL_COUNT_GATE], baselineCheck: false});
       setScenario(repo, "speckit_verifier_fail_once");
       const run = runAutopilot(repo, binDir, {request: "implement the fixture task", timeoutMs: 120000});
       check("speckit-cache-fail: mission completed (exit 0)", run.status === 0);
@@ -642,7 +642,7 @@ function verifierResults(events) {
     const binDir = makeFixtureBin("gate-cache-speckit-delta");
     try {
       makeSpecKitPhaseFixture(repo);
-      writeConfig(repo, {planningFramework: "speckit", gatesCommands: [INFRA_COUNT_GATE]});
+      writeConfig(repo, {planningFramework: "speckit", gatesCommands: [INFRA_COUNT_GATE], baselineCheck: false});
       setScenario(repo, "speckit_verifier_delta_change");
       const run = runAutopilot(repo, binDir, {request: "implement the fixture task", timeoutMs: 120000});
       check("speckit-cache-delta: mission completed (exit 0)", run.status === 0);
@@ -663,7 +663,7 @@ function verifierResults(events) {
     const binDir = makeFixtureBin("gate-cache-speckit-filewrite");
     try {
       makeSpecKitPhaseFixture(repo);
-      writeConfig(repo, {planningFramework: "speckit", gatesCommands: [FILE_WRITE_COUNT_GATE]});
+      writeConfig(repo, {planningFramework: "speckit", gatesCommands: [FILE_WRITE_COUNT_GATE], baselineCheck: false});
       setScenario(repo, "speckit_verifier_infra_once");
       const run = runAutopilot(repo, binDir, {request: "implement the fixture task", timeoutMs: 120000});
       check("speckit-cache-filewrite: mission completed (exit 0)", run.status === 0);

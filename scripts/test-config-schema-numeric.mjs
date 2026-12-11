@@ -53,6 +53,7 @@ const expectedMinimums = {
   "advanced.fallback_retry_primary_minutes": 0,
   "advanced.rate_limit_wait_max_minutes": 0,
   "advanced.network_wait_minutes": 0,
+  "tests.retry_max_files": 1,
   "tests.app_server.port": 1,
   "tests.app_server.ready_timeout_ms": 1000,
 };

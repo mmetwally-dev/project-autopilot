@@ -107,7 +107,7 @@ check("subpath: claude/opencode/antigravity/codex",
   wrapUpSessionStoreSubpath("claude") === ".claude"
   && wrapUpSessionStoreSubpath("opencode") === ".local/share/opencode"
   && wrapUpSessionStoreSubpath("antigravity") === ".gemini/antigravity-cli"
-  && wrapUpSessionStoreSubpath("codex") === null);
+  && wrapUpSessionStoreSubpath("codex") === ".codex");
 
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ap-b10-session-"));

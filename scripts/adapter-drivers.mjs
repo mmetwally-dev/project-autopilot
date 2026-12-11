@@ -921,7 +921,7 @@ function versionOf(binary) {
 }
 
 function codexInvocation(request) {
-  const args = ["exec", "--json", "--color", "never", "--skip-git-repo-check"];
+  const args = ["exec", "--json", "--color", "never", "--skip-git-repo-check", "--disable", "unified_exec"];
   args.push("--sandbox", ["write", "scratch"].includes(request.mode) ? "workspace-write" : "read-only");
   args.push("--cd", request.cwd);
   if (request.scratchDir) args.push("--add-dir", request.scratchDir);
@@ -933,7 +933,21 @@ function codexInvocation(request) {
 }
 
 function codexTrustedEnvelopeArgs(values) {
-  const args = [...values];
+  const args = [];
+  if (values[0] === "exec" && values[1] === "resume") {
+    for (let i = 0; i < values.length; i++) {
+      if ((values[i] === "-c" || values[i] === "--config") && /^sandbox_mode=/.test(values[i + 1] || "")) {
+        i++;
+        continue;
+      }
+      args.push(values[i]);
+    }
+    if (!args.includes("--dangerously-bypass-approvals-and-sandbox")) {
+      args.splice(2, 0, "--dangerously-bypass-approvals-and-sandbox");
+    }
+    return args;
+  }
+  args.push(...values);
   const sandbox = args.indexOf("--sandbox");
   if (sandbox < 0 || !args[sandbox + 1]) throw new Error("Codex trusted-envelope invocation requires an explicit sandbox option.");
   args[sandbox + 1] = "danger-full-access";
@@ -1106,7 +1120,7 @@ function observeCodexEvents(events, probe = {}) {
   return observations;
 }
 
-function commandText(item) {
+export function commandText(item) {
   const values = [item?.command, item?.input, item?.arguments, item?.args].filter(value => value != null);
   return values.map(value => typeof value === "string" ? value : JSON.stringify(value)).join("\n");
 }
@@ -1116,11 +1130,11 @@ function changedPaths(item) {
   return changes.map(change => change?.path || change?.file || change?.file_path).filter(Boolean);
 }
 
-function commandOutput(item) {
+export function commandOutput(item) {
   return String(item?.aggregated_output ?? item?.output ?? item?.stdout ?? "");
 }
 
-function commandSucceeded(event, item) {
+export function commandSucceeded(event, item) {
   const completed = event?.type === "item.completed" || item?.status === "completed";
   return completed && item?.status === "completed" && Number(item?.exit_code) === 0;
 }

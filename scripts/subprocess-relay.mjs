@@ -1,5 +1,21 @@
 import {spawnAgent} from "./agent-process.mjs";
 
+// Backlog #4: cap in-memory stdout/stderr accumulation on long or looping
+// adapter runs so a noisy child cannot OOM the Node orchestrator. Generous
+// enough to leave normal multi-megabyte transcripts untouched; when exceeded,
+// keeps the most recent tail aligned to a newline boundary so trailing NDJSON
+// events and the final AUTOPILOT_REVIEW sentinel stay parseable.
+export const DEFAULT_MAX_STDOUT_CHARS = 64 * 1024 * 1024;
+export const DEFAULT_MAX_STDERR_CHARS = 16 * 1024 * 1024;
+
+export function trimBoundedOutput(text, maxChars) {
+  const str = String(text ?? "");
+  if (!(Number(maxChars) > 0) || str.length <= maxChars) return str;
+  const cut = str.length - maxChars;
+  const nl = str.indexOf("\n", cut);
+  return (nl >= 0 && nl + 1 < str.length) ? str.slice(nl + 1) : str.slice(cut);
+}
+
 /**
  * Spawn an agent child process and collect its output.
  *
@@ -55,7 +71,7 @@ import {spawnAgent} from "./agent-process.mjs";
  *   Optional; every existing caller that omits it is unaffected.
  * @returns {Promise<{status:number|null, signal:string|null, stdout:string, stderr:string, error:string|null, pid:number|null, timedOut:boolean}>}
  */
-export function spawnRelayChild({binary, args, cwd, env, stdinData=null, writeStdin=true, timeoutMs=0, onStart=null, onChunk=null}){
+export function spawnRelayChild({binary, args, cwd, env, stdinData=null, writeStdin=true, timeoutMs=0, onStart=null, onChunk=null, maxStdoutChars=DEFAULT_MAX_STDOUT_CHARS, maxStderrChars=DEFAULT_MAX_STDERR_CHARS}){
   return new Promise(resolve=>{
     // Task 042-1.2: on POSIX the adapter leads its own process group
     // (setsid) so the SIGTERM/SIGINT flush can kill the whole adapter
@@ -81,11 +97,11 @@ export function spawnRelayChild({binary, args, cwd, env, stdinData=null, writeSt
       },Number(timeoutMs));
     }
     child.stdout?.on("data",d=>{
-      stdout+=d;
+      stdout=trimBoundedOutput(stdout+d,maxStdoutChars);
       if(onChunk){ try{ onChunk({stream:"stdout",chunk:d}); }catch{} }
     });
     child.stderr?.on("data",d=>{
-      stderr+=d;
+      stderr=trimBoundedOutput(stderr+d,maxStderrChars);
       if(onChunk){ try{ onChunk({stream:"stderr",chunk:d}); }catch{} }
     });
     child.on("close",(code,signal)=>{

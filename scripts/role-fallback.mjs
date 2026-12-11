@@ -25,6 +25,8 @@ export const PROVIDER_ERROR_FAILURE_CLASS = "PROVIDER_ERROR";
 export const AUTH_REQUIRED_FAILURE_CLASS = "AUTH_REQUIRED";
 // Backlog #8: a write-role run denied a command it needed can use a fallback model.
 export const PERMISSION_DENIED_FAILURE_CLASS = "PERMISSION_DENIED";
+export const INVOCATION_MISMATCH_FAILURE_CLASS = "INVOCATION_MISMATCH";
+export const AGY_INVALID_MODEL_REASON = "agy_invalid_model_selection";
 
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -309,20 +311,31 @@ export function skipExhaustedRoleModel({role, roleConfig, activeModel = null, ex
 // fallback) but, with nothing left to switch to, returns `{action: "none"}`
 // (today's retry-same-model behavior) instead of escalating. IDLE_HANG after
 // output, or without the flag, is always `{action: "none"}`.
-export function decideRoleFallback({role, roleConfig, activeModel = null, failureClass, noOutput = false, exhausted = null, policy = null, nowMs = Date.now()} = {}) {
+export function decideRoleFallback({role, roleConfig, activeModel = null, failureClass, failureReason = null, noOutput = false, exhausted = null, policy = null, nowMs = Date.now()} = {}) {
   const name = typeof role === "string" && role ? role : "unknown";
   const silentHang = failureClass === IDLE_HANG_FAILURE_CLASS && noOutput === true;
   const providerError = failureClass === PROVIDER_ERROR_FAILURE_CLASS;
   const authRequired = failureClass === AUTH_REQUIRED_FAILURE_CLASS;
   const permissionDenied = failureClass === PERMISSION_DENIED_FAILURE_CLASS;
-  if (failureClass !== RATE_LIMITED_FAILURE_CLASS && !silentHang && !providerError && !authRequired && !permissionDenied) {
+  const agyInvalidModel = failureClass === INVOCATION_MISMATCH_FAILURE_CLASS && failureReason === AGY_INVALID_MODEL_REASON;
+  if (failureClass !== RATE_LIMITED_FAILURE_CLASS && !silentHang && !providerError && !authRequired && !permissionDenied && !agyInvalidModel) {
     return {
       action: "none",
       reason: `${name}: failure class ${String(failureClass)} is not RATE_LIMITED; no fallback switch`,
     };
   }
   const fallbacks = fallbackListOf(roleConfig);
-  const label = silentHang ? "IDLE_HANG (no output)" : authRequired ? "AUTH_REQUIRED" : permissionDenied ? "PERMISSION_DENIED" : providerError ? "PROVIDER_ERROR" : "RATE_LIMITED";
+  const label = silentHang
+    ? "IDLE_HANG (no output)"
+    : authRequired
+      ? "AUTH_REQUIRED"
+      : permissionDenied
+        ? "PERMISSION_DENIED"
+        : providerError
+          ? "PROVIDER_ERROR"
+          : agyInvalidModel
+            ? "INVOCATION_MISMATCH (agy_invalid_model_selection)"
+            : "RATE_LIMITED";
   if (fallbacks.length === 0) {
     if (silentHang) {
       return {action: "none", reason: `${name}: ${label} with no fallbacks configured; normal retry`};
@@ -525,4 +538,79 @@ export function formatRoleFallbackLog({role, from, to, reason} = {}) {
 
 export function formatExhaustedSkipLog({role, from, to, reason, by, ago} = {}) {
   return `${formatRoleFallbackLog({role, from, to, reason})} — ${describeModel(from)} not run: still rate-limited (hit by ${by ?? "unknown"} ${ago} min ago); running ${describeModel(to)}`;
+}
+
+function roleChainChanged(oldRole, newRole) {
+  if (!isRecord(oldRole) || !isRecord(newRole)) return oldRole !== newRole;
+  if (!sameModelEntry(primaryOf(oldRole), primaryOf(newRole))) return true;
+  const oldFb = fallbackListOf(oldRole);
+  const newFb = fallbackListOf(newRole);
+  if (oldFb.length !== newFb.length) return true;
+  for (let i = 0; i < oldFb.length; i++) {
+    if (!sameModelEntry(oldFb[i], newFb[i])) return true;
+  }
+  return false;
+}
+
+// Backlog #8: when a live config reload changes a role's primary model or
+// fallbacks while a sticky fallback is active for that role, keep
+// exhaustedModels intact and re-resolve against the NEW chain (primary first,
+// then fallbacks in order) using the same isExhausted() check as the fallback
+// picker. Clears the sticky entry when the primary itself is not exhausted.
+export function reResolveStickyFallbacksOnConfigReload({
+  oldRoles,
+  newRoles,
+  activeRoleModels,
+  exhaustedModels,
+  policy,
+  nowMs = Date.now(),
+  nowIso = new Date(nowMs).toISOString(),
+} = {}) {
+  const nextActive = isRecord(activeRoleModels) ? {...activeRoleModels} : {};
+  const changes = [];
+  if (!isRecord(activeRoleModels) || !isRecord(newRoles)) {
+    return {activeRoleModels: nextActive, changes};
+  }
+  for (const [role, active] of Object.entries(activeRoleModels)) {
+    if (!isRecord(active)) continue;
+    const oldRole = isRecord(oldRoles) ? oldRoles[role] : null;
+    const newRole = newRoles[role];
+    if (!isRecord(newRole)) continue;
+    if (!roleChainChanged(oldRole, newRole)) continue;
+
+    const primary = primaryOf(newRole);
+    const fallbacks = fallbackListOf(newRole);
+    const chain = primary ? [primary, ...fallbacks] : [...fallbacks];
+    const picked = chain.find((entry) => !isExhausted(exhaustedModels, entry, policy, nowMs)) ?? null;
+    if (!picked) continue;
+
+    const pickedIsPrimary = Boolean(primary && sameModelEntry(picked, primary));
+    if (pickedIsPrimary) {
+      delete nextActive[role];
+      if (!sameModelEntry(active, primary)) {
+        changes.push({
+          role,
+          from: describeModel(active),
+          to: describeModel(primary),
+          cleared: true,
+          logLine: `fallback re-resolved after config reload: ${describeModel(active)} → ${describeModel(primary)}`,
+        });
+      }
+    } else if (!sameModelEntry(active, picked)) {
+      const opts = {};
+      if (active.reason) opts.reason = active.reason;
+      if (active.until) opts.until = active.until;
+      nextActive[role] = stampStickyFallback(picked, newRole, nowIso, opts);
+      changes.push({
+        role,
+        from: describeModel(active),
+        to: describeModel(picked),
+        cleared: false,
+        logLine: `fallback re-resolved after config reload: ${describeModel(active)} → ${describeModel(picked)}`,
+      });
+    } else {
+      nextActive[role] = {...active, derivedFrom: {adapter: newRole.adapter, model: newRole.model}};
+    }
+  }
+  return {activeRoleModels: nextActive, changes};
 }

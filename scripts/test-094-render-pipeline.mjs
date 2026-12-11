@@ -360,7 +360,7 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
       started_at: "2026-09-29T01:10:00+03:00", duration: "00:01:00", resolvedModel: "claude-muse-spark-1.3" }),
   ];
   const events = [
-    { type: "operator", reason: "reset", scope: "failure-budget", key: "implementationFailureBudget:phase:1", at: "2026-09-29T01:04:00+03:00" },
+    { type: "operator", reason: "reset", scope: "failure-budget", key: "implementationFailureBudget:task:standalone:phase-0", at: "2026-09-29T01:04:00+03:00" },
     { type: "gate_start", phase: 1, at: "2026-09-29T01:04:30+03:00" },
     { type: "gate_result", phase: 1, ok: true, durationMs: 90000, at: "2026-09-29T01:06:00+03:00" },
   ];

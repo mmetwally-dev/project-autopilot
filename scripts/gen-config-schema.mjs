@@ -137,6 +137,13 @@ const DESCRIPTIONS = {
   tests: "Gate commands, reviewer requirement and verification policy.",
   "tests.gate_commands": "Commands run after each phase and at the end as the gate; a failing command fails the phase, and an empty list runs no gate.",
   "tests.final_gate_commands": "Commands run once after the last phase and before the final review as the final gate; a failing command returns to the implementer, and an empty list runs no final gate.",
+  "tests.baseline_check": "Run the mission-start baseline check before planning or implementation (true); false skips it.",
+  "tests.baseline_extra_commands": "Extra project-wide checks run during the mission-start baseline check in addition to gate_commands and final_gate_commands (any language).",
+  "tests.baseline_skip": "Repository-relative tsconfig paths or globs excluded from auto-detected baseline type-check commands.",
+  "tests.retry_gate": "Gate scope on phase retry attempts after a full-gate anchor: \"full\" (default, always runs the full gate) or \"related\" (opt-in, runs non-test checks plus tests related to changed code files and unresolved failures).",
+  "tests.retry_test_command": "Optional command template containing {files} used for related retry gates; null derives `vitest related --run` from a direct vitest gate command (keeping `--exclude` flags).",
+  "tests.retry_max_files": "Maximum number of changed/unresolved files allowed before a related retry gate falls back to a full gate.",
+  "tests.retry_full_gate_paths": "Repository-relative paths or globs (shared config, setup, mocks, fixtures, i18n, migrations) that force a full gate even when tests.retry_gate is \"related\".",
   "tests.precheck_commands": "Optional fast commands run once per phase after implementation and before code review (supports {changed_tests}, which expands to phase-changed test files plus test files matching a changed source file's basename; empty skips that command). Empty = disabled.",
   "tests.timeout_rerun_command": "Optional command containing {files} used to rerun timeout-only failing test files once after the gate; null derives it for plain `vitest run`, and \"\" disables it.",
   "tests.docs_only_skip": "Skip the full gate suite when only docs (`*.md`, `docs/**`, `CHANGELOG*`, the phase's doc tests) changed since the last green full-suite run, and run just the changed doc tests and the phase's `verify:` commands (true); false always runs the full suite.",
@@ -262,6 +269,7 @@ export const REASONING_VALUES = ["", ...documentedReasoningLevels()];
 export const ENUMS = {
   "project.planning_framework": ["auto", "standalone", "speckit", "gsd"],
   "runtime.mode": ["auto", "linux-strong", "wsl2-strong", "windows-compatibility"],
+  "tests.retry_gate": ["full", "related"],
   "tests.browser": ["native", "playwright", "both"],
   "tests.require_browser": ["always", "when-task-requires", "never"],
   "tests.e2e": ["playwright", "cypress", "none"],
@@ -277,6 +285,7 @@ export const ENUMS = {
 // Numeric lower bounds documented in the shipped schema and enforced by
 // config-validation.mjs.
 export const MINIMUMS = {
+  "tests.retry_max_files": 1,
   "tests.app_server.port": 1,
   "tests.app_server.ready_timeout_ms": 1000,
   "roles.free_models.max_turns": 0,
@@ -322,6 +331,7 @@ export const MINIMUMS = {
 };
 
 const NULLABLE_TYPES = {
+  "tests.retry_test_command": ["string", "null"],
   "tests.timeout_rerun_command": ["string", "null"],
   "tests.app_server.port": ["string", "integer"],
   "caps.plan_reviewer.first_round_reasoning": ["string", "null"],
