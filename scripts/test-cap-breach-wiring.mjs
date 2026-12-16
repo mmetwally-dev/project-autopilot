@@ -928,7 +928,8 @@ check("031 P10.3: plan_reviewer capped x2 (pre/post-retry) + incomplete x1 plann
     // phaseCodeReviewPassNotesText moves this call past the default anchor window; keep the bound tight.
     reminderCall(/const reviewRef=roleHandoffRef\(reviewTaskRef\(s,speckitPhaseFeedbackKey/g, 0, /review\("code_reviewer"/, "missionIdentity", "reviewRef", 1200));
   check("backlog #62: speckit verifier relay appends the reminder under verifyRef",
-    reminderCall(/const verifyRef=roleHandoffRef\(allPhaseTaskRef\(phaseTasks\),/g, 1, /relayVerifierWithApp\(/, "missionIdentity", "verifyRef"));
+    // verifierScope (backlog #7) moves this call past the default anchor window; keep the bound tight.
+    reminderCall(/const verifyRef=roleHandoffRef\(allPhaseTaskRef\(phaseTasks\),/g, 1, /relayVerifierWithApp\(/, "missionIdentity", "verifyRef", 1200));
   const finalCalls = [...src.matchAll(/runFinalReviewSessions\(c,s,/g)];
   check("backlog #13: mission-final review calls carry the per-task reminder via runFinalReviewSessions",
     finalCalls.length >= 2

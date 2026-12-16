@@ -60,7 +60,7 @@ function makeFakeWsl() {
     const child = fakeChild();
     queueMicrotask(() => {
       if (args[3] === "wslpath" && args[4] === "-u") {
-        child.stdout.emit("data", Buffer.from("/mnt/c/Users/user/bin/ap.cjs\n", "utf8"));
+        child.stdout.emit("data", Buffer.from("/mnt/c/Projects/user/bin/ap.cjs\n", "utf8"));
         child.emit("close", 0, null);
         return;
       }
@@ -152,8 +152,8 @@ if (process.platform === "win32") {
     command: "run",
     repoArgs: ["--repo", "\\\\wsl.localhost\\Ubuntu\\home\\user\\repo"],
     cwd: "C:\\cwd",
-    skillRoot: "C:\\Users\\user\\.agents\\skills\\project-autopilot",
-    env: {PATH: "C:\\Windows\\System32", HOME: "C:\\Users\\user"},
+    skillRoot: "C:\\Projects\\user\\.agents\\skills\\project-autopilot",
+    env: {PATH: "C:\\Windows\\System32", HOME: "C:\\Projects\\user"},
     readConfig: () => ({exists: true, config: {project: {planning_framework: "speckit"}, execution: {runtime_mode: "wsl2-strong", wsl_distro: "Ubuntu"}}}),
     detectCapabilities: async () => windowsCaps(),
     spawn,
@@ -186,7 +186,7 @@ if (process.platform === "win32") {
       command: "run",
       repoArgs: ["--repo", "\\\\wsl.localhost\\Ubuntu\\home\\user\\repo"],
       cwd: "C:\\cwd",
-      skillRoot: "C:\\Users\\user\\.agents\\skills\\project-autopilot",
+      skillRoot: "C:\\Projects\\user\\.agents\\skills\\project-autopilot",
       env: {PATH: "C:\\Windows\\System32"},
       readConfig: () => ({exists: true, config: {project: {planning_framework: "speckit"}, execution: {runtime_mode: "wsl2-strong", wsl_distro: "Ubuntu"}}}),
       detectCapabilities: async () => windowsCaps(),

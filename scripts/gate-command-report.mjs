@@ -36,7 +36,8 @@ export function gateCommandLines(commands, results) {
   return ordered.map((command, index) => {
     const r = done[index];
     if (!r) return `NOT RUN ${command}`;
-    let line = `${r.ok ? "PASS" : `FAIL (exit ${r.exitCode ?? "?"})`} ${command}`;
+    const isOomKilled = !r.ok && !r.timedOut && !r.shellBlocked && (r.signal === "SIGKILL" || r.exitCode === 137 || r.reason === "out-of-memory");
+    let line = `${r.ok ? "PASS" : (isOomKilled ? "FAIL (out of memory (killed))" : `FAIL (exit ${r.exitCode ?? "?"})`)} ${command}`;
     let text = "";
     try { if (r.logFile) text = fs.readFileSync(r.logFile, "utf8"); } catch {}
     text ||= String(r.tail || "");

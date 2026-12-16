@@ -76,10 +76,10 @@ const bar = (p, m) => "+".repeat(p) + "-".repeat(m);
   const has = (name, frag) => check(`example: ${name}`, report.includes(frag), frag);
 
   has("implementation section", "=== IMPLEMENTATION STAGE ===");
-  has("phase1 passed header", "  Phase 1/3 — Reproduce and locate  ✓ PASSED · 492.9K · 00:21:01");
-  has("phase2 in-progress header", "  Phase 2/3 — Narrow the fingerprint exclusion  ● IN PROGRESS (attempt 2 of 4) · 800.9K so far");
-  has("attempt 1 denied header", "    Attempt 1  ✗ DENIED by verifier · 710.6K");
-  has("attempt 2 in-progress header", "    Attempt 2  ● IN PROGRESS (after verifier DENIED · verification budget 1/3) · 90.3K so far");
+  has("phase1 passed header", "  Phase 1/3 — Reproduce and locate  ✓ PASSED · 492.9K · 28m (agents 21m · gate 2m)");
+  has("phase2 in-progress header", "  Phase 2/3 — Narrow the fingerprint exclusion  ● IN PROGRESS (attempt 2 of 4) · 800.9K · 1h15m (agents 55m · gate 2m) so far");
+  has("attempt 1 denied header", "    Attempt 1  ✗ DENIED by verifier · 710.6K · 59m (agents 45m · gate 2m)");
+  has("attempt 2 in-progress header", "    Attempt 2  ● IN PROGRESS (after verifier DENIED · verification budget 1/3) · 90.3K · 11m so far");
   // Backlog #7: a phase that has not started renders nothing - no header at all.
   check("example: no not-started phase header", !report.includes("○ NOT STARTED"), report.split("\n").find((l) => l.includes("NOT STARTED")));
   check("example: phase 3 absent", !report.includes("Phase 3/3 — Regression test"), report);
@@ -94,7 +94,7 @@ const bar = (p, m) => "+".repeat(p) + "-".repeat(m);
   has("capped second session", "session 2 of 6");
   has("findings line 1", "        findings → 1. T2.3: timing fixture lacks top-level node_modules/.next/.autopilot");
   has("findings line 2 aligned", `${" ".repeat(19)}2. T2.1: pathspec ':!(.autopilot/**)' excludes nothing`);
-  has("carried forward annotation", "        carried forward → T2.2 (not named by the findings)");
+  check("rerun task is not carried forward", !report.includes("carried forward → T2.2"));
   check("no carried-forward row", !report.includes("CARRIED FORWARD"));
   has("verifier findings + note", "phase verify · 2 findings · ⚠ read refused /tmp/opencode/…");
 

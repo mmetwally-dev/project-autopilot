@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { parseGateCountsFromLog, parseFailingTestTitles, parseFailingTestErrors } from "./gate-log-parser.mjs";
+import { parseGateCountsFromLog, parseFailingTestTitles, parseFailingTestErrors, parseVitestGateLog } from "./gate-log-parser.mjs";
 import { classifyGateCommandKind, extractGateTestFailures } from "./red-gate-classifier.mjs";
 import { normalizeErrorMessage, normalizeKnownFailurePath } from "./mission-known-failures.mjs";
 import { redactBrowserOutput } from "./verifier-browser.mjs";
@@ -493,9 +493,21 @@ function walkTreeFiles(dir, repo, out) {
   }
 }
 
-// Compute a deterministic digest of the real working tree, excluding `.autopilot/`
-// so saving state/watch/gate logs during the baseline check does not invalidate it.
-export function computeRepoTreeDigest(repo) {
+function hashSingleEntry(repo, relPath) {
+  const hash = crypto.createHash("sha256");
+  hashFileInto(hash, repo, relPath);
+  return hash.digest("hex");
+}
+
+function isDeletedGitXy(xy, repo, relPath) {
+  if (xy[0] === "D" || xy[1] === "D") return true;
+  return !fs.existsSync(path.join(repo, relPath));
+}
+
+// Capture both the deterministic tree digest (excluding `.autopilot/`) AND the
+// git HEAD + per-file working-tree snapshot so a subsequent resume after
+// `baseline_red` can compute exact changed files between that state and now.
+export function captureBaselineTreeSnapshot(repo) {
   const hasGit = fs.existsSync(path.join(repo, ".git"));
   if (hasGit) {
     let head = "UNBORN";
@@ -544,11 +556,34 @@ export function computeRepoTreeDigest(repo) {
       dirtyEntries.push({ xy, filePath, origPath });
     }
     dirtyEntries.sort((a, b) => a.filePath.localeCompare(b.filePath));
+    const dirty = Object.create(null);
     for (const item of dirtyEntries) {
       hash.update(`STATUS:${item.xy}:${item.filePath}:${item.origPath || ""}\0`);
       hashFileInto(hash, repo, item.filePath);
+      const normPath = normalizeRelPosix(item.filePath);
+      const deleted = isDeletedGitXy(item.xy, repo, item.filePath);
+      const renamed = item.xy[0] === "R" || item.xy[1] === "R";
+      const fileHash = deleted ? null : hashSingleEntry(repo, item.filePath);
+      dirty[normPath] = {
+        xy: item.xy,
+        deleted,
+        renamed,
+        ...(item.origPath ? { from: normalizeRelPosix(item.origPath) } : {}),
+        hash: fileHash,
+      };
     }
-    return hash.digest("hex");
+    const worktreeChanges = Object.keys(dirty).sort();
+    const sortedDirty = {};
+    for (const k of worktreeChanges) sortedDirty[k] = dirty[k];
+    const worktreeHash = sha256Hex(JSON.stringify(sortedDirty));
+    return {
+      isGit: true,
+      head,
+      dirty: sortedDirty,
+      worktreeChanges,
+      worktreeHash,
+      treeDigest: hash.digest("hex"),
+    };
   }
 
   // Non-git directory fallback (e.g. unit test fixtures without `.git`).
@@ -559,7 +594,21 @@ export function computeRepoTreeDigest(repo) {
   for (const rel of files) {
     hashFileInto(hash, repo, rel);
   }
-  return hash.digest("hex");
+  const treeDigest = hash.digest("hex");
+  return {
+    isGit: false,
+    head: null,
+    dirty: null,
+    worktreeChanges: [],
+    worktreeHash: treeDigest,
+    treeDigest,
+  };
+}
+
+// Compute a deterministic digest of the real working tree, excluding `.autopilot/`
+// so saving state/watch/gate logs during the baseline check does not invalidate it.
+export function computeRepoTreeDigest(repo) {
+  return captureBaselineTreeSnapshot(repo).treeDigest;
 }
 
 export function computeBaselineConfigDigest(entries, config = {}) {
@@ -606,6 +655,10 @@ export function hasImplementationStarted(state, { checkpoint = null, implementat
 // - Runs ONLY when `state.baselineCheck` exists with status `pending|running|failed`.
 export function isBaselineCheckEnabled(config) {
   return config?.gates?.baseline_check !== false && config?.tests?.baseline_check !== false;
+}
+
+export function isBaselineReuseOnResumeEnabled(config) {
+  return config?.gates?.baseline_reuse_on_resume !== false && config?.tests?.baseline_reuse_on_resume !== false;
 }
 
 export function shouldRunBaselineCheck(state, {
@@ -744,6 +797,9 @@ export function detectInfraFailure(result, logText = "") {
         : "command crashed (out of memory)",
     };
   }
+  if (!result.timedOut && !result.shellBlocked && (result.signal === "SIGKILL" || result.reason === "out-of-memory")) {
+    return { infra: true, infraReason: "out of memory (killed)" };
+  }
   if (hasExitCrash) {
     const detail = result.exitCode === 137
       ? ", killed"
@@ -831,9 +887,33 @@ export function extractFailureItemsFromLog(logText, { maxItems = 5 } = {}) {
 
 export const NODE_MODULES_ONLY_TS_NOTE = "errors only in node_modules type files (missing skipLibCheck?)";
 
-export function buildBaselineNote(result, { kind = "gate", counts = null, errorCount = null, nodeModulesOnly = false, infra = false, infraReason = null, entryNote = null } = {}) {
+export function buildBaselineNote(result, { kind = "gate", counts = null, errorCount = null, nodeModulesOnly = false, infra = false, infraReason = null, entryNote = null, reuseStatus = null, reuseReason = null, reusedFromDurationMs = null } = {}) {
   const parts = [];
   const isAuto = kind === "auto" || entryNote === "auto-detected";
+  const effectiveReuseStatus = result?.reuseStatus || reuseStatus || null;
+  const effectiveReuseReason = result?.reuseReason || reuseReason || null;
+  const savedMs = typeof result?.reusedFromDurationMs === "number" && Number.isFinite(result.reusedFromDurationMs)
+    ? result.reusedFromDurationMs
+    : (typeof reusedFromDurationMs === "number" && Number.isFinite(reusedFromDurationMs) ? reusedFromDurationMs : null);
+  const formatSaved = (ms) => {
+    if (!(typeof ms === "number" && Number.isFinite(ms) && ms > 0)) return "";
+    const totalSec = Math.round(ms / 1000);
+    if (totalSec < 60) return `saved ${totalSec}s`;
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return secs > 0 ? `saved ${mins}m${String(secs).padStart(2, "0")}s` : `saved ${mins}m`;
+  };
+  if (effectiveReuseStatus === "reused") {
+    const savedText = formatSaved(savedMs);
+    const why = effectiveReuseReason || "passed earlier";
+    parts.push(savedText ? `reused (${why}; ${savedText})` : `reused (${why})`);
+  } else if (effectiveReuseStatus === "targeted") {
+    const why = effectiveReuseReason ? ` (${effectiveReuseReason})` : "";
+    parts.push(result?.ok === true ? `passed (targeted re-run)${why}` : `targeted re-run${why}`);
+  } else if (effectiveReuseStatus === "rerun") {
+    const why = effectiveReuseReason ? ` (${effectiveReuseReason})` : "";
+    parts.push(`re-run${why}`);
+  }
   if (infra) {
     if (entryNote && !isAuto) parts.push(entryNote);
     parts.push(`infrastructure: ${infraReason || "infrastructure failure"}`);
@@ -874,11 +954,26 @@ export function buildBaselineNote(result, { kind = "gate", counts = null, errorC
   return parts.join(" · ");
 }
 
-export function classifyBaselineResult(result, { kind = "gate", entryNote = null, logText = "" } = {}) {
+export function classifyBaselineResult(result, { kind = "gate", entryNote = null, logText = "", repoRoot = null, reuseAction = null } = {}) {
   const text = logText || String(result?.tail || "");
   const { infra, infraReason } = detectInfraFailure(result, text);
   const counts = parseGateCountsFromLog(text);
   const extracted = result?.ok === true ? { items: [], totalCount: 0, errorCount: null, nodeModulesOnly: false } : extractFailureItemsFromLog(text);
+  const reuseStatus = result?.reuseStatus ?? reuseAction?.action ?? null;
+  const reuseReason = result?.reuseReason ?? reuseAction?.reason ?? null;
+  const reusedFromDurationMs = result?.reusedFromDurationMs
+    ?? (reuseStatus === "reused" ? (reuseAction?.savedResult?.reusedFromDurationMs ?? reuseAction?.savedResult?.durationMs ?? null) : null);
+
+  let failingTestFiles = Array.isArray(result?.failingTestFiles) ? result.failingTestFiles : null;
+  let failingTestFilesParseable = typeof result?.failingTestFilesParseable === "boolean" ? result.failingTestFilesParseable : null;
+  if (result?.ok !== true && !infra && classifyGateCommandKind(result?.command || "") === "test") {
+    if (!failingTestFiles || failingTestFilesParseable === null) {
+      const parsed = extractBaselineFailingTestFiles(result?.command || "", text, repoRoot);
+      failingTestFiles = parsed.files;
+      failingTestFilesParseable = parsed.parseable;
+    }
+  }
+
   const note = buildBaselineNote(result, {
     kind,
     counts,
@@ -887,6 +982,9 @@ export function classifyBaselineResult(result, { kind = "gate", entryNote = null
     infra,
     infraReason,
     entryNote,
+    reuseStatus,
+    reuseReason,
+    reusedFromDurationMs,
   });
   return {
     command: result?.command || "",
@@ -909,6 +1007,11 @@ export function classifyBaselineResult(result, { kind = "gate", entryNote = null
     errorCount: extracted.errorCount,
     failingItems: extracted.items,
     failingTotalCount: extracted.totalCount,
+    ...(failingTestFiles !== null ? { failingTestFiles } : {}),
+    ...(failingTestFilesParseable !== null ? { failingTestFilesParseable } : {}),
+    ...(reuseStatus ? { reuseStatus } : {}),
+    ...(reuseReason ? { reuseReason } : {}),
+    ...(reusedFromDurationMs != null ? { reusedFromDurationMs } : {}),
     note,
   };
 }
@@ -918,20 +1021,24 @@ function defaultReadLog(logFile) {
   try { return fs.readFileSync(logFile, "utf8"); } catch { return ""; }
 }
 
-export function classifyBaselineRun({ entries = [], results = [], readLog = defaultReadLog } = {}) {
+export function classifyBaselineRun({ entries = [], results = [], readLog = defaultReadLog, repoRoot = null, reusePlan = null } = {}) {
   const rawResults = Array.isArray(results) ? results : [];
   const entryList = Array.isArray(entries) ? entries : [];
+  const actionsList = reusePlan?.mode === "reuse" && Array.isArray(reusePlan.actions) ? reusePlan.actions : null;
   const classified = [];
 
   for (let i = 0; i < rawResults.length; i++) {
     const r = rawResults[i];
     const entry = entryList.find((e) => e.command === r.command) || entryList[i] || null;
+    const reuseAction = actionsList ? (actionsList[i]?.command === r.command ? actionsList[i] : actionsList.find((a) => a.command === r.command)) : null;
     const kind = r.command === "app_server.start_command" ? "gate" : (entry?.kind || "gate");
     const logText = r?.logFile ? readLog(r.logFile) : "";
     classified.push(classifyBaselineResult(r, {
       kind,
       entryNote: entry?.note || null,
       logText: logText || String(r?.tail || ""),
+      repoRoot,
+      reuseAction,
     }));
   }
 
@@ -1479,4 +1586,616 @@ export function formatAcceptedBaselineReportSection(baselineCheck) {
   const lines = formatAcceptedBaselineLines(baselineCheck, { indent: "- " });
   if (!lines.length) return "";
   return `\n## ${COMPLETED_WITH_ACCEPTED_BASELINE}\n\nAccepted baseline failures:\n${lines.join("\n")}\n`;
+}
+
+// ── Part 5 (Backlog #3): baseline_red resume reuse + targeted test reruns ──
+
+const SAFE_TARGET_FILE_PATH_RE = /^(?!-)[A-Za-z0-9_./@+\[\]() -]+$/;
+const TARGET_SHELL_META_RE = /[|&;><`$()\n\r]/;
+
+export const DEFAULT_BASELINE_FULL_RERUN_RULES = Object.freeze([
+  { pattern: "package.json", label: "package.json changed" },
+  { pattern: "**/package.json", label: "package.json changed" },
+  { pattern: "package-lock.json", label: "lockfile changed" },
+  { pattern: "**/package-lock.json", label: "lockfile changed" },
+  { pattern: "pnpm-lock.yaml", label: "lockfile changed" },
+  { pattern: "**/pnpm-lock.yaml", label: "lockfile changed" },
+  { pattern: "yarn.lock", label: "lockfile changed" },
+  { pattern: "**/yarn.lock", label: "lockfile changed" },
+  { pattern: "bun.lock", label: "lockfile changed" },
+  { pattern: "**/bun.lock", label: "lockfile changed" },
+  { pattern: "bun.lockb", label: "lockfile changed" },
+  { pattern: "**/bun.lockb", label: "lockfile changed" },
+  { pattern: "npm-shrinkwrap.json", label: "lockfile changed" },
+  { pattern: "**/npm-shrinkwrap.json", label: "lockfile changed" },
+  { pattern: "**/pnpm-workspace.yaml", label: "workspace config changed" },
+  { pattern: "**/*.lock", label: "lockfile changed" },
+  { pattern: "**/*.lockb", label: "lockfile changed" },
+  { pattern: "**/go.sum", label: "lockfile changed" },
+  { pattern: "**/tsconfig*.json", label: "tsconfig changed" },
+  { pattern: "**/jsconfig*.json", label: "jsconfig changed" },
+  { pattern: "**/vitest.config.*", label: "vitest config changed" },
+  { pattern: "**/vitest.workspace.*", label: "vitest workspace changed" },
+  { pattern: "**/vite.config.*", label: "vite config changed" },
+  { pattern: "**/jest.config.*", label: "jest config changed" },
+  { pattern: "**/jest.setup.*", label: "jest setup changed" },
+  { pattern: "**/eslint.config.*", label: "eslint config changed" },
+  { pattern: "**/.eslintrc*", label: "eslint config changed" },
+  { pattern: "**/.eslintignore", label: "eslint ignore changed" },
+  { pattern: "**/next.config.*", label: "next config changed" },
+  { pattern: "**/playwright.config.*", label: "playwright config changed" },
+  { pattern: "**/babel.config.*", label: "babel config changed" },
+  { pattern: "**/.babelrc*", label: "babel config changed" },
+  { pattern: "**/postcss.config.*", label: "postcss config changed" },
+  { pattern: "**/tailwind.config.*", label: "tailwind config changed" },
+  { pattern: "**/turbo.json", label: "turbo config changed" },
+  { pattern: "**/nx.json", label: "nx config changed" },
+  { pattern: "**/pyproject.toml", label: "python config changed" },
+  { pattern: "**/pytest.ini", label: "pytest config changed" },
+  { pattern: "**/setup.cfg", label: "python config changed" },
+  { pattern: "**/.env", label: "env file changed" },
+  { pattern: "**/.env.*", label: "env file changed", ignoreNames: [".env.example", ".env.sample", ".env.template"] },
+  { pattern: "**/__mocks__/**", label: "shared mock changed" },
+  { pattern: "**/fixtures/**", label: "shared fixture changed" },
+  { pattern: "**/test-fixtures/**", label: "shared fixture changed" },
+  { pattern: "**/test-setup*", label: "test setup changed" },
+  { pattern: "**/setupTests*", label: "test setup changed" },
+  { pattern: "**/test/setup*", label: "test setup changed" },
+  { pattern: "**/tests/setup*", label: "test setup changed" },
+  { pattern: "**/vitest.setup.*", label: "vitest setup changed" },
+]);
+
+export function matchesBaselineFullRerunPath(relPath) {
+  const norm = normalizeRelPosix(relPath);
+  if (!norm) return { match: false, reason: null };
+  if (norm.startsWith("../") || path.isAbsolute(norm)) {
+    return { match: true, reason: `outside-repo file changed (${norm})` };
+  }
+  const baseName = path.posix.basename(norm);
+  for (const rule of DEFAULT_BASELINE_FULL_RERUN_RULES) {
+    if (Array.isArray(rule.ignoreNames) && rule.ignoreNames.includes(baseName)) continue;
+    try {
+      if (globToRegExp(rule.pattern).test(norm)) {
+        return { match: true, reason: `${rule.label} (${norm})` };
+      }
+    } catch { /* ignore invalid pattern */ }
+  }
+  return { match: false, reason: null };
+}
+
+export function diffBaselineTreeSnapshots(prevSnapshot, curSnapshot, repoRoot = null) {
+  if (!prevSnapshot || typeof prevSnapshot !== "object" || !curSnapshot || typeof curSnapshot !== "object") {
+    return { ok: false, reason: "missing_tree_snapshot", changedFiles: [], deletedOrRenamed: [] };
+  }
+  if (prevSnapshot.isGit !== true || curSnapshot.isGit !== true) {
+    return { ok: false, reason: "non_git_repo", changedFiles: [], deletedOrRenamed: [] };
+  }
+  if (!prevSnapshot.head || !curSnapshot.head) {
+    return { ok: false, reason: "missing_head", changedFiles: [], deletedOrRenamed: [] };
+  }
+  if ((prevSnapshot.head === "UNBORN") !== (curSnapshot.head === "UNBORN")) {
+    return { ok: false, reason: "unborn_head_changed", changedFiles: [], deletedOrRenamed: [] };
+  }
+
+  const prevDirty = prevSnapshot.dirty && typeof prevSnapshot.dirty === "object" ? prevSnapshot.dirty : {};
+  const curDirty = curSnapshot.dirty && typeof curSnapshot.dirty === "object" ? curSnapshot.dirty : {};
+  const changed = new Set();
+  const deletedOrRenamed = new Set();
+  const committedChanged = new Set();
+
+  if (prevSnapshot.head !== curSnapshot.head) {
+    if (!repoRoot) {
+      return { ok: false, reason: "missing_repo_root_for_head_diff", changedFiles: [], deletedOrRenamed: [] };
+    }
+    let diffRaw = "";
+    try {
+      diffRaw = execFileSync("git", ["diff", "--name-status", "-z", prevSnapshot.head, curSnapshot.head], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        maxBuffer: 32 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      return { ok: false, reason: "git_diff_failed", changedFiles: [], deletedOrRenamed: [] };
+    }
+    const tokens = diffRaw.split("\0");
+    for (let i = 0; i < tokens.length; i++) {
+      const status = tokens[i];
+      if (!status) continue;
+      const code = status[0];
+      if (code === "R" || code === "C") {
+        const fromPath = normalizeRelPosix(tokens[++i] || "");
+        const toPath = normalizeRelPosix(tokens[++i] || "");
+        if (fromPath && !isAutopilotInternalPath(fromPath)) {
+          committedChanged.add(fromPath);
+          if (code === "R") deletedOrRenamed.add(fromPath);
+        }
+        if (toPath && !isAutopilotInternalPath(toPath)) {
+          committedChanged.add(toPath);
+          if (code === "R") deletedOrRenamed.add(toPath);
+        }
+      } else {
+        const filePath = normalizeRelPosix(tokens[++i] || "");
+        if (filePath && !isAutopilotInternalPath(filePath)) {
+          committedChanged.add(filePath);
+          if (code === "D") deletedOrRenamed.add(filePath);
+        }
+      }
+    }
+    for (const p of committedChanged) changed.add(p);
+  }
+
+  for (const [rawPath, cur] of Object.entries(curDirty)) {
+    const relPath = normalizeRelPosix(rawPath);
+    if (!relPath || isAutopilotInternalPath(relPath)) continue;
+    const prev = prevDirty[relPath];
+    if (
+      committedChanged.has(relPath) ||
+      !prev ||
+      prev.hash !== cur?.hash ||
+      prev.deleted !== cur?.deleted ||
+      prev.renamed !== cur?.renamed ||
+      prev.from !== cur?.from
+    ) {
+      changed.add(relPath);
+      if (cur?.deleted || cur?.renamed) deletedOrRenamed.add(relPath);
+      if (cur?.from) {
+        changed.add(cur.from);
+        deletedOrRenamed.add(cur.from);
+      }
+    }
+  }
+
+  for (const [rawPath, prev] of Object.entries(prevDirty)) {
+    const relPath = normalizeRelPosix(rawPath);
+    if (!relPath || isAutopilotInternalPath(relPath)) continue;
+    if (committedChanged.has(relPath) || Object.prototype.hasOwnProperty.call(curDirty, relPath)) continue;
+    changed.add(relPath);
+    if (prev?.from) changed.add(prev.from);
+    if (!prev?.deleted && repoRoot && !fs.existsSync(path.join(repoRoot, relPath))) {
+      deletedOrRenamed.add(relPath);
+    }
+  }
+
+  return {
+    ok: true,
+    headChanged: prevSnapshot.head !== curSnapshot.head,
+    changedFiles: [...changed].sort(),
+    deletedOrRenamed: [...deletedOrRenamed].sort(),
+  };
+}
+
+function isFailingTestFileToken(token) {
+  if (typeof token !== "string") return false;
+  const t = token.trim();
+  if (!t || t.startsWith("-") || t.includes("=")) return false;
+  if (/^(?:Tests?|Files?|Duration|Start|Time|Error)$/i.test(t)) return false;
+  return t.includes("/") || /\.(?:test|spec)\.[^.\s/]+$/i.test(t) || /^test-[^.\s/]+\.[cm]?[jt]sx?$/i.test(t);
+}
+
+// Extract failing test file paths from a vitest/jest command log.
+// Fails closed (`parseable: false`) when no failing files can be parsed,
+// when the run was truncated (`--max-failures`), or when summary counts report
+// more failed files than were parsed.
+export function extractBaselineFailingTestFiles(command, logText, repoRoot = null) {
+  const clean = stripAnsi(logText);
+  if (!clean.trim()) {
+    return { parseable: false, files: [], reason: "empty_log" };
+  }
+
+  const files = [];
+  const seen = new Set();
+  const addFile = (raw) => {
+    const norm = normalizeDiagnosticPath(String(raw || "").replace(/:\d+(?::\d+)?$/, ""), repoRoot);
+    if (!norm || !isFailingTestFileToken(norm)) return;
+    if (seen.has(norm)) return;
+    seen.add(norm);
+    files.push(norm);
+  };
+
+  let truncated = false;
+  try {
+    const extracted = extractGateTestFailures(clean);
+    if (extracted?.truncated) truncated = true;
+    for (const f of extracted?.failures || []) {
+      addFile(f?.file);
+    }
+  } catch { /* fallback below */ }
+
+  let summaryFailedFiles = 0;
+  try {
+    const vitest = parseVitestGateLog(clean);
+    if (vitest) {
+      summaryFailedFiles = vitest.summary?.files?.failed ?? 0;
+      for (const f of vitest.failedFiles || []) addFile(f);
+      for (const d of vitest.failureDetails || []) addFile(d?.file);
+    }
+  } catch { /* fallback below */ }
+
+  // Direct line scan for `FAIL <file>`, `FAIL <file> > ...`, `× <file> > ...`, `❯ <file> (N tests...)`
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const failMatch = line.match(/^FAIL\s+(?:\|[^|]+\|\s+)?(\S+)(?:\s+(\S+))?(?:\s+>\s+.+)?$/);
+    if (failMatch) {
+      if (isFailingTestFileToken(failMatch[1])) addFile(failMatch[1]);
+      else if (failMatch[2] && isFailingTestFileToken(failMatch[2])) addFile(failMatch[2]);
+      continue;
+    }
+    const crossSuiteMatch = line.match(/^[×✕✗]\s+(?:\|[^|]+\|\s+)?(\S+)\s+>\s+.+$/);
+    if (crossSuiteMatch && isFailingTestFileToken(crossSuiteMatch[1])) {
+      addFile(crossSuiteMatch[1]);
+      continue;
+    }
+    const vitestHeaderMatch = line.match(/^[×✕✗❯]\s+(?:\|([^|]+)\|\s+|(\S+)\s+)?(\S+)\s+\(\d+\s+test/i);
+    if (vitestHeaderMatch && isFailingTestFileToken(vitestHeaderMatch[3])) {
+      addFile(vitestHeaderMatch[3]);
+    }
+  }
+
+  if (truncated) {
+    return { parseable: false, files, reason: "truncated" };
+  }
+  if (files.length === 0) {
+    return { parseable: false, files: [], reason: "unparseable_output" };
+  }
+  if (summaryFailedFiles > 0 && files.length < summaryFailedFiles) {
+    return { parseable: false, files, reason: "incomplete_file_list" };
+  }
+  if (/Unhandled Errors?|Unhandled Rejection|Uncaught Exception/i.test(clean) && summaryFailedFiles === 0) {
+    return { parseable: false, files, reason: "unhandled_error" };
+  }
+  return { parseable: true, files, reason: null };
+}
+
+function tokenizeSimpleShellCommand(command) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        cur += command[++i];
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (quote) return null;
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function unquoteShellToken(tok) {
+  if ((tok.startsWith('"') && tok.endsWith('"')) || (tok.startsWith("'") && tok.endsWith("'"))) {
+    return tok.slice(1, -1);
+  }
+  return tok;
+}
+
+function quoteShellFileList(files) {
+  if (!Array.isArray(files) || !files.length) return null;
+  const out = [];
+  for (const raw of files) {
+    const norm = normalizeRelPosix(raw);
+    if (!norm || !SAFE_TARGET_FILE_PATH_RE.test(norm)) return null;
+    const safePath = norm.startsWith("-") ? `./${norm}` : norm;
+    out.push(`"${safePath}"`);
+  }
+  return out.join(" ");
+}
+
+function resolveSimpleScriptCommand(command, repoRoot, depth = 0) {
+  if (depth > 2 || typeof command !== "string") return null;
+  const trimmed = command.trim();
+  if (!trimmed || TARGET_SHELL_META_RE.test(trimmed)) return null;
+  const tokens = tokenizeSimpleShellCommand(trimmed);
+  if (!tokens || !tokens.length) return null;
+  const w0 = path.posix.basename(unquoteShellToken(tokens[0]).replace(/\\/g, "/"));
+  if (!repoRoot) return trimmed;
+
+  // Resolve simple `npm test` / `npm run <script>` / `pnpm test` / `yarn test` via package.json
+  let scriptName = null;
+  let extraArgs = [];
+  if (w0 === "npm") {
+    if (tokens[1] === "test" && (tokens.length === 2 || tokens[2] === "--")) {
+      scriptName = "test";
+      extraArgs = tokens[2] === "--" ? tokens.slice(3) : [];
+    } else if (tokens[1] === "run" && tokens[2] && (tokens.length === 3 || tokens[3] === "--")) {
+      scriptName = unquoteShellToken(tokens[2]);
+      extraArgs = tokens[3] === "--" ? tokens.slice(4) : [];
+    }
+  } else if (w0 === "pnpm" && tokens.length === 2 && tokens[1] === "test") {
+    scriptName = "test";
+  } else if (w0 === "yarn" && tokens.length === 2 && tokens[1] === "test") {
+    scriptName = "test";
+  }
+
+  if (!scriptName) return trimmed;
+  const pkg = readPackageJsonSafe(repoRoot);
+  const body = pkg?.scripts?.[scriptName];
+  if (typeof body !== "string" || !body.trim() || TARGET_SHELL_META_RE.test(body)) return null;
+  const combined = extraArgs.length ? `${body.trim()} ${extraArgs.join(" ")}` : body.trim();
+  return resolveSimpleScriptCommand(combined, repoRoot, depth + 1);
+}
+
+const VITEST_VALUE_OPTIONS = new Set([
+  "--exclude", "--config", "-c", "--root", "-r", "--dir",
+  "--reporter", "--outputFile", "--environment", "--pool",
+  "--maxWorkers", "--minWorkers", "--maxConcurrency", "--testTimeout",
+  "--hookTimeout", "--teardownTimeout", "--shard", "--project",
+  "--mode", "--bail", "--retry", "--sequence",
+]);
+const VITEST_DROP_VALUE_OPTIONS = new Set(["--shard", "--changed", "--related"]);
+const VITEST_DROP_BOOL_OPTIONS = new Set(["--coverage", "--watch"]);
+
+const JEST_VALUE_OPTIONS = new Set([
+  "--config", "-c", "--testPathIgnorePatterns", "--testNamePattern", "-t",
+  "--projects", "--maxWorkers", "-w", "--reporters", "--setupFilesAfterEnv",
+  "--testEnvironment", "--testTimeout", "--rootDir", "--shard",
+]);
+const JEST_DROP_VALUE_OPTIONS = new Set(["--shard"]);
+const JEST_DROP_BOOL_OPTIONS = new Set(["--watch", "--watchAll", "--coverage", "--findRelatedTests", "--runTestsByPath"]);
+
+export function deriveTargetedTestCommands({ command, failingTestFiles = [], changedFiles = [], repoRoot = null } = {}) {
+  if (typeof command !== "string" || !command.trim()) return null;
+  const cleanFailing = [...new Set((Array.isArray(failingTestFiles) ? failingTestFiles : []).map(normalizeRelPosix).filter(Boolean))];
+  if (!cleanFailing.length) return null;
+  if (repoRoot) {
+    for (const f of cleanFailing) {
+      if (!fs.existsSync(path.join(repoRoot, f))) return null;
+    }
+  }
+  const failingArg = quoteShellFileList(cleanFailing);
+  if (!failingArg) return null;
+
+  const cleanChanged = [...new Set((Array.isArray(changedFiles) ? changedFiles : [])
+    .map(normalizeRelPosix)
+    .filter((f) => f && (!repoRoot || fs.existsSync(path.join(repoRoot, f)))))]
+    .sort();
+  const changedArg = cleanChanged.length ? quoteShellFileList(cleanChanged) : null;
+  if (cleanChanged.length && !changedArg) return null;
+
+  const resolved = resolveSimpleScriptCommand(command, repoRoot);
+  if (!resolved) return null;
+  const tokens = tokenizeSimpleShellCommand(resolved);
+  if (!tokens || !tokens.length) return null;
+
+  let idx = 0;
+  const prefix = [];
+  while (idx < tokens.length && /^[a-zA-Z_][a-zA-Z0-9_]*=/.test(tokens[idx])) {
+    prefix.push(tokens[idx++]);
+  }
+  if (tokens[idx] === "npx" || tokens[idx] === "yarn" || tokens[idx] === "bunx") {
+    prefix.push(tokens[idx++]);
+  } else if (tokens[idx] === "pnpm" && tokens[idx + 1] === "exec") {
+    prefix.push(tokens[idx++], tokens[idx++]);
+  } else if (tokens[idx] === "pnpm" && (tokens[idx + 1] === "vitest" || tokens[idx + 1] === "jest")) {
+    prefix.push(tokens[idx++]);
+  }
+
+  const bin = tokens[idx];
+  if (!bin) return null;
+  const unquotedBin = unquoteShellToken(bin).replace(/\\/g, "/");
+  const isVitest = /^(?:\.\/node_modules\/\.bin\/)?vitest$/.test(unquotedBin);
+  const isJest = /^(?:\.\/node_modules\/\.bin\/)?jest$/.test(unquotedBin);
+  if (!isVitest && !isJest) return null;
+  idx += 1;
+
+  if (isVitest) {
+    let sawRun = false;
+    const keptFlags = [];
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if ((tok === "run" || tok === "--run") && !sawRun) {
+        sawRun = true;
+        idx += 1;
+        continue;
+      }
+      if (tok === "--run") {
+        idx += 1;
+        continue;
+      }
+      if (!tok.startsWith("-")) {
+        return null;
+      }
+      const eqIdx = tok.indexOf("=");
+      if (eqIdx > 0) {
+        const optName = tok.slice(0, eqIdx);
+        if (!VITEST_DROP_VALUE_OPTIONS.has(optName)) keptFlags.push(tok);
+        idx += 1;
+        continue;
+      }
+      if (VITEST_VALUE_OPTIONS.has(tok)) {
+        const val = tokens[idx + 1];
+        if (!val || val.startsWith("-")) return null;
+        if (!VITEST_DROP_VALUE_OPTIONS.has(tok)) keptFlags.push(tok, val);
+        idx += 2;
+        continue;
+      }
+      if (!VITEST_DROP_BOOL_OPTIONS.has(tok)) keptFlags.push(tok);
+      idx += 1;
+    }
+    if (!sawRun) return null;
+    const failingCmd = [...prefix, bin, "run", ...keptFlags, failingArg].join(" ");
+    const commands = [failingCmd];
+    if (changedArg) {
+      const relatedFlags = [...keptFlags];
+      if (!relatedFlags.includes("--passWithNoTests")) relatedFlags.push("--passWithNoTests");
+      const relatedCmd = [...prefix, bin, "related", changedArg, "--run", ...relatedFlags].join(" ");
+      commands.push(relatedCmd);
+    }
+    return { runner: "vitest", commands, failingFiles: cleanFailing, relatedFiles: cleanChanged };
+  }
+
+  // Jest
+  const keptFlags = [];
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (!tok.startsWith("-")) return null;
+    const eqIdx = tok.indexOf("=");
+    if (eqIdx > 0) {
+      const optName = tok.slice(0, eqIdx);
+      if (!JEST_DROP_VALUE_OPTIONS.has(optName) && !/^--watchAll=/.test(tok)) keptFlags.push(tok);
+      idx += 1;
+      continue;
+    }
+    if (JEST_VALUE_OPTIONS.has(tok)) {
+      const val = tokens[idx + 1];
+      if (!val || val.startsWith("-")) return null;
+      if (!JEST_DROP_VALUE_OPTIONS.has(tok)) keptFlags.push(tok, val);
+      idx += 2;
+      continue;
+    }
+    if (!JEST_DROP_BOOL_OPTIONS.has(tok)) keptFlags.push(tok);
+    idx += 1;
+  }
+  const failingCmd = [...prefix, bin, ...keptFlags, "--runTestsByPath", failingArg].join(" ");
+  const commands = [failingCmd];
+  if (changedArg) {
+    const relatedFlags = [...keptFlags];
+    if (!relatedFlags.includes("--passWithNoTests")) relatedFlags.push("--passWithNoTests");
+    const relatedCmd = [...prefix, bin, ...relatedFlags, "--findRelatedTests", changedArg].join(" ");
+    commands.push(relatedCmd);
+  }
+  return { runner: "jest", commands, failingFiles: cleanFailing, relatedFiles: cleanChanged };
+}
+
+// Plan what to run when `ap run` resumes after `baseline_red`.
+// Returns `{ mode: "full_rerun", reason, changedFiles }` or
+// `{ mode: "reuse", reason: "eligible", changedFiles, actions }`.
+export function planBaselineRedResume({
+  config = {},
+  prevBaselineCheck = null,
+  entries = [],
+  repoRoot = null,
+  currentSnapshot = null,
+  configDigest = null,
+  readLog = defaultReadLog,
+} = {}) {
+  if (!isBaselineReuseOnResumeEnabled(config)) {
+    return { mode: "full_rerun", reason: "baseline_reuse_on_resume is off in config", changedFiles: [] };
+  }
+  if (!prevBaselineCheck || typeof prevBaselineCheck !== "object" || prevBaselineCheck.status !== "failed") {
+    return { mode: "full_rerun", reason: "no_previous_failure", changedFiles: [] };
+  }
+  const prevResults = Array.isArray(prevBaselineCheck.results) ? prevBaselineCheck.results : [];
+  if (!prevResults.length) {
+    return { mode: "full_rerun", reason: "missing_previous_results", changedFiles: [] };
+  }
+  const list = Array.isArray(entries) ? entries : [];
+  if (!list.length) {
+    return { mode: "full_rerun", reason: "no_entries", changedFiles: [] };
+  }
+  if (prevBaselineCheck.configDigest && configDigest && prevBaselineCheck.configDigest !== configDigest) {
+    return { mode: "full_rerun", reason: "baseline commands or config changed", changedFiles: [] };
+  }
+  if (prevResults.length !== list.length || list.some((e, i) => prevResults[i]?.command !== e.command)) {
+    return { mode: "full_rerun", reason: "baseline commands changed", changedFiles: [] };
+  }
+
+  const snapshotNow = currentSnapshot || (repoRoot ? captureBaselineTreeSnapshot(repoRoot) : null);
+  const diff = diffBaselineTreeSnapshots(prevBaselineCheck.treeSnapshot, snapshotNow, repoRoot);
+  if (!diff.ok) {
+    return { mode: "full_rerun", reason: diff.reason, changedFiles: [] };
+  }
+  if (!diff.changedFiles.length) {
+    return { mode: "full_rerun", reason: "no changes since failed baseline", changedFiles: [] };
+  }
+
+  for (const relPath of diff.changedFiles) {
+    const check = matchesBaselineFullRerunPath(relPath);
+    if (check.match) {
+      return { mode: "full_rerun", reason: check.reason, changedFiles: diff.changedFiles };
+    }
+  }
+
+  const actions = list.map((entry, idx) => {
+    const prev = prevResults[idx];
+    if (prev && prev.ok === true) {
+      return {
+        index: idx,
+        command: entry.command,
+        kind: entry.kind || "gate",
+        action: "reused",
+        reason: "passed in previous baseline run",
+        savedResult: prev,
+      };
+    }
+    const cmdKind = classifyGateCommandKind(entry.command);
+    if (prev && cmdKind === "test") {
+      let failingFiles = Array.isArray(prev.failingTestFiles) ? prev.failingTestFiles : null;
+      let parseable = typeof prev.failingTestFilesParseable === "boolean" ? prev.failingTestFilesParseable : null;
+      if (!failingFiles || parseable === null) {
+        const logText = (prev.logFile ? readLog(prev.logFile) : "") || String(prev.tail || "");
+        const parsed = extractBaselineFailingTestFiles(entry.command, logText, repoRoot);
+        failingFiles = parsed.files;
+        parseable = parsed.parseable;
+      }
+      if (parseable && failingFiles.length > 0) {
+        const targeted = deriveTargetedTestCommands({
+          command: entry.command,
+          failingTestFiles: failingFiles,
+          changedFiles: diff.changedFiles,
+          repoRoot,
+        });
+        if (targeted) {
+          return {
+            index: idx,
+            command: entry.command,
+            kind: entry.kind || "gate",
+            action: "targeted",
+            targetedCommands: targeted.commands,
+            failingFiles: targeted.failingFiles,
+            relatedFiles: targeted.relatedFiles,
+            reason: `${targeted.failingFiles.length} failing + ${targeted.relatedFiles.length} changed`,
+          };
+        }
+        return {
+          index: idx,
+          command: entry.command,
+          kind: entry.kind || "gate",
+          action: "rerun",
+          reason: "runner cannot be targeted",
+        };
+      }
+      return {
+        index: idx,
+        command: entry.command,
+        kind: entry.kind || "gate",
+        action: "rerun",
+        reason: "previous failure unparseable",
+      };
+    }
+    return {
+      index: idx,
+      command: entry.command,
+      kind: entry.kind || "gate",
+      action: "rerun",
+      reason: prev?.infra ? "previous infra failure" : "failed in previous baseline run",
+    };
+  });
+
+  return {
+    mode: "reuse",
+    reason: "eligible",
+    changedFiles: diff.changedFiles,
+    actions,
+  };
 }

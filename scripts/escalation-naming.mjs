@@ -37,6 +37,69 @@ function formatLocalTime(isoString) {
   }
 }
 
+function extractProviderErrorMeta(evidence) {
+  const meta = {
+    role: null,
+    adapter: null,
+    model: null,
+    status: null,
+    errorCode: null,
+    reason: null,
+    message: null,
+    detail: null,
+    fallbacksExhausted: null,
+    retryExhausted: null,
+  };
+  for (const entry of Array.isArray(evidence) ? evidence : []) {
+    if (!entry || typeof entry !== "object") continue;
+    if (meta.role == null && typeof entry.role === "string" && entry.role) meta.role = entry.role;
+    const rawAdapter = entry.adapter ?? entry.provider;
+    if (meta.adapter == null && typeof rawAdapter === "string" && rawAdapter) meta.adapter = rawAdapter;
+    if (meta.model == null && typeof entry.model === "string" && entry.model) meta.model = entry.model;
+    if (meta.status == null && typeof entry.status === "string" && entry.status) meta.status = entry.status;
+    if (meta.errorCode == null && Number.isFinite(Number(entry.errorCode))) meta.errorCode = Number(entry.errorCode);
+    if (meta.reason == null && typeof entry.reason === "string" && entry.reason) meta.reason = entry.reason;
+    if (meta.message == null && typeof entry.message === "string" && entry.message) meta.message = entry.message;
+    if (meta.detail == null && typeof entry.detail === "string" && entry.detail) meta.detail = entry.detail;
+    if (typeof entry.fallbacksExhausted === "boolean") meta.fallbacksExhausted = entry.fallbacksExhausted;
+    if (typeof entry.retryExhausted === "boolean") meta.retryExhausted = entry.retryExhausted;
+  }
+  return meta;
+}
+
+export function formatProviderErrorCause(failure, { roleName = null, adapter = null, model = null, retryExhausted = null, fallbacksExhausted = null } = {}) {
+  const meta = extractProviderErrorMeta(failure?.evidence);
+  const effAdapter = adapter || meta.adapter || null;
+  const effModel = model || meta.model || null;
+  const effRetryExhausted = retryExhausted !== null ? retryExhausted : meta.retryExhausted;
+  const effFallbacksExhausted = fallbacksExhausted !== null ? fallbacksExhausted : meta.fallbacksExhausted;
+  const cli = effAdapter === "antigravity" ? "agy" : effAdapter;
+  let errSummary = null;
+  if (meta.status && meta.errorCode != null) {
+    errSummary = `${meta.status} (code ${meta.errorCode})`;
+  } else if (meta.status) {
+    errSummary = meta.status;
+  } else if (meta.errorCode != null) {
+    errSummary = `code ${meta.errorCode}`;
+  } else if (meta.message) {
+    const firstLine = meta.message.split(/\r?\n/)[0].trim();
+    errSummary = firstLine.length > 160 ? `${firstLine.slice(0, 160).trimEnd()}…` : firstLine;
+  } else {
+    errSummary = meta.reason || "provider error";
+  }
+  const modelPart = effModel ? ` (${effModel})` : "";
+  const fromPart = cli ? ` from ${cli}${modelPart}` : (effModel ? ` (${effModel})` : "");
+  let exhaustionNote = "";
+  if (effFallbacksExhausted === true) {
+    exhaustionNote = effRetryExhausted === false ? "fallback exhausted" : "retry + fallback exhausted";
+  } else if (effRetryExhausted === true) {
+    exhaustionNote = "retry exhausted, no fallback configured";
+  } else if (effFallbacksExhausted === false) {
+    exhaustionNote = "no fallback configured";
+  }
+  return `${errSummary}${fromPart}${exhaustionNote ? `; ${exhaustionNote}` : ""}`;
+}
+
 export function decideEscalationName({failureClass, retryable, used, limit, budget, evidence} = {}) {
   // Required, because the non-retryable branch names it in the detail.
   if (typeof failureClass !== "string" || failureClass === "") {
@@ -166,9 +229,22 @@ export function decideEscalationName({failureClass, retryable, used, limit, budg
     return {step: "non_retryable_failure", detail: "failure is outside a retry budget"};
   }
   if (failureClass === "PROVIDER_ERROR") {
-    const exhausted = Array.isArray(evidence) && evidence.some(e => e && typeof e === "object" && e.fallbacksExhausted === true);
+    const meta = extractProviderErrorMeta(evidence);
+    const exhausted = meta.fallbacksExhausted === true;
     const left = exhausted ? "no fallback left (all configured/discovered fallbacks tried)" : "no fallback model is available";
-    return {step: "provider_error_escalation", detail: `PROVIDER_ERROR: the provider reported an unexpected server error (opencode UnknownError) and ${left} (${used}/${limit} retries used); retry later or configure a fallback`};
+    const hasProviderContext = Boolean(meta.status || meta.errorCode != null || meta.adapter || meta.model || meta.detail || meta.role);
+    if (!hasProviderContext) {
+      return {step: "provider_error_escalation", detail: `PROVIDER_ERROR: the provider reported an unexpected server error (opencode UnknownError) and ${left} (${used}/${limit} retries used); retry later or configure a fallback`};
+    }
+    const cause = meta.detail || formatProviderErrorCause({evidence}, {
+      roleName: meta.role,
+      adapter: meta.adapter,
+      model: meta.model,
+      retryExhausted: meta.retryExhausted,
+      fallbacksExhausted: meta.fallbacksExhausted,
+    });
+    const prefix = meta.role ? `${meta.role} provider error` : "provider error";
+    return {step: "provider_error_escalation", detail: `PROVIDER_ERROR (${prefix}: ${cause}) — ${left}`};
   }
   if (used >= limit) {
     return {step: `${budget}_exhausted`, detail: `${budget} exhausted (${used}/${limit})`};

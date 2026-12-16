@@ -34,9 +34,12 @@
   setup decides this from the runtime mode (no network inside WSL; with network
   in Windows Compatibility, which cannot isolate it) and prints its choice; on
   macOS it asks once whether gates may run without this isolation.
-- **App server for the gate.** With `tests.app_server` set, the gate starts the
-  configured server (its own process group, free port) before the gate commands
-  and always stops it afterwards, also on SIGTERM / `ap stop`. Values from its
+- **App server for the gate.** With `tests.app_server` set, the baseline check
+  runs without starting it, and the gate starts the configured server (its own
+  process group, free port) only for commands that need it (tests,
+  `e2e`/Playwright/Cypress, or commands using `APP_BASE_URL`/`PORT`), stops it
+  and cleans its stale generated directories before static checks (`type-check`,
+  `lint`, `build`), and always stops it afterwards, also on SIGTERM / `ap stop`. Values from its
   `env_file` and `env` are passed to the server process only: they are not given
   to gate commands and are masked by variable name in any server output the gate
   records. The server starts inside a fresh network namespace (`unshare -Urn`

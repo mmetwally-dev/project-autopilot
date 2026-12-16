@@ -152,8 +152,22 @@ export function extractExhaustedUntilIso(evidence, nowMs = Date.now()) {
         return new Date(baseMs + ms).toISOString();
       }
     }
-    for (const txt of [item.message, item.text, item.event?.text, item.event?.error?.message, item.event?.error?.data?.message]) {
+    for (const txt of [item.message, item.text, item.event?.text, item.event?.message, item.event?.result?.error, item.event?.result?.message, item.event?.error, item.event?.error?.message, item.event?.error?.data?.message]) {
       if (typeof txt !== "string" || !txt) continue;
+      const duration = txt.match(/\bresets? in\s+(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s\b)?/i);
+      if (duration && (duration[1] || duration[2] || duration[3])) {
+        const ms = (Number(duration[1] || 0) * 3600 + Number(duration[2] || 0) * 60 + Number(duration[3] || 0)) * 1000;
+        if (ms > 0 && Number.isFinite(new Date(baseMs + ms).getTime())) return new Date(baseMs + ms).toISOString();
+      }
+      const clock = txt.match(/\btry again at\s+(\d{1,2}):(\d{2})\s*(AM|PM)\b/i);
+      if (clock && Number(clock[1]) >= 1 && Number(clock[1]) <= 12 && Number(clock[2]) < 60) {
+        const reset = new Date(baseMs);
+        reset.setHours(Number(clock[1]) % 12 + (clock[3].toUpperCase() === "PM" ? 12 : 0), Number(clock[2]), 0, 0);
+        if (reset.getTime() <= baseMs) reset.setDate(reset.getDate() + 1);
+        return reset.toISOString();
+      }
+      const timestamp = txt.match(/\bresets? at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))/i);
+      if (timestamp && Number.isFinite(Date.parse(timestamp[1]))) return new Date(Date.parse(timestamp[1])).toISOString();
       const m = txt.match(/["']?retryAfterMs["']?\s*[:=]\s*(\d+)/i);
       if (m) {
         const ms = Number(m[1]);

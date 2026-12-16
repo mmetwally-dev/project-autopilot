@@ -1293,7 +1293,8 @@
         "pause_for_plan_approval": false,
         "parallel_independent_tasks": false,
         "use_worktrees": true,
-        "commit_by_human": true
+        "commit_by_human": true,
+        "mission_record_dir": "autopilot-missions"
       },
       "properties": {
         "plan_review": {
@@ -1360,6 +1361,14 @@
           "type": "boolean",
           "description": "Stop at \"ready to commit\" and let you commit; false is not supported because Autopilot never commits.",
           "default": true
+        },
+        "mission_record_dir": {
+          "type": [
+            "string",
+            "boolean"
+          ],
+          "description": "Tracked folder at the repository root where completed and cancelled missions copy small decision files (DECISIONS.md, REPORT.md, and for standalone SPEC/CODEMAP/PLAN/TASKS) plus a README.md index; \"\" or false turns it off. Default \"autopilot-missions\".",
+          "default": "autopilot-missions"
         }
       },
       "additionalProperties": false,
@@ -1374,6 +1383,7 @@
         "gate_commands": [],
         "final_gate_commands": [],
         "baseline_check": true,
+        "baseline_reuse_on_resume": true,
         "baseline_extra_commands": [],
         "baseline_skip": [],
         "retry_gate": "full",
@@ -1451,6 +1461,11 @@
         "baseline_check": {
           "type": "boolean",
           "description": "Run the mission-start baseline check before planning or implementation (true); false skips it.",
+          "default": true
+        },
+        "baseline_reuse_on_resume": {
+          "type": "boolean",
+          "description": "On `ap run` resume after `baseline_red`, reuse checks that passed previously and run targeted tests for failed vitest/jest checks (true, default) when no package/lockfile/config files changed; false always re-runs the whole baseline.",
           "default": true
         },
         "baseline_extra_commands": {

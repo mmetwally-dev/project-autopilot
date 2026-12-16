@@ -411,6 +411,25 @@ export function classifyRedGate({ gate, logText = null, readLog = defaultReadLog
     };
   }
 
+  const isOomKillResult = (r) => Boolean(
+    r && r.ok === false && !r.timedOut && !r.shellBlocked &&
+    (r.signal === "SIGKILL" || r.exitCode === 137 || r.reason === "out-of-memory")
+  );
+  if ((!gate.timedOut && !gate.shellBlocked && (gate.reason === "out-of-memory" || gate.signal === "SIGKILL" || gate.exitCode === 137))
+    || failedResults.some(isOomKillResult)) {
+    return {
+      classification: "BLOCKING",
+      reason: "out of memory (killed)",
+      infrastructure: true,
+      infraReason: "out of memory (killed)",
+      failedCommands,
+      failures: [],
+      fileCount: 0,
+      checkCount: 0,
+      truncated: false,
+    };
+  }
+
   if (failedResults.length === 0) {
     return {
       classification: "BLOCKING",

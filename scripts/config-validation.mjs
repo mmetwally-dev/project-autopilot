@@ -564,6 +564,7 @@ const LEGACY_KEY_TARGETS = {
     commands: "tests.gate_commands",
     final_commands: "tests.final_gate_commands",
     baseline_check: "tests.baseline_check",
+    baseline_reuse_on_resume: "tests.baseline_reuse_on_resume",
     baseline_extra_commands: "tests.baseline_extra_commands",
     baseline_skip: "tests.baseline_skip",
     retry_gate: "tests.retry_gate",
@@ -662,12 +663,14 @@ const WORKFLOW_KEYS = new Set([
   "parallel_independent_tasks",
   "use_worktrees",
   "commit_by_human",
+  "mission_record_dir",
 ]);
 
 const TESTS_KEYS = new Set([
   "gate_commands",
   "final_gate_commands",
   "baseline_check",
+  "baseline_reuse_on_resume",
   "baseline_extra_commands",
   "baseline_skip",
   "retry_gate",
@@ -1033,9 +1036,24 @@ function validateWorkflowConfig(workflow, path, errors, warnings) {
   if (!isObject(workflow)) return;
   checkUnknownKeys(workflow, WORKFLOW_KEYS, path, errors, warnings);
   for (const key of WORKFLOW_KEYS) {
-    if (workflow[key] !== undefined) {
-      validateType(workflow[key], "boolean", `${path}.${key}`, errors);
+    if (workflow[key] === undefined) continue;
+    if (key === "mission_record_dir") {
+      const val = workflow[key];
+      if (val === false) continue;
+      if (typeof val !== "string") {
+        errors.push(`${path}.${key}: must be a relative folder path string, "", or false.`);
+        continue;
+      }
+      const trimmed = val.trim();
+      if (trimmed !== "") {
+        const normalized = trimmed.replace(/\\/g, "/");
+        if (normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized) || normalized.split("/").some((p) => p === "..")) {
+          errors.push(`${path}.${key}: must be a relative path inside the repository (no leading slash or '..').`);
+        }
+      }
+      continue;
     }
+    validateType(workflow[key], "boolean", `${path}.${key}`, errors);
   }
   // With both review switches off nothing reviews the work: the per-phase
   // code review is skipped and so is the mission-final review. That is legal
@@ -1133,6 +1151,7 @@ function validateTestsConfig(tests, path, errors, warnings) {
     }
   }
   if (tests.baseline_check !== undefined) validateType(tests.baseline_check, "boolean", `${path}.baseline_check`, errors);
+  if (tests.baseline_reuse_on_resume !== undefined) validateType(tests.baseline_reuse_on_resume, "boolean", `${path}.baseline_reuse_on_resume`, errors);
   if (tests.baseline_extra_commands !== undefined) {
     if (!Array.isArray(tests.baseline_extra_commands)) {
       errors.push(`${path}.baseline_extra_commands: must be an array.`);

@@ -41,7 +41,7 @@ assert.match(continuationBrief,/Do not re-run that command whole/);
 assert.doesNotMatch(JSON.stringify(cutResult),/STRUCTURED_OUTPUT_MISSING/);
 
 // The same batching authority drives standalone and SpecKit: six findings
-// produce two implementer runs (4 + 2), then and only then may review resume.
+// for one owner produce two implementer runs (4 + 2), then review may resume.
 for (const framework of ['standalone','speckit']) {
   const findings = [
     'src/a.js:1: issue 1','src/a.js:2: issue 2','src/a.js:3: issue 3',

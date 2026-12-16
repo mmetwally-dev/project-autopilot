@@ -177,7 +177,12 @@ check(
 check(
   "autopilot.mjs passes withAutopilotExclude(command) at gates loop (runGuardedCommand)",
   autopilotSrc.includes('const commandLabel=opts.commandLabel||"gates.commands";') &&
-    /const cmdRunOpts=\{label:commandLabel,[^\n]*\};[\s\S]{0,200}runGuardedCommand\(repo,withAutopilotExclude\(command\),env,shellGuard,cmdRunOpts\)/.test(autopilotSrc)
+    /const cmdRunOpts=\{label:commandLabel,[^\n]*\};[\s\S]{0,2500}runGuardedCommand\(repo,withAutopilotExclude\(command\),env,shellGuard,cmdRunOpts\)/.test(autopilotSrc)
+);
+check(
+  "autopilot.mjs passes withAutopilotExclude(subCmd) on the baseline targeted re-run path (#585)",
+  /const cmdRunOpts=\{label:commandLabel,[^\n]*\};[\s\S]{0,1200}runGuardedCommand\(repo,withAutopilotExclude\(subCmd\),env,shellGuard,cmdRunOpts\)/.test(autopilotSrc) &&
+    /runGuardedCommand\(repo,withAutopilotExclude\(rc\),env,shellGuard,\{label:"gates\.flaky_rerun"/.test(autopilotSrc)
 );
 check(
   "autopilot.mjs passes withAutopilotExclude(command) at runGatesInCwd (runCommandInCwd)",

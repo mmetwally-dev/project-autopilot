@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import {loadAndMigrateConfig} from "./config-migration.mjs";
 
 import { peekSummary } from "./watch-summary.mjs";
@@ -743,7 +744,26 @@ function deriveForeignMissionState(repo, mission) {
   return base;
 }
 
-export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAlive, phases, policy, events, now, skill, gateLog, ownerAlive: explicitOwnerAlive } = {}) {
+export function readSystemdUnitResult(unit, { spawnSyncFn = spawnSync } = {}) {
+  if (process.platform === "win32" || typeof unit !== "string" || !unit.trim()) return null;
+  try {
+    const r = spawnSyncFn("systemctl", ["--user", "show", unit.trim(), "-p", "Result"], {
+      encoding: "utf8",
+      timeout: 3000,
+      shell: false,
+    });
+    if (!r || r.error || r.status !== 0) return null;
+    const m = String(r.stdout || "").match(/^Result=(.+)$/m);
+    if (!m) return null;
+    const val = m[1].trim();
+    if (!val || val === "success") return null;
+    return val;
+  } catch {
+    return null;
+  }
+}
+
+export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAlive, phases, policy, events, now, skill, gateLog, ownerAlive: explicitOwnerAlive, unit: explicitUnit, readUnitResult, interruptedReason: explicitInterruptedReason } = {}) {
   const d = now ? new Date(now) : new Date();
   const p = (n) => String(n).padStart(2, "0");
   let stamp;
@@ -771,8 +791,9 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
   // disk (readers and the recovery layer see it raw), but the report rows show
   // the label displayStatusLabel computes — a dead-owner/dead-pid "running" run
   // becomes "interrupted (orchestrator not running)".
+  const resolvedIsAlive = isAlive || pidLiveness;
   const runs = annotated.map((r) => {
-    const shown = displayStatusLabel(r, { isAlive: isAlive || pidLiveness, runs: annotated });
+    const shown = displayStatusLabel(r, { isAlive: resolvedIsAlive, runs: annotated });
     return shown === r.status ? r : { ...r, status: shown };
   });
   // A cancelled mission has no current run: without this, detection falls
@@ -859,6 +880,8 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
       }
     }
   } catch {}
+  let ownerRecord = null;
+  try { ownerRecord = readOwnerPid(repo); } catch { ownerRecord = null; }
   let ownerAlive = explicitOwnerAlive;
   if (ownerAlive === undefined) {
     const withFlag = Array.isArray(runs) ? runs.find((r) => typeof r?.ownerAlive === "boolean") : null;
@@ -866,12 +889,44 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
   }
   if (ownerAlive === undefined) {
     try {
-      const o = readOwnerPid(repo);
+      const o = ownerRecord;
       const probe = ownerProbe || ownerPidAlive;
       if (o && Number.isInteger(o.pid) && (o.platform == null || o.platform === process.platform)) {
         ownerAlive = probe(o.pid) === true;
       }
     } catch { /* unknown */ }
+  }
+  const unitName = explicitUnit ?? ownerRecord?.unit ?? state?.detachedUnit ?? null;
+  let interruptedReason = ownerAlive === true ? null : (explicitInterruptedReason ?? null);
+  if (interruptedReason == null && unitName && ownerAlive !== true) {
+    let hasDeadPid = ownerAlive === false;
+    if (!hasDeadPid) {
+      let openBaselinePid = null;
+      let openGatePid = null;
+      let openPrecheckPid = null;
+      for (const e of eventList) {
+        if (!e) continue;
+        if (e.type === "baseline_start") openBaselinePid = e.pid ?? null;
+        else if (e.type === "baseline_result") openBaselinePid = null;
+        else if (e.type === "gate_start") openGatePid = e.pid ?? null;
+        else if (e.type === "gate_result") openGatePid = null;
+        else if (e.type === "precheck_start") openPrecheckPid = e.pid ?? null;
+        else if (e.type === "precheck") openPrecheckPid = null;
+      }
+      const activePids = [];
+      if (openBaselinePid != null) activePids.push(openBaselinePid);
+      if (openGatePid != null) activePids.push(openGatePid);
+      if (openPrecheckPid != null) activePids.push(openPrecheckPid);
+      for (const r of annotated) {
+        if (String(r?.status || "").toLowerCase() === "running" && r?.pid != null) activePids.push(r.pid);
+      }
+      hasDeadPid = activePids.length > 0
+        && !activePids.some((pid) => resolvedIsAlive(pid) === true)
+        && activePids.some((pid) => resolvedIsAlive(pid) === false);
+    }
+    if (hasDeadPid) {
+      interruptedReason = (readUnitResult || readSystemdUnitResult)(unitName);
+    }
   }
   // The open orchestrator gate's log tail is where live test-file progress is
   // written (backlog #35h); a gate_start without a later gate_result is open.
@@ -920,9 +975,10 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
     missionFallback: mission ?? null,
     ownerAlive,
     notRunText: formatNotRunInMissions(config?.gates?.not_run_in_missions),
-    isAlive,
+    isAlive: ownerAlive === true ? isAlive : resolvedIsAlive,
     expectedGateTotal,
     expectedGateLabel,
+    interruptedReason,
   });
   const e2eNote = noE2eReportNote(repo, configResult?.layout ?? null);
   const out = renderReport(model, { stamp });

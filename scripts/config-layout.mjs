@@ -195,11 +195,13 @@ export const DEFAULTS = {
     parallel_independent_tasks: false,
     use_worktrees: true,
     commit_by_human: true,
+    mission_record_dir: "autopilot-missions",
   },
   tests: {
     gate_commands: [],
     final_gate_commands: [],
     baseline_check: true,
+    baseline_reuse_on_resume: true,
     baseline_extra_commands: [],
     baseline_skip: [],
     retry_gate: "full",
@@ -437,6 +439,7 @@ const WORKFLOW_MAP = [
   ["pause_for_plan_approval", "pauseForPlanApproval"],
   ["parallel_independent_tasks", "parallelIndependentTasks"],
   ["use_worktrees", "use_worktrees"],
+  ["mission_record_dir", "mission_record_dir"],
 ];
 
 // safety.* -> workflow.relaySafety.*
@@ -460,6 +463,7 @@ const GATES_MAP = [
   ["gate_commands", "commands"],
   ["final_gate_commands", "final_commands"],
   ["baseline_check", "baseline_check"],
+  ["baseline_reuse_on_resume", "baseline_reuse_on_resume"],
   ["baseline_extra_commands", "baseline_extra_commands"],
   ["baseline_skip", "baseline_skip"],
   ["retry_gate", "retry_gate"],

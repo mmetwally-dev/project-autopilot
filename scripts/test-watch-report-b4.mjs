@@ -24,13 +24,13 @@ const indent = (text) => String(text).match(/^ */)[0].length;
 function render({ findings = ["T1.2: missing fixture"], carried = ["T1.1"], attempts = 1 } = {}) {
   const phases = [{ number: 1, name: "Phase 1 — Work", done: false, tasks: [{ text: "T1.1", done: true }, { text: "T1.2", done: false }] }];
   const runs = [
-    run({ id: "01-implementer-a", dirName: "01-implementer-a", role: "implementer", phase: "1", attempt: "1", taskRef: "T1.1", started_at: "2026-10-19T10:00:00+00:00" }),
+    run({ id: "01-implementer-a", dirName: "01-implementer-a", role: "implementer", phase: "1", attempt: "1", taskRef: "T1.8", started_at: "2026-10-19T10:00:00+00:00" }),
     run({ id: "02-verifier-a", dirName: "02-verifier-a", role: "verifier", phase: "1", attempt: "1", taskRef: "T1.1 > T1.2", decision: "FAIL", findings, carriedForwardTasks: carried, started_at: "2026-10-19T10:05:00+00:00" }),
   ];
   if (attempts > 1) {
-    runs.push(run({ id: "03-implementer-b", dirName: "03-implementer-b", role: "implementer", phase: "1", attempt: "2", taskRef: "T1.2", status: "running", started_at: "2026-10-19T10:10:00+00:00" }));
+    runs.push(run({ id: "03-implementer-b", dirName: "03-implementer-b", role: "implementer", phase: "1", attempt: "2", taskRef: "T1.9", status: "running", started_at: "2026-10-19T10:10:00+00:00" }));
   } else {
-    runs.push(run({ id: "03-implementer-b", dirName: "03-implementer-b", role: "implementer", phase: "1", attempt: "1", taskRef: "T1.2", status: "running", started_at: "2026-10-19T10:10:00+00:00" }));
+    runs.push(run({ id: "03-implementer-b", dirName: "03-implementer-b", role: "implementer", phase: "1", attempt: "1", taskRef: "T1.9", status: "running", started_at: "2026-10-19T10:10:00+00:00" }));
   }
   const state = { phase: "implementing", step: "implement", phaseIndex: 0, attempt: attempts, planningDetection: { framework: "standalone" } };
   const model = buildReportModel({ state, runs, events: [], phases, policy: {}, now: "2026-10-19T10:20:00+00:00" });

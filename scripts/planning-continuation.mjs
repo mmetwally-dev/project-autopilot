@@ -59,11 +59,13 @@ export function handlePlanningContinuation(s, roleName, relayResult, scope, poli
 export { readRolloverDeadEnds };
 
 // Mission 055 Phase 1 task 1.1: mission-boundary cleanup for planner
-// continuation state. Planning scopes are fixed (standalone planning only);
-// implementer/phase scopes and failureBudgets are never touched.
+// continuation state. Planning scopes are fixed (standalone spec + planning,
+// SpecKit, GSD); implementer/phase scopes and failureBudgets are never touched.
 export const PLANNING_CONTINUATION_SCOPES = [
   "task:standalone:planning:planner",
   "task:standalone:planning:plan_reviewer",
+  "task:standalone:spec:planner",
+  "task:standalone:spec:plan_reviewer",
   "task:speckit:planning:planner",
   "task:speckit:planning:plan_reviewer",
   "task:gsd:planning:planner",

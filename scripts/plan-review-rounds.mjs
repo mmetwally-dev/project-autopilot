@@ -181,6 +181,57 @@ function recordPlanReviewReviewerRound(state, key) {
   return used;
 }
 
+// Match the location and problem, excluding the proposed correction. A task ID
+// alone is insufficient: one task can have several independent findings.
+function repeatKey(finding) {
+  return String(finding || "").toLowerCase().replace(/^\s*\d+\.\s+/, "")
+    .split(/\s*required correction\s*:/)[0].replace(/[`*_]/g, "")
+    .replace(/\s+/g, " ").replace(/[.。]+$/g, "").trim();
+}
+
+const REPEAT_STOP_WORDS = new Set("a an and are as at be before by confirmed for from in is it its of on or that the their this to was were with".split(" "));
+
+function repeatDetails(finding) {
+  const text = repeatKey(finding);
+  const files = [...text.matchAll(/(?:[a-z0-9_@+~\[\]()-]+\/)*[a-z0-9_@+~\[\]()-]+\.[a-z][a-z0-9]*/g)]
+    .map(m => m[0]).filter(file => !/^(?:spec|plan|tasks|codemap)\.md$/i.test(file.split("/").at(-1)));
+  const ids = [...text.matchAll(/\b(tasks|spec)\.md\s*[:#]?\s*((?:\d+\.)+\d+[a-z]?|[a-z]+-\d+)\b|\b(fr-\d+)\b/g)]
+    .map(m => m[3] || `${m[1]}:${m[2]}`);
+  const problem = text.replace(/\b(?:tasks|spec|plan|codemap)\.md\b/g, " ");
+  const words = new Set((problem.match(/[a-z]+/g) || []).filter(word => word.length > 1 && !REPEAT_STOP_WORDS.has(word)));
+  return { text, files, ids, words };
+}
+
+function samePlanFinding(a, b) {
+  const x = repeatDetails(a), y = repeatDetails(b);
+  if (!x.text || !y.text) return false;
+  if (x.text === y.text) return true;
+  if (x.files.length || y.files.length) return x.files.some(file => y.files.includes(file));
+  if (!x.ids.some(id => y.ids.includes(id)) || !x.words.size || !y.words.size) return false;
+  const shared = [...x.words].filter(word => y.words.has(word)).length;
+  return shared >= Math.ceil(Math.min(x.words.size, y.words.size) / 2);
+}
+
+export function planReviewRepeatPrevious(findings, priorFindings, previous = [], priorPrevious = []) {
+  const statuses = normalizePreviousStatuses(previous);
+  const current = normalizeFindings(findings);
+  const used = new Set();
+  for (const prior of normalizeFindings(priorFindings)) {
+    const key = repeatKey(prior);
+    const index = current.findIndex((finding, i) => !used.has(i) && samePlanFinding(finding, prior));
+    if (!key || index < 0) continue;
+    used.add(index);
+    const anchor = normalizePreviousStatuses(priorPrevious).find(p => p.status === "not_fixed" && samePlanFinding(p.finding, prior))?.finding || prior;
+    const existing = statuses.find(p => {
+      const statusKey = repeatKey(p.finding);
+      return statusKey === key || (statusKey.length >= 20 && (key.includes(statusKey) || statusKey.includes(key))) || samePlanFinding(p.finding, prior);
+    });
+    if (existing) { existing.status = "not_fixed"; existing.finding = anchor.slice(0, 500); }
+    else statuses.push({ finding: anchor.slice(0, 500), status: "not_fixed" });
+  }
+  return statuses;
+}
+
 // Append one failed round's findings (bounded, normalized). Empty -> no-op.
 // `reviewer:false` records a deterministic rejection (the reviewer did not
 // run), which must not count towards the confirmation decision nor turn the
@@ -196,7 +247,7 @@ export function recordPlanReviewRound(state, key, findings, previous = [], {revi
   if (!state[STATE_KEY] || typeof state[STATE_KEY] !== "object") state[STATE_KEY] = {};
   const list = slot(state, key).slice();
   const sectionIds = extractSectionIds(findings);
-  list.push({ round: list.length + 1, findings: normalized, previous: normalizePreviousStatuses(previous), sectionIds, reviewer: Boolean(reviewer) });
+  list.push({ round: list.length + 1, findings: normalized, previous: reviewer ? planReviewRepeatPrevious(normalized, list.at(-1)?.findings, previous, list.at(-1)?.previous) : normalizePreviousStatuses(previous), sectionIds, reviewer: Boolean(reviewer), reviewerPrevious: normalizePreviousStatuses(previous) });
   state[STATE_KEY][key] = list;
   return list.length;
 }
@@ -557,7 +608,7 @@ function previousFindingsBlock(rounds) {
   if (rounds.length === 1) {
     return `Previous findings from all earlier review rounds (verify each):\n${render(rounds)}`;
   }
-  const { rounds: scoped, fixedLine = "" } = scopeReviewRounds(rounds);
+  const { rounds: scoped, fixedLine = "" } = scopeReviewRounds(rounds.map(r => ({ ...r, previous: r.reviewerPrevious ?? r.previous })));
   const fixedLen = fixedLine ? fixedLine.length + 2 : 0;
   const rendered = render(scoped, fixedLen);
   const body = [fixedLine, rendered].filter(Boolean).join("\n\n");

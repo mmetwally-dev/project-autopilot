@@ -49,6 +49,7 @@ deep(DEFAULTS.workflow, {
   parallel_independent_tasks: false,
   use_worktrees: true,
   commit_by_human: true,
+  mission_record_dir: "autopilot-missions",
 }, "DEFAULTS.workflow");
 
 // The legacy pre-v4 pause switch is ignored entirely: a pre-v4

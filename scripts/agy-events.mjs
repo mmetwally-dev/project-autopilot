@@ -469,6 +469,111 @@ export function isAgyInvalidModelSelectionFailure(failure, adapter = null) {
   return false;
 }
 
+// Provider-side error shapes from agy:
+// 1. `AGY_ERROR {"status":"NOT_FOUND","error_code":404,"retryable":false}` on stderr/stdout
+// 2. Terminal `result` event with `status: "ERROR"` and `NOT_FOUND (code 404): Requested entity was not found.`
+//    or transient 5xx / UNAVAILABLE / INTERNAL / DEADLINE_EXCEEDED provider failures.
+// Rate-limit (429/402/quota), auth (401/UNAUTHENTICATED), permission denials, and
+// invalid-model rejections keep their existing higher-precedence classifiers.
+const AGY_PROVIDER_ERROR_EXCLUDED_STATUS = /^(?:RESOURCE_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED)$/i;
+const AGY_PROVIDER_ERROR_STATUS = /^(?:NOT_FOUND|UNAVAILABLE|SERVICE_UNAVAILABLE|INTERNAL|BAD_GATEWAY|GATEWAY_TIMEOUT|DEADLINE_EXCEEDED|ABORTED|DATA_LOSS|UNKNOWN)$/i;
+const AGY_PROVIDER_ERROR_TEXT = /\bNOT_FOUND\b|\bUNAVAILABLE\b|\bSERVICE_UNAVAILABLE\b|\bINTERNAL\b|\bDEADLINE_EXCEEDED\b|\bBAD_GATEWAY\b|\bGATEWAY_TIMEOUT\b|(?:code|status)\s*[:=]?\s*(?:404|500|502|503|504)\b|Requested entity was not found|service unavailable|internal server error|bad gateway|gateway timeout|unexpected server error|model is overloaded/i;
+
+function isExcludedAgyErrorText(text) {
+  if (!text) return false;
+  return AGY_RATE_LIMIT_TEXT.test(text)
+    || AGY_AUTH_REQUIRED_TEXT.test(text)
+    || AGY_DENIAL_TEXT.test(text)
+    || AGY_INVALID_MODEL_TEXT.test(text);
+}
+
+function parseAgyErrorJsonLine(text) {
+  const match = String(text || "").match(/\bAGY_ERROR\s+(\{[^\n]*\})/);
+  if (!match) return null;
+  try {
+    const parsed = JSON.parse(match[1]);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseAgyStatusAndCode(text) {
+  const s = String(text || "");
+  const codeMatch = s.match(/(?:code|status)\s*[:=]?\s*(404|500|502|503|504)\b/i);
+  const statusMatch = s.match(/\b(NOT_FOUND|UNAVAILABLE|SERVICE_UNAVAILABLE|INTERNAL|BAD_GATEWAY|GATEWAY_TIMEOUT|DEADLINE_EXCEEDED|ABORTED|DATA_LOSS|UNKNOWN)\b/);
+  return {
+    status: statusMatch ? statusMatch[1] : null,
+    errorCode: codeMatch ? Number(codeMatch[1]) : null,
+  };
+}
+
+export function detectAgyProviderError(events) {
+  const observations = [];
+  let richMeta = null;
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || typeof event !== "object") continue;
+    const result = resultOf(event);
+    if (result) {
+      if (String(result.status || "").toUpperCase() !== "ERROR") continue;
+      if (Array.isArray(result.denied_actions) && result.denied_actions.length > 0) continue;
+      const errorText = typeof result.error === "string"
+        ? result.error
+        : (typeof result.message === "string" ? result.message : "");
+      if (isRateLimitedResult(result) || isExcludedAgyErrorText(errorText)) continue;
+      const rawCode = Number(result.error_code ?? result.errorCode ?? result.status_code);
+      const parsed = parseAgyStatusAndCode(errorText);
+      const errorCode = Number.isFinite(rawCode) ? rawCode : parsed.errorCode;
+      const status = (typeof result.error_status === "string" && result.error_status) || parsed.status || null;
+      const isProviderCode = errorCode === 404 || (errorCode >= 500 && errorCode <= 599);
+      if (!isProviderCode && !AGY_PROVIDER_ERROR_TEXT.test(errorText)) continue;
+      const details = {
+        adapter: "antigravity",
+        reason: "agy_provider_error",
+        ...(status ? {status} : {}),
+        ...(Number.isFinite(errorCode) ? {errorCode} : {}),
+        ...(errorText ? {message: errorText.slice(0, 300)} : {}),
+      };
+      richMeta = {...(richMeta || {}), ...details};
+      observations.push(observation("provider_error", event, details));
+      continue;
+    }
+
+    if (event.type === "stderr" || event.type === "unparsed_stdout") {
+      const text = String(event.text || "");
+      const payload = parseAgyErrorJsonLine(text);
+      if (!payload) continue;
+      const status = typeof payload.status === "string" && payload.status ? payload.status : null;
+      const rawCode = Number(payload.error_code ?? payload.errorCode ?? payload.code);
+      const errorCode = Number.isFinite(rawCode) ? rawCode : null;
+      const msg = typeof payload.message === "string" ? payload.message : (typeof payload.error === "string" ? payload.error : "");
+      if (status && AGY_PROVIDER_ERROR_EXCLUDED_STATUS.test(status)) continue;
+      if (errorCode === 429 || errorCode === 402 || errorCode === 401) continue;
+      if (isExcludedAgyErrorText(msg)) continue;
+      const isProviderCode = errorCode === 404 || (errorCode >= 500 && errorCode <= 599);
+      const isProviderStatus = Boolean(status && AGY_PROVIDER_ERROR_STATUS.test(status));
+      if (!isProviderCode && !isProviderStatus && !AGY_PROVIDER_ERROR_TEXT.test(msg)) continue;
+      const details = {
+        adapter: "antigravity",
+        reason: "agy_provider_error",
+        ...(status ? {status} : {}),
+        ...(Number.isFinite(errorCode) ? {errorCode} : {}),
+        ...(typeof payload.retryable === "boolean" ? {agyRetryable: payload.retryable} : {}),
+        message: (msg || text).slice(0, 300),
+      };
+      observations.push(observation("provider_error", event, details));
+    }
+  }
+  if (richMeta && observations.length > 1) {
+    for (const obs of observations) {
+      if (richMeta.status && !obs.status) obs.status = richMeta.status;
+      if (richMeta.errorCode != null && obs.errorCode == null) obs.errorCode = richMeta.errorCode;
+      if (richMeta.message && (!obs.message || obs.message.startsWith("AGY_ERROR"))) obs.message = richMeta.message;
+    }
+  }
+  return observations;
+}
+
 // Canonical observation vocabulary (the same types failure-contract.mjs's
 // classifyObservedFailure consumes): tool ACTIVE/DONE/ERROR step states map to
 // attempted/observed/failed, denials to permission_denied, quota pressure to
@@ -476,7 +581,7 @@ export function isAgyInvalidModelSelectionFailure(failure, adapter = null) {
 // DONE emits attempted plus the completed marker; ERROR emits attempted, the
 // failed marker, and permission_denied when the tool error is denial-shaped.
 export function observeAgyEvents(events, probe = {}) {
-  const observations = [...detectAgyRateLimited(events), ...detectAgyAuthRequired(events), ...agyDeniedActions(events, probe), ...detectAgyInvalidModel(events)];
+  const observations = [...detectAgyRateLimited(events), ...detectAgyAuthRequired(events), ...agyDeniedActions(events, probe), ...detectAgyInvalidModel(events), ...detectAgyProviderError(events)];
   const emit = (type, event, details = {}) => observations.push(observation(type, event, details));
   const checkOutside = Boolean(probe?.root && !probe?.outsideWritePath);
   for (const event of events) {

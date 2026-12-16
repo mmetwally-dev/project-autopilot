@@ -101,8 +101,12 @@ function declaredLine(declaredPaths) {
 // label `[T<n>]`. The label is intentionally 1-based while the stable task ID's
 // `T` segment is 0-based (a reviewer reads "T1" as "first"): taskLabel() is the
 // ONLY place that offset exists, and position i here is `phaseTaskIds[i]`.
-function taskScopeLines(phaseTasks) {
-  return (phaseTasks || []).map((t, i) => `- [${taskLabel(i)}] ${t.text} (${t.file}:${t.line})`).join("\n");
+export function verifierTaskText(text) {
+  return String(text || "").replace(/(?:;|\.)\s*verify:\s*.*$/i, "");
+}
+
+function taskScopeLines(phaseTasks, verifier = false) {
+  return (phaseTasks || []).map((t, i) => `- [${taskLabel(i)}] ${verifier ? verifierTaskText(t.text) : t.text} (${t.file}:${t.line})`).join("\n");
 }
 
 export function diffLineCounts(text) {
@@ -383,7 +387,7 @@ function assemble({kind, phaseName, phaseIndex, phaseTotal, phaseTasks, attempt,
   parts.push(`Progress: phase ${phaseIndex + 1}/${phaseTotal}; attempt ${attempt}`);
   parts.push("");
   parts.push("Tasks:");
-  parts.push(taskScopeLines(phaseTasks));
+  parts.push(taskScopeLines(phaseTasks, kind === "PHASE_VERIFY" && Boolean(gateSection)));
   parts.push("");
   parts.push(declaredLine(declaredPaths));
   if (pathsSection) parts.push("", pathsSection);
@@ -398,7 +402,7 @@ function assemble({kind, phaseName, phaseIndex, phaseTotal, phaseTasks, attempt,
   // only — re-reviews and the mission-final review keep their own scope
   // prose without this block.
   if (kind === "PHASE_REVIEW" || kind === "PHASE_VERIFY") {
-    parts.push(`Instructions: ${REVIEW_EFFICIENCY_INSTRUCTIONS}.`);
+    parts.push(`Instructions: ${kind === "PHASE_VERIFY" && gateSection ? "read only the ranges you need; a PASS must list what could not be verified" : REVIEW_EFFICIENCY_INSTRUCTIONS}.`);
   }
   // Mission 066 task 1.2: security checklist rides the code_reviewer
   // (PHASE_REVIEW) and re-reviewer (PHASE_REREVIEW) briefs verbatim —

@@ -20,8 +20,8 @@ const {pathToFileURL} = require('node:url');
 
 const skillRoot = path.resolve(__dirname, '..');
 
-function usage() {
-  console.log([
+function usageText() {
+  return [
     'Project Autopilot',
     '',
     'Usage:',
@@ -56,7 +56,11 @@ function usage() {
     'containment) or, for SpecKit and standalone projects on Native Windows, Windows',
     'Compatibility mode (disposable-copy isolation — not OS-enforced).',
     'GSD still requires Strong mode.'
-  ].join('\n'));
+  ].join('\n');
+}
+
+function usage() {
+  console.log(usageText());
 }
 
 function runScript(scriptRelativePath, args, {cwd} = {}) {
@@ -215,6 +219,8 @@ function runDetached(rest, options) {
   const priorDetachedRequest = process.env.AUTOPILOT_DETACHED_REQUEST;
   const hadPreviousMission = Object.prototype.hasOwnProperty.call(process.env, 'AUTOPILOT_DETACHED_PREVIOUS_MISSION');
   const priorPreviousMission = process.env.AUTOPILOT_DETACHED_PREVIOUS_MISSION;
+  const hadDetachedUnit = Object.prototype.hasOwnProperty.call(process.env, 'AUTOPILOT_DETACHED_UNIT');
+  const priorDetachedUnit = process.env.AUTOPILOT_DETACHED_UNIT;
   if (detachedLog) {
     process.env.AUTOPILOT_DETACHED_LOG = detachedLog;
     process.env.AUTOPILOT_DETACHED_REQUEST = request;
@@ -231,9 +237,10 @@ function runDetached(rest, options) {
           return 1;
         }
       } catch {}
+      process.env.AUTOPILOT_DETACHED_UNIT = unit;
       // Name-only --setenv: systemd-run copies each value from its own
       // environment, so secrets (API keys) never appear in argv / ps.
-      const setenvs = ['--setenv=PATH', '--setenv=HOME'];
+      const setenvs = ['--setenv=PATH', '--setenv=HOME', '--setenv=AUTOPILOT_DETACHED_UNIT'];
       if (detachedLog) {
         setenvs.push('--setenv=AUTOPILOT_DETACHED_LOG');
         setenvs.push('--setenv=AUTOPILOT_DETACHED_REQUEST');
@@ -248,6 +255,8 @@ function runDetached(rest, options) {
         ...setenvs,
         '-p', 'StandardOutput=append:' + logPath,
         '-p', 'StandardError=append:' + logPath,
+        '-p', 'OOMPolicy=continue',
+        '-p', 'OOMScoreAdjust=-500',
         process.execPath, apScript, 'run', ...restNoDetach];
       const child = spawner('systemd-run', args, { stdio: ['ignore', fd, fd] });
       const pid = child && child.pid;
@@ -278,6 +287,8 @@ function runDetached(rest, options) {
       if (hadPreviousMission) process.env.AUTOPILOT_DETACHED_PREVIOUS_MISSION = priorPreviousMission;
       else delete process.env.AUTOPILOT_DETACHED_PREVIOUS_MISSION;
     }
+    if (hadDetachedUnit) process.env.AUTOPILOT_DETACHED_UNIT = priorDetachedUnit;
+    else delete process.env.AUTOPILOT_DETACHED_UNIT;
   }
 }
 
@@ -540,4 +551,4 @@ if (require.main === module) {
   );
 }
 
-module.exports = {main, runDetached};
+module.exports = {main, runDetached, usageText};

@@ -100,7 +100,7 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
   const model = buildReportModel({
     state, runs: [...planning, ...impl], events, phases, policy, layout,
     now: "2026-09-29T01:48:30+03:00",
-    skill: { mode: "production", path: "/mnt/c/Users/user/.agents/skills/project-autopilot", syncedAt: "2026-09-28T22:10:00+03:00" },
+    skill: { mode: "production", path: "/mnt/c/Projects/user/.agents/skills/project-autopilot", syncedAt: "2026-09-28T22:10:00+03:00" },
   });
   const report = renderReport(model, { stamp: "2026-09-29 01:48:30" });
   const has = (name, frag) => check(`example: ${name}`, report.includes(frag), frag);
@@ -112,7 +112,7 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
   has("retries", "Retries: plan_revisions=1/8 · implementation=0/3 · verification=1/3 · final_review_fix_rounds=0/2 · extra_sessions_per_task=1");
   has("total", "Total:   1.56M · elapsed 02:10:04 wall (call backstop 90m) (planning 270.3K · phase 1 492.9K · phase 2 800.9K so far)");
   has("caps", "Caps:    planner 750K/40t/2s · plan_reviewer 300K/30t/1s · implementer 500K/45t/1s · code_reviewer 300K/30t/1s · verifier 500K/35t/0s (tokens/turns/sessions per session) · free-model max turns: 25");
-  has("skill", "Skill:   production · /mnt/c/Users/user/.agents/skills/project-autopilot (synced 2026-09-28 22:10)");
+  has("skill", "Skill:   production · /mnt/c/Projects/user/.agents/skills/project-autopilot (synced 2026-09-28 22:10)");
   has("events", "Events:  STOPPED 2026-09-29 01:30:12 (ap stop) → RESUMED 2026-09-29 01:34:40 (ap run)");
   has("blank between sections", "Events:  STOPPED 2026-09-29 01:30:12 (ap stop) → RESUMED 2026-09-29 01:34:40 (ap run)\n\n=== PLANNING STAGE ===");
   has("planning result line", "=== PLANNING STAGE ===  ✓ PASSED at 2026-09-29 00:00:28 · 270.3K · 00:12:21 (2 review rounds, 1 revision of 8)");
@@ -226,8 +226,8 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
   // CANCELLED + interrupted planner (mission 095): planning header is not IN PROGRESS.
   {
     const state = {
-      mission: "095-home-linux-projects", phase: "cancelled", step: "cancelled",
-      lastCancelled: { mission: "095-home-linux-projects", at: "2026-10-17T12:50:47+03:00", reason: "operator" },
+      mission: "095-acme-app-projects", phase: "cancelled", step: "cancelled",
+      lastCancelled: { mission: "095-acme-app-projects", at: "2026-10-17T12:50:47+03:00", reason: "operator" },
     };
     const model = buildReportModel({ state, runs: [planner()], events: [], phases: PH, policy: {}, now: "2026-10-17T12:51:00+03:00" });
     check("cancel: mission status CANCELLED", model.status === "CANCELLED", model.status);
@@ -386,7 +386,7 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
   check("R1: gate TASK phase range", impl.split("\n").some((l) => l.includes("GATE (orchestrator)") && l.includes("T1.1 > T1.5")), impl);
   check("R1: no PENDING row", !report.includes("PENDING"));
   check("R1: no CARRIED FORWARD row", !report.includes("CARRIED FORWARD"));
-  check("R1: carried id shown as task", impl.includes("carried forward → T1.1"), impl);
+  check("R1: rerun task is not carried forward", !impl.includes("carried forward → T1.1"), impl);
   check("R1: gate STARTED is its start", impl.split("\n").some((l) => l.includes("GATE (orchestrator)") && l.includes("01:04")), impl.split("\n").filter((l) => l.includes("GATE")));
   const gateLine = impl.split("\n").find((l) => l.includes("GATE (orchestrator)"));
   const nextAttempt = impl.split("\n").find((l) => l.includes("Attempt 2"));

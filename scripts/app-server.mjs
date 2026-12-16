@@ -18,6 +18,7 @@ import net from "node:net";
 import http from "node:http";
 import path from "node:path";
 import {spawn, spawnSync} from "node:child_process";
+import {raiseChildOomScore} from "./oom-score.mjs";
 
 export const APP_SERVER_DEFAULT_TIMEOUT_MS = 180000;
 const OUTPUT_KEEP_CHARS = 200000;
@@ -396,6 +397,7 @@ export async function startAppServer({cfg, repo, baseEnv = process.env, log = ()
       : [...spawnPrefix, "sh", "-c", command];
     child = spawn(bin, binArgs,
       {cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"], shell: false});
+    raiseChildOomScore(child.pid);
     let exited = null;
     const onData = (d) => {
       output += d.toString("utf8");

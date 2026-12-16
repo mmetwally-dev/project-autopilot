@@ -3,6 +3,7 @@
 // standalone and GSD planning loops (SpecKit task-text scan lands in 1.3).
 // Pure module — no filesystem or config side effects, safe to import from
 // unit tests and from scripts/autopilot.mjs.
+import { spawnSync } from "node:child_process";
 import { ROLE_PROGRESS_COMMAND_MAX_CHARS } from "./phase-stage-checkpoint.mjs";
 import { shards } from "./suite-schedule.mjs";
 import { parseInlineRequirements } from "./role-requirements.mjs";
@@ -301,6 +302,176 @@ export function speckitTaskVerifyShardFindings(tasksMdText) {
   return findings;
 }
 
+const VERIFY_SENTINEL_RE = /^(none|n\/a|-|\(configured gates\))$/i;
+const SHELL_UNQUOTED_RISK_CHARS = new Set(["(", ")", "[", "]", "*", "?"]);
+const SHELL_TOKEN_SPLIT_OPS = new Set([";", "&", "|", "<", ">"]);
+
+function normalizeVerifyShellCommand(rawVerify) {
+  if (typeof rawVerify !== "string") return "";
+  let cmd = rawVerify.trim();
+  if (!cmd) return "";
+  if (cmd.startsWith("`") && cmd.endsWith("`") && cmd.length >= 2 && cmd.indexOf("`", 1) === cmd.length - 1) {
+    cmd = cmd.slice(1, -1).trim();
+  }
+  if (!cmd || VERIFY_SENTINEL_RE.test(cmd)) return "";
+  return cmd;
+}
+
+function checkVerifyBashSyntax(cmd) {
+  const res = spawnSync("bash", ["-n", "-c", cmd], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (res.error) {
+    if (res.error.code === "ENOENT") return null;
+    return res.error.message || String(res.error);
+  }
+  if (res.status === 0) return null;
+  const rawErr = String(res.stderr || res.stdout || "").trim();
+  const firstLine = rawErr.split(/\r?\n/).find((l) => l.trim()) || `bash -n exited ${res.status}`;
+  return firstLine.replace(/^bash:\s*(?:-c:\s*)?(?:line\s+\d+:\s*)?/i, "").trim() || `bash -n exited ${res.status}`;
+}
+
+function tokenizeVerifyCommand(cmd) {
+  const tokens = [];
+  let current = null;
+  let quote = null;
+  const ensureToken = () => {
+    if (!current) current = { raw: "", riskChars: new Set() };
+  };
+  const flushToken = () => {
+    if (current) {
+      tokens.push(current);
+      current = null;
+    }
+  };
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote === "'") {
+      ensureToken();
+      current.raw += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      ensureToken();
+      if (ch === "\\" && i + 1 < cmd.length) {
+        current.raw += ch + cmd[i + 1];
+        i++;
+        continue;
+      }
+      current.raw += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cmd.length) {
+      const next = cmd[i + 1];
+      ensureToken();
+      current.raw += ch + next;
+      if (SHELL_UNQUOTED_RISK_CHARS.has(next) || next === " " || next === "\t") {
+        current.riskChars.add(next === "\t" ? " " : next);
+      }
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      ensureToken();
+      current.raw += ch;
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch) || SHELL_TOKEN_SPLIT_OPS.has(ch)) {
+      flushToken();
+      continue;
+    }
+    ensureToken();
+    current.raw += ch;
+    if (SHELL_UNQUOTED_RISK_CHARS.has(ch)) {
+      current.riskChars.add(ch);
+    }
+  }
+  flushToken();
+  return tokens;
+}
+
+function isVerifyPathToken(raw, riskChars) {
+  if (raw === "[" || raw === "]" || raw === "[[" || raw === "]]") return false;
+  if (/[\\/]/.test(raw)) return true;
+  if (/\.[a-z0-9_-]{1,10}\b/i.test(raw)) return true;
+  return riskChars.has("*") || riskChars.has("?") || riskChars.has("[") || riskChars.has("]") || riskChars.has(" ");
+}
+
+export function findUnquotedVerifyPathTokens(cmd) {
+  const flagged = [];
+  for (const tok of tokenizeVerifyCommand(cmd)) {
+    if (tok.riskChars.size === 0) continue;
+    if (!isVerifyPathToken(tok.raw, tok.riskChars)) continue;
+    flagged.push({ token: tok.raw, chars: [...tok.riskChars] });
+  }
+  return flagged;
+}
+
+function verifyShellFindingFor(location, rawVerify) {
+  const cmd = normalizeVerifyShellCommand(rawVerify);
+  if (!cmd) return null;
+  const syntaxErr = checkVerifyBashSyntax(cmd);
+  if (syntaxErr) {
+    return {
+      location,
+      problem: `verify command has a bash syntax error (${syntaxErr}): ${String(rawVerify).slice(0, 200)}`,
+      correction: 'quote every path in the verify command with double quotes (e.g. "apps/web/src/app/[locale]/(app)/X.test.tsx") and fix any shell syntax error',
+    };
+  }
+  const unquoted = findUnquotedVerifyPathTokens(cmd);
+  if (unquoted.length > 0) {
+    const preview = unquoted.map((u) => u.token).join(", ").slice(0, 160);
+    return {
+      location,
+      problem: `verify command has unquoted path token(s) with shell/glob characters (${preview}): ${String(rawVerify).slice(0, 200)}`,
+      correction: 'quote every path in the verify command with double quotes (e.g. "apps/web/src/app/[locale]/(app)/X.test.tsx")',
+    };
+  }
+  return null;
+}
+
+// Standalone loop: parse each task's `verify:` with `bash -n -c` (noexec)
+// and check unquoted path tokens for glob/space hazards before launching the
+// LLM plan reviewer.
+export function verifyShellFindings(entries) {
+  const findings = [];
+  for (const e of entries || []) {
+    const finding = verifyShellFindingFor(`${e.file || "TASKS.md"} ${e.taskLabel}`, e?.verify);
+    if (finding) findings.push(finding);
+  }
+  return findings;
+}
+
+// SpecKit loop: extract each checklist line's inline `verify:` segment and run
+// the same bash syntax + unquoted-path checks, ignoring fenced code blocks.
+export function speckitTaskVerifyShellFindings(tasksMdText) {
+  if (!tasksMdText) return [];
+  const findings = [];
+  let heading = "";
+  let inFence = false;
+  for (const rawLine of String(tasksMdText).split(/\r?\n/)) {
+    if (/^\s*(```|~~~)/.test(rawLine)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    const h = rawLine.match(/^\s*#{1,6}\s+(.*\S)\s*$/);
+    if (h) {
+      heading = h[1].trim();
+      continue;
+    }
+    if (!/^\s*[-*]\s*\[[ xX]\]/.test(rawLine)) continue;
+    const line = rawLine.trim();
+    const vm = line.match(/(?:;\s*|\.\s+)verify:\s*(.+?)(?:\s*<!--|$)/i);
+    if (!vm) continue;
+    const location = heading ? `tasks.md "${heading}" ${line.slice(0, 120)}` : `tasks.md ${line.slice(0, 120)}`;
+    const finding = verifyShellFindingFor(location, vm[1].trim());
+    if (finding) findings.push(finding);
+  }
+  return findings;
+}
+
 // One denied-verify finding per offending task. `entries` are
 // {taskLabel, verify[, file]}; substring match against every denylist entry.
 // A task without a verify is never flagged. Same contract as the former
@@ -365,6 +536,41 @@ export function phaseTaskCountFindings(tasksText, max = MAX_PHASE_TASKS) {
     if (phase && /^\s*-\s*\[\s*([xX ]?)\s*\]\s+(.+)$/.test(line)) phase.count++;
   }
   flush();
+  return findings;
+}
+
+// Backlog #3: TASKS.md phases run in FILE order, so their heading numbers must
+// increase down the file. A prerequisite inserted between existing phases
+// ("Phase 9: Prepare fixtures" between Phase 5 and Phase 6) makes every report
+// label disagree with the phase actually run. Flag each inversion (a lower
+// number after a higher one) and each duplicate; the planner's fix is to insert
+// the prerequisite at its run position and renumber the later phases — never to
+// reorder execution.
+export function phaseOrderFindings(tasksText) {
+  const findings = [];
+  let previous = null;
+  let inFence = false;
+  for (const line of String(tasksText || "").split(/\r?\n/)) {
+    if (/^\s*(```|~~~)/.test(line)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    const h = line.match(/^\s*##\s+Phase\s+(\d+)\s*:?\s*(.*)$/i);
+    if (!h) continue;
+    const number = Number(h[1]);
+    if (previous != null && number < previous.number) {
+      findings.push({
+        location: `TASKS.md Phase ${previous.number}`,
+        problem: `Phase ${previous.number} appears before Phase ${number}: number phases in run order`,
+        correction: "renumber the phases in run order: insert the new prerequisite phase at its run position and renumber the later phases so their numbers increase down TASKS.md",
+      });
+    } else if (previous != null && number === previous.number) {
+      findings.push({
+        location: `TASKS.md Phase ${number}`,
+        problem: `Phase ${number} appears more than once: number phases in run order`,
+        correction: "renumber the phases in run order: every phase heading gets a unique number that increases down TASKS.md",
+      });
+    }
+    previous = { number };
+  }
   return findings;
 }
 

@@ -1,4 +1,5 @@
 import {spawnAgent} from "./agent-process.mjs";
+import {raiseChildOomScore} from "./oom-score.mjs";
 
 // Backlog #4: cap in-memory stdout/stderr accumulation on long or looping
 // adapter runs so a noisy child cannot OOM the Node orchestrator. Generous
@@ -80,6 +81,7 @@ export function spawnRelayChild({binary, args, cwd, env, stdinData=null, writeSt
     let stdout="",stderr="";
     let pid=null;
     try{pid=child.pid;}catch{}
+    raiseChildOomScore(pid);
     let resolved=false;
     let timedOut=false;
     let stdinError=null;

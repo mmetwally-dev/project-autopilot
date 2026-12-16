@@ -16,7 +16,7 @@
 // touches `fs`/`path` itself, has no import-time side effects, and never
 // calls `process.exit` (dying paths go through the injected `fatal`).
 import {decidePlanningReview, PLANNING_REVIEW_PASSTHROUGH_CLASSES} from "./planning-review-decision.mjs";
-import {decideEscalationName} from "./escalation-naming.mjs";
+import {decideEscalationName, formatProviderErrorCause} from "./escalation-naming.mjs";
 import {failure, selectAttemptFailure, recordFailureBudget} from "./failure-contract.mjs";
 import {waitForNetworkRecovery, applyNetworkWaitExhaustedEvidence} from "./network-wait.mjs";
 
@@ -174,6 +174,30 @@ export function escalateIfRateLimited(config,state,taskScope,result,{fatal,saveS
   return true;
 }
 
+// Escalate a PROVIDER_ERROR after runRelay's retry + fallback path has no
+// candidate left (or no fallback is configured). Sets state.phase/step/lastFailure
+// so both the orchestrator error and WATCH-REPORT name the real provider cause
+// instead of falling through to a generic "failed or violated relay policy" die().
+export function escalateIfProviderError(config,state,taskScope,result,{fatal,saveState,escalatePrefix,roleName=null}={}){
+  if(result?.policyViolation) return false;
+  if(result?.failure?.class!=="PROVIDER_ERROR"||result?.failure?.domain!=="infrastructure") return false;
+  const effRole=roleName||result?.role||null;
+  const cause=formatProviderErrorCause(result.failure,{
+    roleName:effRole,
+    adapter:result?.adapter||null,
+    model:result?.model||null,
+  });
+  const failureRecord={...result.failure,retryable:true,message:cause};
+  const scope=failureBudgetScope(failureRecord,taskScope,result);
+  state.lastFailure=failureRecord;
+  const label=effRole?`${effRole} provider error`:`${escalatePrefix||"role"} provider error`;
+  escalate(
+    {failure:failureRecord,budget:{allowed:false,budget:"infrastructureRetryBudget",used:0,limit:0,scope},scope},
+    {state,saveState:typeof saveState==="function"?saveState:()=>{},fatal:typeof fatal==="function"?fatal:(m)=>{throw new Error(String(m));},escalatePrefix:label,cause:`${label}: ${cause}`}
+  );
+  return true;
+}
+
 // TASK-14 (planning-review infra/functional split), call sites 1-2:
 // classify-then-record-then-decide for a non-PASS `plan_reviewer` outcome.
 // Takes the latest review result and a zero-argument re-invocation of the
@@ -250,6 +274,7 @@ export async function resolvePlanningReviewAttempt(config,state,taskScope,review
     // zero failure-budget writes. A non-throwing fatal falls through to the
     // return so the loop cannot spin on the same result.
     if(escalateIfRateLimited(config,state,taskScope,current,{fatal,saveState:io.saveState,escalatePrefix})) return current;
+    if(escalateIfProviderError(config,state,taskScope,current,{fatal,saveState:io.saveState,escalatePrefix,roleName:current?.role||"plan_reviewer"})) return current;
     if(current.policyViolation) fatal(policyMessage);
     if(current.status==="completed" && current.review?.decision==="PASS") return current;
     // Recovered-path-error passthrough: a reviewer relay whose adapter

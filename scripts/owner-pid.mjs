@@ -123,6 +123,7 @@ export function writeOwnerPid(pid,repo,opts={}){
   const record={pid,platform};
   const distro=opts.wslDistro??process.env.WSL_DISTRO_NAME??null;
   if(distro) record.wslDistro=distro;
+  if(typeof opts.unit==="string"&&opts.unit.trim()) record.unit=opts.unit.trim();
   atomicWriteFileSync(ownerPidPath(repo),JSON.stringify(record));
   return record;
 }

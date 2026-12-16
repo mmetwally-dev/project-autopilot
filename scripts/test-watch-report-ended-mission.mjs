@@ -23,10 +23,10 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
 // ── Test 1: Cancelled mission rendered hours later — elapsed stops at cancel time ─────
 {
   const state = {
-    mission: "095-home-linux-projects",
+    mission: "095-acme-app-projects",
     phase: "cancelled",
     step: "cancelled",
-    lastCancelled: { mission: "095-home-linux-projects", at: "2026-10-17T12:50:47+03:00", reason: "operator" },
+    lastCancelled: { mission: "095-acme-app-projects", at: "2026-10-17T12:50:47+03:00", reason: "operator" },
     planningStartedAt: "2026-10-17T12:45:22+03:00",
   };
   // Mission started at 12:45:22, cancelled at 12:50:47 → elapsed = 5m 25s
@@ -71,7 +71,7 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
     mission: null, // null after cancel
     phase: "cancelled",
     step: "cancelled",
-    lastCancelled: { mission: "095-home-linux-projects", at: "2026-10-17T12:50:47+03:00", reason: "operator" },
+    lastCancelled: { mission: "095-acme-app-projects", at: "2026-10-17T12:50:47+03:00", reason: "operator" },
     planningStartedAt: "2026-10-17T12:45:22+03:00",
   };
   const planner = run({
@@ -80,21 +80,21 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
   });
   const PH = [{ number: 1, name: "Phase 1 — Reproduce and locate", done: false, tasks: [{ text: "T1.1", done: false }] }];
 
-  const model = buildReportModel({ state, runs: [planner], events: [], phases: PH, policy: {}, now: "2026-10-17T18:50:00+03:00", missionFallback: "095-home-linux-projects" });
+  const model = buildReportModel({ state, runs: [planner], events: [], phases: PH, policy: {}, now: "2026-10-17T18:50:00+03:00", missionFallback: "095-acme-app-projects" });
   const report = renderReport(model, { stamp: "2026-10-17 18:50:00" });
 
   // Mission should show folder name, not "-"
-  check("cancel: mission name falls back to folder", report.includes("Mission: 095-home-linux-projects"), report.split("\n").find(l => l.startsWith("Mission:")));
+  check("cancel: mission name falls back to folder", report.includes("Mission: 095-acme-app-projects"), report.split("\n").find(l => l.startsWith("Mission:")));
 }
 
 // ── Test 3: Reset event scoped to current mission ─────────────────────────────────
 {
   // state.lastReset from a different mission should not appear in Events
   const state = {
-    mission: "095-home-linux-projects",
+    mission: "095-acme-app-projects",
     phase: "cancelled",
     step: "cancelled",
-    lastCancelled: { mission: "095-home-linux-projects", at: "2026-10-17T12:50:47+03:00", reason: "operator" },
+    lastCancelled: { mission: "095-acme-app-projects", at: "2026-10-17T12:50:47+03:00", reason: "operator" },
     planningStartedAt: "2026-10-17T12:45:22+03:00",
     // This reset belongs to mission 094, not 095
     lastReset: { scope: "continuationAllowance:standalone:phase-3:standalone:P4:T1", at: "2026-10-17T10:00:00+03:00", appliedLive: true },
@@ -275,7 +275,7 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-backlog4-"));
   const write = (p, s) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
 
-  const mission = "095-home-linux-projects";
+  const mission = "095-acme-app-projects";
   const missionDir = path.join(root, ".autopilot", "missions", mission);
   const runsDir = path.join(missionDir, "runs");
 
@@ -311,7 +311,7 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
   // We inject `now` to simulate a later render time
   const report = renderWatchReport(root, mission, { now: "2026-10-17T18:50:00+03:00", tail: 5 });
 
-  check("e2e: mission name shows folder", report.includes("Mission: 095-home-linux-projects"), report.split("\n").find(l => l.startsWith("Mission:")));
+  check("e2e: mission name shows folder", report.includes("Mission: 095-acme-app-projects"), report.split("\n").find(l => l.startsWith("Mission:")));
   check("e2e: elapsed is 00:05:25 not 6 hours", report.includes("elapsed 00:05:25"), report.split("\n").find(l => l.trim().startsWith("Total:")));
   check("e2e: no 'so far'", !report.split("\n").find(l => l.trim().startsWith("Total:"))?.includes("so far"), report.split("\n").find(l => l.trim().startsWith("Total:")));
   check("e2e: no foreign reset event", !report.includes("operator reset extra sessions"), report.split("\n").find(l => l.startsWith("Events:")));

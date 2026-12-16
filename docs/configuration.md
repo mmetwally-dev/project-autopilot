@@ -181,6 +181,7 @@ Which review and approval stages run, and how work is committed.
 | `workflow.parallel_independent_tasks` | `false` | — | Intended to run independent tasks in parallel. Not used by this version; changing it has no effect. |
 | `workflow.use_worktrees` | `true` | — | Intended to run parallel tasks in separate git worktrees. Not used by this version; changing it has no effect. |
 | `workflow.commit_by_human` | `true` | — | Stop at "ready to commit" and let you commit; false is not supported because Autopilot never commits. |
+| `workflow.mission_record_dir` | `"autopilot-missions"` | — | Tracked folder at the repository root where completed and cancelled missions copy small decision files (DECISIONS.md, REPORT.md, and for standalone SPEC/CODEMAP/PLAN/TASKS) plus a README.md index; "" or false turns it off. Default "autopilot-missions". |
 
 ### tests
 
@@ -191,6 +192,7 @@ Gate commands, reviewer requirement and verification policy.
 | `tests.gate_commands` | `[]` | — | Commands run after each phase and at the end as the gate; a failing command fails the phase, and an empty list runs no gate. |
 | `tests.final_gate_commands` | `[]` | — | Commands run once after the last phase and before the final review as the final gate; a failing command returns to the implementer, and an empty list runs no final gate. |
 | `tests.baseline_check` | `true` | — | Run the mission-start baseline check before planning or implementation (true); false skips it. |
+| `tests.baseline_reuse_on_resume` | `true` | — | On `ap run` resume after `baseline_red`, reuse checks that passed previously and run targeted tests for failed vitest/jest checks (true, default) when no package/lockfile/config files changed; false always re-runs the whole baseline. |
 | `tests.baseline_extra_commands` | `[]` | — | Extra project-wide checks run during the mission-start baseline check in addition to gate_commands and final_gate_commands (any language). |
 | `tests.baseline_skip` | `[]` | — | Repository-relative tsconfig paths or globs excluded from auto-detected baseline type-check commands. |
 | `tests.retry_gate` | `"full"` | `"full"`, `"related"` | Gate scope on phase retry attempts after a full-gate anchor: "full" (default, always runs the full gate) or "related" (opt-in, runs non-test checks plus tests related to changed code files and unresolved failures). |

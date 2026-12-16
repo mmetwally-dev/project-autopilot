@@ -186,7 +186,7 @@ function runApCli(skillCopy, repo, extraArgs = [], env = {}) {
 // says so, rather than guessing.
 // ---------------------------------------------------------------------
 {
-  const drive = mapWindowsPathToWsl("C:\\Users\\user\\projects\\repo", "Ubuntu");
+  const drive = mapWindowsPathToWsl("C:\\Projects\\user\\projects\\repo", "Ubuntu");
   check("drive path is never guessed as /mnt/<drive> — requires real distro resolution", !drive.ok && drive.reason === "drive_path_requires_real_distro_resolution", drive);
 
   const driveRoot = mapWindowsPathToWsl("D:\\", "Ubuntu");
@@ -292,8 +292,8 @@ function resolveOpts(spawn, distro, windowsPath, extra = {}) {
 await (async () => {
   const spawnCalls = [];
   const wrap = fn => (b, a, o) => { spawnCalls.push({b, a, o}); return fn(b, a, o); };
-  const spawn = wrap(makeFakeWslpathSpawn([{windowsPath: "C:\\Users\\user\\repo", posixPath: "/customroot/c/Users/user/repo"}]));
-  const r = await resolvePathForDistro(resolveOpts(spawn, "Ubuntu", "C:\\Users\\user\\repo"));
+  const spawn = wrap(makeFakeWslpathSpawn([{windowsPath: "C:\\Projects\\user\\repo", posixPath: "/customroot/c/Users/user/repo"}]));
+  const r = await resolvePathForDistro(resolveOpts(spawn, "Ubuntu", "C:\\Projects\\user\\repo"));
   check("resolvePathForDistro: real/injected wslpath output is used verbatim (non-default automount root, not /mnt/c)", r.ok && r.posixPath === "/customroot/c/Users/user/repo", r);
   check("resolvePathForDistro: exactly two probes (wslpath + accessibility)", spawnCalls.length === 2, spawnCalls.map(c => c.a));
 })();
@@ -353,8 +353,8 @@ await (async () => {
 })();
 
 await (async () => {
-  const winPath = "C:\\Users\\user\\My Projects\\Café Ünïcödé\\repo";
-  const posix = "/mnt/c/Users/user/My Projects/Café Ünïcödé/repo";
+  const winPath = "C:\\Projects\\user\\My Projects\\Café Ünïcödé\\repo";
+  const posix = "/mnt/c/Projects/user/My Projects/Café Ünïcödé/repo";
   const spawn = makeFakeWslpathSpawn([{windowsPath: winPath, posixPath: posix}]);
   const r = await resolvePathForDistro(resolveOpts(spawn, "Ubuntu", winPath));
   check("resolvePathForDistro: spaces and Unicode survive real/injected wslpath resolution", r.ok && r.posixPath === posix, r);
@@ -572,15 +572,15 @@ if (process.platform === "win32") {
     // injected wslpath + accessibility probes (DEFECT 4) — this fake
     // stands in for both accessibility probes and the entrypoint's wslpath
     // resolution.
-    const entrypointWindowsPath = path.join("C:\\Users\\user\\.agents\\skills\\project-autopilot", "bin", "ap.cjs");
+    const entrypointWindowsPath = path.join("C:\\Projects\\user\\.agents\\skills\\project-autopilot", "bin", "ap.cjs");
     const spawn = makeFakeWslpathSpawn([
-      {windowsPath: entrypointWindowsPath, posixPath: "/mnt/c/Users/user/.agents/skills/project-autopilot/bin/ap.cjs"},
+      {windowsPath: entrypointWindowsPath, posixPath: "/mnt/c/Projects/user/.agents/skills/project-autopilot/bin/ap.cjs"},
       {windowsPath: null, posixPath: "/home/user/repo"}
     ]);
     const r = await routeRun({
       repoArgs: ["implement the café Ünïcödé feature", "--repo", "\\\\wsl.localhost\\Ubuntu\\home\\user\\repo"],
       cwd: "C:\\cwd",
-      skillRoot: "C:\\Users\\user\\.agents\\skills\\project-autopilot",
+      skillRoot: "C:\\Projects\\user\\.agents\\skills\\project-autopilot",
       readConfig: () => ({exists: true, config: {project: {planning_framework: "speckit"}, execution: {runtime_mode: "wsl2-strong", wsl_distro: "Ubuntu"}}}),
       detectCapabilities: async () => windowsCaps({distro: "Ubuntu"}),
       spawn,
@@ -594,7 +594,7 @@ if (process.platform === "win32") {
     // command through the distro's default shell (backslashes eaten,
     // `$(...)`/backticks/`;` genuinely shell-interpreted), while `--exec`
     // delivers argv exactly as given.
-    check("delegation uses argument-array with -d <distro> --exec /usr/bin/node <ap.cjs> run ... (never plain --, which shells out)", Array.isArray(call?.args) && call.args[0] === "-d" && call.args[1] === "Ubuntu" && call.args[2] === "--exec" && call.args[3] === "/usr/bin/node" && call.args[4] === "/mnt/c/Users/user/.agents/skills/project-autopilot/bin/ap.cjs" && call.args[5] === "run", call?.args);
+    check("delegation uses argument-array with -d <distro> --exec /usr/bin/node <ap.cjs> run ... (never plain --, which shells out)", Array.isArray(call?.args) && call.args[0] === "-d" && call.args[1] === "Ubuntu" && call.args[2] === "--exec" && call.args[3] === "/usr/bin/node" && call.args[4] === "/mnt/c/Projects/user/.agents/skills/project-autopilot/bin/ap.cjs" && call.args[5] === "run", call?.args);
     check("request text with spaces/Unicode is forwarded as one untouched argv element", call?.args.includes("implement the café Ünïcödé feature"), call?.args);
     check("--repo is remapped to the posix path inside the distro", call?.args.includes("--repo") && call.args[call.args.indexOf("--repo") + 1] === "/home/user/repo", call?.args);
     check("no shell is used for delegation", call?.opts?.shell !== true, call?.opts);
@@ -614,16 +614,16 @@ if (process.platform === "win32") {
       queueMicrotask(() => { child.emit("exit", 0, null); child.emit("close", 0, null); });
       return child;
     };
-    const entrypointWindowsPath = path.join("C:\\Users\\user\\.agents\\skills\\project-autopilot", "bin", "ap.cjs");
+    const entrypointWindowsPath = path.join("C:\\Projects\\user\\.agents\\skills\\project-autopilot", "bin", "ap.cjs");
     const spawn = makeFakeWslpathSpawn([
-      {windowsPath: entrypointWindowsPath, posixPath: "/mnt/c/Users/user/.agents/skills/project-autopilot/bin/ap.cjs"},
+      {windowsPath: entrypointWindowsPath, posixPath: "/mnt/c/Projects/user/.agents/skills/project-autopilot/bin/ap.cjs"},
       {windowsPath: null, posixPath: "/home/user/repo"}
     ]);
     const r = await routeSubcommand({
       command: "stop",
       repoArgs: ["--yes", "--repo", "\\\\wsl.localhost\\Ubuntu\\home\\user\\repo"],
       cwd: "C:\\cwd",
-      skillRoot: "C:\\Users\\user\\.agents\\skills\\project-autopilot",
+      skillRoot: "C:\\Projects\\user\\.agents\\skills\\project-autopilot",
       readConfig: () => ({exists: true, config: {project: {planning_framework: "speckit"}, execution: {runtime_mode: "wsl2-strong", wsl_distro: "Ubuntu"}}}),
       detectCapabilities: async () => windowsCaps({distro: "Ubuntu"}),
       spawn,
@@ -653,16 +653,16 @@ if (process.platform === "win32") {
       queueMicrotask(() => { child.emit("exit", 0, null); child.emit("close", 0, null); });
       return child;
     };
-    const entrypointWindowsPath = path.join("C:\\Users\\user\\.agents\\skills\\project-autopilot", "bin", "ap.cjs");
+    const entrypointWindowsPath = path.join("C:\\Projects\\user\\.agents\\skills\\project-autopilot", "bin", "ap.cjs");
     const spawn = makeFakeWslpathSpawn([
-      {windowsPath: entrypointWindowsPath, posixPath: "/mnt/c/Users/user/.agents/skills/project-autopilot/bin/ap.cjs"},
+      {windowsPath: entrypointWindowsPath, posixPath: "/mnt/c/Projects/user/.agents/skills/project-autopilot/bin/ap.cjs"},
       {windowsPath: null, posixPath: "/home/user/repo"}
     ]);
     const r = await routeSubcommand({
       command: "cancel",
       repoArgs: ["operational reason", "--yes", "--repo", "\\\\wsl.localhost\\Ubuntu\\home\\user\\repo"],
       cwd: "C:\\cwd",
-      skillRoot: "C:\\Users\\user\\.agents\\skills\\project-autopilot",
+      skillRoot: "C:\\Projects\\user\\.agents\\skills\\project-autopilot",
       readConfig: () => ({exists: true, config: {project: {planning_framework: "speckit"}, execution: {runtime_mode: "wsl2-strong", wsl_distro: "Ubuntu"}}}),
       detectCapabilities: async () => windowsCaps({distro: "Ubuntu"}),
       spawn,
@@ -685,7 +685,7 @@ if (process.platform === "win32") {
     const r = await routeRun({
       repoArgs: ["--repo", "\\\\wsl.localhost\\OtherDistro\\home\\user\\repo"],
       cwd: "C:\\cwd",
-      skillRoot: "C:\\Users\\user\\.agents\\skills\\project-autopilot",
+      skillRoot: "C:\\Projects\\user\\.agents\\skills\\project-autopilot",
       readConfig: () => ({exists: true, config: {project: {planning_framework: "speckit"}, execution: {runtime_mode: "wsl2-strong", wsl_distro: "Ubuntu"}}}),
       detectCapabilities: async () => windowsCaps({distro: "Ubuntu"}),
       delegateSpawn

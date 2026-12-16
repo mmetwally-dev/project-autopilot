@@ -823,8 +823,8 @@ await test("completed failed check is never reused: ap run on same tree re-runs 
   const dir = makeTempDir();
   try {
     initGitRepo(dir);
-    fs.writeFileSync(path.join(dir, "pass-cmd.mjs"), "import fs from 'node:fs'; fs.appendFileSync('all-runs.log', 'pass\\n'); process.exit(0);\n");
-    fs.writeFileSync(path.join(dir, "fail-cmd.mjs"), "import fs from 'node:fs'; fs.appendFileSync('all-runs.log', 'fail\\n'); process.exit(1);\n");
+    fs.writeFileSync(path.join(dir, "pass-cmd.mjs"), "import fs from 'node:fs'; fs.mkdirSync('.autopilot', { recursive: true }); fs.appendFileSync('.autopilot/all-runs.log', 'pass\\n'); process.exit(0);\n");
+    fs.writeFileSync(path.join(dir, "fail-cmd.mjs"), "import fs from 'node:fs'; fs.mkdirSync('.autopilot', { recursive: true }); fs.appendFileSync('.autopilot/all-runs.log', 'fail\\n'); process.exit(1);\n");
     execFileSync("git", ["add", "pass-cmd.mjs", "fail-cmd.mjs"], { cwd: dir });
     execFileSync("git", ["commit", "-q", "-m", "add cmds"], { cwd: dir });
 
@@ -843,7 +843,7 @@ await test("completed failed check is never reused: ap run on same tree re-runs 
         failFn: () => {},
       });
       assert.equal(s.baselineCheck.status, "failed");
-      const firstRuns = fs.readFileSync(path.join(repo, "all-runs.log"), "utf8").trim().split(/\\r?\\n/);
+      const firstRuns = fs.readFileSync(path.join(repo, ".autopilot", "all-runs.log"), "utf8").trim().split(/\\r?\\n/);
       assert.deepEqual(firstRuns, ["pass", "fail"]);
 
       // Run 2 on the EXACT SAME TREE: must re-run ALL commands (both pass and fail)
@@ -855,7 +855,7 @@ await test("completed failed check is never reused: ap run on same tree re-runs 
         failFn: () => {},
       });
       assert.equal(s.baselineCheck.status, "failed");
-      const secondRuns = fs.readFileSync(path.join(repo, "all-runs.log"), "utf8").trim().split(/\\r?\\n/);
+      const secondRuns = fs.readFileSync(path.join(repo, ".autopilot", "all-runs.log"), "utf8").trim().split(/\\r?\\n/);
       assert.deepEqual(secondRuns, ["pass", "fail", "pass", "fail"], "completed failed check must re-run all commands even on same tree");
     `);
   } finally {

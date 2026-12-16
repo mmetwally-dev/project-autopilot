@@ -25,7 +25,7 @@ function check(name, cond, detail = "") {
 }
 
 // 1. Route extraction from delta paths
-const clinixPhase20Paths = [
+const acmePhase20Paths = [
   "apps/web/src/app/[locale]/admin/tenants/page.tsx",
   "apps/web/src/app/[locale]/admin/tenants/[id]/page.tsx",
   "apps/web/src/app/[locale]/admin/tenants/provisioning/[operationId]/page.tsx",
@@ -33,7 +33,7 @@ const clinixPhase20Paths = [
   "apps/web/src/app/api/admin/tenants/route.ts",
   "apps/web/src/app/[locale]/admin/tenants/page.test.tsx",
 ];
-const routes20 = extractUiRoutesFromDelta(clinixPhase20Paths);
+const routes20 = extractUiRoutesFromDelta(acmePhase20Paths);
 check("extractUiRoutesFromDelta extracts the 3 SampleApp Phase 20 routes",
   JSON.stringify(routes20) === JSON.stringify([
     "/admin/tenants",
@@ -80,7 +80,7 @@ try {
   const resRefuse = shouldRefuseVerifierPassForBrowserCheck({
     vv: passWithoutBrowser,
     runDir: emptyRunDir,
-    deltaPaths: clinixPhase20Paths,
+    deltaPaths: acmePhase20Paths,
     appServerStarted: true,
     playwrightAvailable: true,
     alreadyRetried: false,
@@ -98,7 +98,7 @@ try {
   const resAlreadyRetried = shouldRefuseVerifierPassForBrowserCheck({
     vv: passWithoutBrowser,
     runDir: emptyRunDir,
-    deltaPaths: clinixPhase20Paths,
+    deltaPaths: acmePhase20Paths,
     appServerStarted: true,
     playwrightAvailable: true,
     alreadyRetried: true,
@@ -130,7 +130,7 @@ try {
   const resRealFailure = shouldRefuseVerifierPassForBrowserCheck({
     vv: passWithoutBrowser,
     runDir: failWrapperRunDir,
-    deltaPaths: clinixPhase20Paths,
+    deltaPaths: acmePhase20Paths,
     appServerStarted: true,
     playwrightAvailable: true,
     alreadyRetried: false,
@@ -165,7 +165,7 @@ try {
     "Verify phase 20",
     configWithApp,
     { phaseIndex: 19 },
-    { cwd: tmpRoot, deltaPaths: clinixPhase20Paths, playwrightRuntime: fakePwRuntime },
+    { cwd: tmpRoot, deltaPaths: acmePhase20Paths, playwrightRuntime: fakePwRuntime },
     async (_role, prompt) => {
       promptsSeen.push(prompt);
       if (promptsSeen.length === 1) {

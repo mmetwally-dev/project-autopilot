@@ -251,7 +251,7 @@ export function missionFor(repo, s) {
   const ov = missionOverride(repo);
   if (ov) return sanitizeMissionName(ov);
   const phase = String(s?.phase || "");
-  const isPlanningPhase = /planning|escalated/.test(phase) || String(s?.step || "").startsWith("planning");
+  const isPlanningPhase = /planning|escalated|baseline_check/.test(phase) || String(s?.step || "").startsWith("planning");
   let name = null;
   if (s?.mission) { const n = stripSeqPrefix(s.mission); if (n) name = n; }
   if (!name && !isPlanningPhase) {

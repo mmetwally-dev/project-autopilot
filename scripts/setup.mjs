@@ -1093,6 +1093,10 @@ function printCurrentSummary(current) {
   if (!baselineCheckEnabled) {
     console.log("✓ baseline check: off (tests.baseline_check=false)");
   }
+  const baselineReuseEnabled = current.gates?.baseline_reuse_on_resume !== false && current.tests?.baseline_reuse_on_resume !== false;
+  if (!baselineReuseEnabled) {
+    console.log("✓ baseline reuse on resume: off (tests.baseline_reuse_on_resume=false)");
+  }
   const baselineExtra = Array.isArray(current.gates?.baseline_extra_commands)
     ? current.gates.baseline_extra_commands
     : (Array.isArray(current.tests?.baseline_extra_commands) ? current.tests.baseline_extra_commands : []);
@@ -1110,6 +1114,13 @@ function printCurrentSummary(current) {
   const retryTestCmd = current.gates?.retry_test_command ?? current.tests?.retry_test_command ?? null;
   if (retryTestCmd) {
     console.log(`✓ retry test command: ${retryTestCmd}`);
+  }
+  const rawMissionRecordDir = current.workflow?.mission_record_dir ?? current.workflow?.missionRecordDir;
+  const missionRecordDir = rawMissionRecordDir === undefined ? "autopilot-missions" : rawMissionRecordDir;
+  if (missionRecordDir === false || missionRecordDir === "") {
+    console.log("✓ mission record: off (workflow.mission_record_dir=false)");
+  } else {
+    console.log(`✓ mission record: ${missionRecordDir} (workflow.mission_record_dir)`);
   }
 
   // Print-only: displays install commands, must never execute the command it displays.

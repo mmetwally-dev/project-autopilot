@@ -50,7 +50,8 @@ function playwrightGuidanceLines(playwrightRuntime) {
 }
 
 export function verifierTask(task, cwd = null, scratchDir = null, config = null, playwrightRuntime = null, appServerUp = false, knownFailures = null) {
-  const gateCommands = Array.isArray(config?.gates?.commands) ? config.gates.commands.filter(Boolean) : [];
+  const configuredGateCommands = Array.isArray(config?.gates?.commands) ? config.gates.commands.filter(Boolean) : [];
+  const gateCommands = configuredGateCommands.filter(command => !/\bvitest\b/i.test(command));
   const pwReady = playwrightRuntime?.module?.status === "discovered" && playwrightRuntime?.browser?.status === "discovered";
   // Backlog #5 correction: ap-browser-check joins the app server's network
   // namespace and needs APP_BASE_URL from a live server session. It is only
@@ -64,6 +65,8 @@ export function verifierTask(task, cwd = null, scratchDir = null, config = null,
   const lines = [
     "You are the verification/QA role.",
     "Verify independently. Do not modify repository files and never commit or push.",
+    ...(configuredGateCommands.length ? ["Do not run vitest or other unit-test commands; judge test results from the recorded gate log."] : []),
+    "Environment limitations are notes, never findings that count toward FAIL.",
     "Report through stdout only; the trusted relay writes the central result.json.",
     approvedCommands.length
       ? ["Trusted orchestration has approved only these exact verification commands:", ...approvedCommands.map(command => `  - ${command}`)].join("\n")

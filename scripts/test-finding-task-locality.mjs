@@ -2517,10 +2517,12 @@ async function runFindingsPhasewideCase() {
         t2.includes("FINDING-TWO") &&
         !briefWorkPart(t2).includes("FINDING-PHASEWIDE") && briefHandledPart(t2).includes("FINDING-PHASEWIDE"),
         t2.slice(0, 400));
-      check(`${tag}: T1 handled section labels T2 with real ID`,
-        t1.includes(`T2 (${ids[1]})`), t1.slice(0, 400));
-      check(`${tag}: T2 handled section labels T1 with real ID`,
-        t2.includes(`T1 (${ids[0]})`), t2.slice(0, 400));
+      check(`${tag}: T1 handled section labels T2 with display ref`,
+        briefHandledPart(t1).includes("Already handled by T2 —") &&
+        !briefHandledPart(t1).includes(ids[0]) && !briefHandledPart(t1).includes(ids[1]), t1.slice(0, 400));
+      check(`${tag}: T2 handled section labels T1 with display ref`,
+        briefHandledPart(t2).includes("Already handled by T1 —") &&
+        !briefHandledPart(t2).includes(ids[0]) && !briefHandledPart(t2).includes(ids[1]), t2.slice(0, 400));
       check(`${tag}: T1 never files anything under Findings not linked`,
         !t1.includes("Findings not linked"), t1.slice(0, 400));
     } else {

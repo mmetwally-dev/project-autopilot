@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { networkIsolationPrefix, sandboxCommandPrefix, decideExecution, logShellDecision } from "./shell-guard.mjs";
+import { raiseChildOomScore } from "./oom-score.mjs";
 
 export function runGuardedCommand(cwd, command, env, shellGuard, options = "unspecified") {
   const opts = typeof options === "string" ? { label: options } : (options || {});
@@ -101,6 +102,7 @@ async function runGuardedCommandCaptured(cwd, command, env, shellGuard, opts) {
   const maxOutputBytes = Number.isFinite(opts.maxOutputBytes) && opts.maxOutputBytes > 0 ? opts.maxOutputBytes : 2 * 1024 * 1024;
   return new Promise((resolve, reject) => {
     const child = spawn(plan.bin, plan.args, { cwd, env, shell: false, stdio: ["inherit", "pipe", "pipe"], ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
+    raiseChildOomScore(child.pid);
     let timedOut = false;
     const timer = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? setTimeout(() => {

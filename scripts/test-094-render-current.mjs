@@ -38,7 +38,7 @@ const MISSION_095_PROGRESS_LOG = String.raw`2026-10-17T12:46:04+03:00  START | R
 2026-10-17T12:46:36+03:00  ACTIVITY | STREAM=stdout | BYTES=250 | LAST={"type":"step_start","timestamp":1792230396173,"sessionID":"ses_eb6becc4dffeFCHF889K9c0cOx","part":{"id":"prt_1494190f4001FwTux3PQiCeDX1","messageID":"msg_149418825001vpFS0eunvliu8s","sessionID":"ses_eb6becc4dffeFCHF889K9c0cOx","type":"step-start"}}
 2026-10-17T12:46:37+03:00  ACTIVITY | STREAM=stderr | BYTES=121 | LAST=timestamp=2026-10-17T09:46:37.237Z level=INFO run=004e5f83 message=loop session.id=ses_eb6becc4dffeFCHF889K9c0cOx step=5
 2026-10-17T12:46:41+03:00  ACTIVITY | STREAM=stdout | BYTES=250 | LAST={"type":"step_start","timestamp":1792230401153,"sessionID":"ses_eb6becc4dffeFCHF889K9c0cOx","part":{"id":"prt_14941a448001NpMK2LKMb31DNW","messageID":"msg_14941953b001h5vKGkUV0UQIgF","sessionID":"ses_eb6becc4dffeFCHF889K9c0cOx","type":"step-start"}}
-2026-10-17T12:46:43+03:00  ACTIVITY | STREAM=stderr | BYTES=240 | LAST=timestamp=2026-10-17T09:46:43.012Z level=INFO run=004e5f83 message=evaluated permission=read pattern=.autopilot/missions/095-home-linux-projects/runs/01-planner-8dc646d0/brief.txt action.permission=read action.pattern=* action.action=allow
+2026-10-17T12:46:43+03:00  ACTIVITY | STREAM=stderr | BYTES=240 | LAST=timestamp=2026-10-17T09:46:43.012Z level=INFO run=004e5f83 message=evaluated permission=read pattern=.autopilot/missions/095-acme-app-projects/runs/01-planner-8dc646d0/brief.txt action.permission=read action.pattern=* action.action=allow
 2026-10-17T12:46:45+03:00  ACTIVITY | STREAM=stdout | BYTES=250 | LAST={"type":"step_start","timestamp":1792230405544,"sessionID":"ses_eb6becc4dffeFCHF889K9c0cOx","part":{"id":"prt_14941b533001k8XNYv1d2fc6xL","messageID":"msg_14941ac8c0012ATkiaOxGYs0gT","sessionID":"ses_eb6becc4dffeFCHF889K9c0cOx","type":"step-start"}}
 2026-10-17T12:46:49+03:00  ACTIVITY | STREAM=stderr | BYTES=182 | LAST=timestamp=2026-10-17T09:46:49.438Z level=INFO run=004e5f83 message="resolved path" arg=/home/user/projects/project-autopilot-dev resolved=/home/user/projects/project-autopilot-dev
 2026-10-17T12:46:52+03:00  ACTIVITY | STREAM=stdout | BYTES=250 | LAST={"type":"step_start","timestamp":1792230412227,"sessionID":"ses_eb6becc4dffeFCHF889K9c0cOx","part":{"id":"prt_14941cfb8001uYxRpX4wwCuBfi","messageID":"msg_14941c55d0016s1Xv3eaK39aMK","sessionID":"ses_eb6becc4dffeFCHF889K9c0cOx","type":"step-start"}}
@@ -267,7 +267,7 @@ const POLICY = {
   check("095: tail carries a step heartbeat", tail.some((e) => e.kind === "STEP"), tail);
 
   const state = {
-    mission: "095-home-linux-projects", phase: "implementing", step: "run", phaseIndex: 0, attempt: 1,
+    mission: "095-acme-app-projects", phase: "implementing", step: "run", phaseIndex: 0, attempt: 1,
     planningDetection: { framework: "standalone" },
   };
   const runs = [

@@ -34,6 +34,7 @@ import {
   loadReviewFeedback,
   DEFECT_PATTERN_FIX_INSTRUCTION,
 } from "./review-feedback.mjs";
+import { findingPathsFromText } from "./finding-batches.mjs";
 import {
   handoffNoteCitedExcerpts,
 } from "./per-task-budget.mjs";
@@ -743,6 +744,54 @@ export function loadFindingTasks(state, key, {phaseTaskDigest} = {}) {
   };
 }
 
+// The files a task's own VERIFY COMMAND names: the text after `verify:` in
+// task.text (or the separate task.verify field). Used by backlog #3 (b): a
+// finding that cites the task's own verify/test file is that task's to fix,
+// never read-only "already handled" context, even when the record gave it to
+// another task. Deliberately NOT the rest of the task text (a shared source
+// file merely mentioned there is read-only context) and NOT the task's
+// recorded touched-file facts — those may overlap a neighbour's finding
+// legitimately and must stay read-only too.
+function taskVerifyCommandTexts(task) {
+  const sources = [];
+  if (typeof task.verify === "string" && task.verify.trim()) sources.push(task.verify);
+  if (typeof task.text === "string" && task.text) {
+    // The LAST `verify:` in the line wins, so an earlier prose mention cannot
+    // hide the actual command the task runs.
+    const re = /\bverify\s*:/gi;
+    let start = -1;
+    let match;
+    while ((match = re.exec(task.text)) !== null) start = match.index + match[0].length;
+    if (start >= 0) sources.push(task.text.slice(start));
+  }
+  return sources;
+}
+
+function taskLineFiles(taskId, phaseTasks, record) {
+  const index = Array.isArray(record?.taskIds) ? record.taskIds.indexOf(taskId) : -1;
+  const task = index >= 0 && Array.isArray(phaseTasks) ? phaseTasks[index] : null;
+  if (!task || typeof task !== "object" || Array.isArray(task)) return new Set();
+  const files = new Set();
+  for (const source of taskVerifyCommandTexts(task)) {
+    for (const file of findingPathsFromText(source)) files.add(file);
+  }
+  return files;
+}
+
+function findingCitedFiles(finding) {
+  if (typeof finding === "string") return findingPathsFromText(finding);
+  if (!finding || typeof finding !== "object" || Array.isArray(finding)) return [];
+  return findingPathsFromText([finding.location, finding.file, finding.path, finding.text, finding.problem, finding.message]
+    .filter(value => typeof value === "string" && value)
+    .join(" "));
+}
+
+function taskLineCitesFindingFile(taskId, finding, phaseTasks, record) {
+  const ownFiles = taskLineFiles(taskId, phaseTasks, record);
+  if (!ownFiles.size) return false;
+  return findingCitedFiles(finding).some(file => ownFiles.has(file));
+}
+
 // TASK-24 step 4 — which findings does ONE re-run task's brief get?
 //
 // `findings` is the `loadReviewFeedback` output (rendered strings, in
@@ -759,15 +808,22 @@ export function loadFindingTasks(state, key, {phaseTaskDigest} = {}) {
 //   finding concerns the whole phase (`tasks: []`). It reaches every
 //   re-run task because it genuinely applies to all of them.
 // - `unlinked`: `source:"none"`, or any unknown future source. The tag
-//   was missing (a reviewer mistake) and no file matched. It reaches
-//   every re-run task as a fail-safe, because we can't tell who it's
-//   about. This is not the same as phase-wide, and must never be
-//   described as phase-wide.
+//   was missing (a reviewer mistake) and no file matched. A fix batch
+//   normalizes these to ONE owner before `findingsForTask` sees them
+//   (see finding-batches.mjs), so they never fan out to every task. This
+//   group remains for a raw/legacy record that reaches this function
+//   without batch preparation; it is a fail-safe that never silently
+//   drops a finding, and must never be described as phase-wide.
 // - `handled`: `declared`/`file` findings whose ONE owner is another
 //   task (mission 052 (a)). Read-only context only — the finding is
 //   already owned and must not be fixed here, so it never reaches
 //   `fixPassBriefExcerpts`. Each entry is `{taskLabel, finding}`, with
 //   the owner's 1-based label from its position in `record.taskIds`.
+//   Backlog #3 (b) exception: a finding that cites a verify/test file this
+//   task's own verify command names joins `own` instead, because a missing
+//   file is exactly why that task's local check failed. A shared source file
+//   merely mentioned in the task text (outside its verify command) is not
+//   this task's own file and stays read-only here.
 //
 // Fallback (today's behaviour: return all `findings` in `own` with
 // `fallback: true`) when the record cannot be trusted for this task:
@@ -777,7 +833,7 @@ export function loadFindingTasks(state, key, {phaseTaskDigest} = {}) {
 // another task is read-only context, never work. Order within each
 // group is the original finding order; finding text is never invented
 // or rewritten.
-export function findingsForTask({findings, record, taskId, revision} = {}) {
+export function findingsForTask({findings, record, taskId, revision, phaseTasks} = {}) {
   const list = Array.isArray(findings) ? [...findings] : [];
   const fallbackResult = () => ({own: [...list], phaseWide: [], unlinked: [], handled: [], fallback: true});
   if (!record || typeof record !== "object" || Array.isArray(record)) return fallbackResult();
@@ -791,8 +847,9 @@ export function findingsForTask({findings, record, taskId, revision} = {}) {
   // every re-run task because it genuinely applies to all of them.
   const phaseWide = [];
   // `unlinked`: source "none" or any unknown future source — a fail-safe
-  // delivered to every re-run task because we cannot tell who it is
-  // about. Fail-open towards delivering it; never describe as phase-wide.
+  // only for a raw/legacy record. A fix batch assigns one owner before
+  // this function is called (finding-batches.mjs), so a normal re-run
+  // never gets the same unlinked finding in every task's brief.
   const unlinked = [];
   // `handled`: mapped findings owned by ANOTHER task — read-only
   // context, never work for this task (mission 052 (a)).
@@ -809,7 +866,11 @@ export function findingsForTask({findings, record, taskId, revision} = {}) {
     for (const id of taskIds) {
       if (typeof id !== "string" || !id) continue;
       const index = known.indexOf(id);
-      if (index < 0) { labels.push(id); continue; }
+      if (index < 0) { labels.push(Array.isArray(phaseTasks) ? displayTaskLabel(id, known, phaseTasks) : id); continue; }
+      if (Array.isArray(phaseTasks) && phaseTasks[index]) {
+        labels.push(taskDisplayRef(phaseTasks[index], index));
+        continue;
+      }
       const pos = taskLabel(index);
       labels.push(id === pos ? pos : `${pos} (${id})`);
     }
@@ -821,6 +882,12 @@ export function findingsForTask({findings, record, taskId, revision} = {}) {
     const taskIds = entry && typeof entry === "object" && Array.isArray(entry.taskIds) ? entry.taskIds : [];
     if (MAPPED_SOURCES.includes(source) && taskIds.length > 0) {
       if (typeof taskId === "string" && taskId && taskIds.includes(taskId)) own.push(list[i]);
+      // Backlog #3 (b): a task re-run because its own local check failed
+      // must not be told "another task already handled this" when the
+      // finding cites this task's own verify/test file (a missing test file
+      // is exactly why its local check failed). Such a finding is this
+      // task's to fix, so it joins `own` instead of `handled`.
+      else if (taskLineCitesFindingFile(taskId, list[i], phaseTasks, record)) own.push(list[i]);
       // Another task owns this finding: it belongs to that task's brief
       // and to nobody else's work. It is kept as read-only context so
       // the implementer can see the whole picture without redoing it.
@@ -1264,6 +1331,7 @@ export function fixPassBriefExcerpts(findings, readFile, options = {}) {
 // `span` and trailing carry:true tasks are trimmed for normal loop handling.
 export function collectOverlapReverifyBatch({
   phaseTaskIds,
+  phaseTasks,
   startIndex,
   findingRecord,
   taskFindings,
@@ -1301,6 +1369,7 @@ export function collectOverlapReverifyBatch({
         record: findingRecord,
         taskId: tid,
         revision,
+        phaseTasks,
       });
       if (!grouped.fallback && grouped.own.length === 0 && grouped.phaseWide.length === 0 && grouped.unlinked.length === 0) {
         const entry = {kind: "overlap", taskId: tid, taskIndex: i, decision: d, grouped};
@@ -1355,19 +1424,14 @@ export function buildCombinedOverlapReverifyBrief({
   resumeNote = "",
   autoRejectNote = "",
 } = {}) {
-  const fixLabels = (fixingTaskIds || []).map((id) => {
-    const idx = Array.isArray(phaseTaskIds) ? phaseTaskIds.indexOf(id) : -1;
-    if (idx < 0) return id;
-    const pos = taskLabel(idx);
-    return id === pos ? pos : `${pos} (${id})`;
-  }).join(", ");
+  const fixLabels = (fixingTaskIds || []).map((id) => displayTaskLabel(id, phaseTaskIds, phaseTasks)).join(", ");
   const filesList = (changedFiles || []).join(", ");
   const taskLines = (overlapTasks || []).map((entry) => {
     const idx = entry.taskIndex;
     const task = Array.isArray(phaseTasks) ? phaseTasks[idx] : null;
     const ref = taskDisplayRef(task, idx);
-    const text = typeof task?.text === "string" && task.text.trim() ? task.text.trim() : entry.taskId;
-    return `- ${ref} (${entry.taskId}): ${text}`;
+    const text = typeof task?.text === "string" && task.text.trim() ? task.text.trim() : ref;
+    return `- ${ref}: ${text}`;
   }).join("\n");
 
   const header = `Combined overlap re-verify (${framework} — Phase ${phaseNumber}${phaseTotal ? ` of ${phaseTotal}` : ""}${phaseName ? `: ${phaseName}` : ""})`;
@@ -1544,7 +1608,13 @@ function displayTaskLabel(id, phaseTaskIds, phaseTasks) {
       return taskDisplayRef(phaseTasks[idx], idx);
     }
   }
-  return String(id);
+  return /^T\d+(?:\.\d+)*$/i.test(String(id)) ? String(id) : "an earlier task";
+}
+
+export function buildOverlapReverifyText(overlap, phaseTaskIds, phaseTasks) {
+  const labels = (overlap.taskIds ?? []).map(id => displayTaskLabel(id, phaseTaskIds, phaseTasks)).join(", ");
+  const files = (overlap.files ?? []).join(", ");
+  return `This task is being re-run because the fix for task(s) ${labels} changed file(s) it owns: ${files}. That fix is already done — do not redo it. Re-verify this task against its acceptance criteria and repair only what the change broke.`;
 }
 
 export function buildImplementerRerunReason({
@@ -1552,6 +1622,7 @@ export function buildImplementerRerunReason({
   taskId = null,
   findingRecord = null,
   findings = [],
+  findingIndexes = null,
   carried = null,
   wholePhasePass = false,
   unlinkedCount = null,
@@ -1617,7 +1688,7 @@ export function buildImplementerRerunReason({
       if (files.length >= 1) return `re-run ${label}: gate failure in ${files[0]}`;
       return `re-run ${label}: gate failure`;
     }
-    const ids = [...new Set(matched.map((m) => findingRefId(m.raw, m.index)).filter(Boolean))];
+    const ids = [...new Set(matched.map((m) => findingRefId(m.raw, findingIndexes?.[m.index] ?? m.index)).filter(Boolean))];
     if (ids.length === 1) return `re-run ${label}: review finding ${ids[0]}`;
     if (ids.length > 1) return `re-run ${label}: review findings ${ids.slice(0, 3).join(", ")}${ids.length > 3 ? ` (+${ids.length - 3})` : ""}`;
     return `re-run ${label}: review finding`;
@@ -1648,7 +1719,7 @@ export function buildImplementerRerunReason({
       const file = shortenPathForReason(findingLocation(list[0]));
       return file ? `re-run ${label}: gate failure in ${file}` : `re-run ${label}: gate failure`;
     }
-    const id = findingRefId(list[0], 0);
+    const id = findingRefId(list[0], findingIndexes?.[0] ?? 0);
     return id ? `re-run ${label}: review finding ${id}` : `re-run ${label}: review finding`;
   }
 

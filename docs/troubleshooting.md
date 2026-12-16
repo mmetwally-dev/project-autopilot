@@ -25,8 +25,14 @@ may be marked `accepted_offline_limit`.
 `ap note "<your decision>"` (works while the run is live). Planner and
 reviewers then treat it as binding; `ap note --clear` removes it.
 
-**A role is rate-limited.** Add fallbacks with `ap config --role <role>`. With
-opencode free models, other free models are tried by themselves.
+**A role is rate-limited or hits a provider error.** Add fallbacks with
+`ap config --role <role>`. With opencode free models, other free models are
+tried by themselves. Sticky fallbacks stay active until the provider's reported
+reset time (or `advanced.fallback_retry_primary_minutes`, default 60).
+Antigravity (`agy`) `NOT_FOUND`/404 and 5xx/`UNAVAILABLE`/`INTERNAL` provider
+errors with no file changes wait 30 s and retry the same model once, then fall
+back; if no fallback succeeds, the run escalates with `provider_error_escalation`
+naming the status, code, adapter, model and role.
 
 **The network went down during a run.** Autopilot waits with backoff up to
 `advanced.network_wait_minutes` (default 60) without spending retries, then
@@ -37,7 +43,19 @@ message says (for example run `agy` and sign in, or `codex login`), then `ap run
 
 **A session was stopped as `IDLE_HANG`.** It was silent for
 `time_limits.silent_run_minutes`. It is retried automatically; raise the
-setting if your tools are slow to print.
+setting if your tools are slow to print. On Linux, long-running `rg`/`grep`/`find`
+children of a silent run are killed after 10 minutes (`AUTOPILOT_SEARCH_SILENCE_MS`
+/ `AUTOPILOT_SEARCH_CHILD_MS`) so the session can recover without tripping `IDLE_HANG`.
+
+**A baseline check or gate was killed (`out of memory (killed)`) or shows `INTERRUPTED`.**
+`SIGKILL` / exit 137 is classified as `out of memory (killed)`. `ap run --detach`
+runs under `systemd-run` with `OOMPolicy=continue` and keeps the orchestrator
+at a lower OOM score than child processes; run `ap run` to resume an interrupted
+`baseline_check` from saved progress.
+
+**Planning rejected a `verify:` command.** Deterministic checks require valid
+`bash -n` syntax and double-quoted paths whenever a token contains `( ) [ ] * ?`
+or spaces (e.g. `npx vitest run "apps/web/src/app/[locale]/(app)/page.test.tsx"`).
 
 **The gate fails on tests the mission did not touch.** Tests that also fail
 on the code before the phase are not blamed on the phase. Fix them separately,

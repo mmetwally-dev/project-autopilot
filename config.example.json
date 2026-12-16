@@ -126,12 +126,14 @@
     "pause_for_plan_approval": false,
     "parallel_independent_tasks": false,
     "use_worktrees": true,
-    "commit_by_human": true
+    "commit_by_human": true,
+    "mission_record_dir": "autopilot-missions"
   },
   "tests": {
     "gate_commands": [],
     "final_gate_commands": [],
     "baseline_check": true,
+    "baseline_reuse_on_resume": true,
     "baseline_extra_commands": [],
     "baseline_skip": [],
     "retry_gate": "full",

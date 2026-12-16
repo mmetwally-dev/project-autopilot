@@ -116,8 +116,8 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
   assert.equal(model.planning.rounds[3].gate, "plan");
   assert.equal(model.planning.rounds[3].revision, 1);
 
-  assert.ok(rendered.includes("  Round 2 (spec revision 1 of 10)"));
-  assert.ok(rendered.includes("  Round 4 (plan revision 1 of 10)"));
+  assert.ok(rendered.includes("  Round 2 (spec/codemap revision 1 of 10)"));
+  assert.ok(rendered.includes("  Round 4 (plan/tasks revision 1 of 10)"));
   assert.ok(!rendered.includes("revision 2 of 10"));
   console.log("PASS 3: Standalone with stages shows per-stage revision");
 }
