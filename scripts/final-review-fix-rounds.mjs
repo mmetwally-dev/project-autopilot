@@ -430,6 +430,10 @@ export async function runFinalReviewFixRounds({
       if (typeof checkEvidenceRefusal === "function") {
         try { retryRefusal = checkEvidenceRefusal({review, gate: null}); } catch { retryRefusal = null; }
       }
+      if (retryRefusal?.outcome === "blocked") {
+        review = await runFinalReview({round: readFinalReviewFixRoundsUsed(state), used: readFinalReviewFixRoundsUsed(state), limit, gate: null, brief: null, reviewerRetry: true});
+        try { retryRefusal = checkEvidenceRefusal({review, gate: null}); } catch { retryRefusal = null; }
+      }
       if (isFinalReviewBypass({review, evidenceRefusal: retryRefusal})) {
         return {outcome: "bypass", review, evidenceRefusal: retryRefusal, gate: null, roundsUsed: readFinalReviewFixRoundsUsed(state), limit};
       }
@@ -490,9 +494,14 @@ export async function runFinalReviewFixRounds({
     }
 
     // Mid-loop bypass: refusal or policy violation ends the loop without
-    // consuming further rounds.
+    // consuming further rounds. If blocked by sandbox cache EROFS, retry the
+    // final reviewer once before bypassing.
     let refusal = null;
     if (typeof checkEvidenceRefusal === "function") {
+      try { refusal = checkEvidenceRefusal({review, gate}); } catch { refusal = null; }
+    }
+    if (refusal?.outcome === "blocked" && typeof runFinalReview === "function") {
+      review = await runFinalReview({round, used, limit, gate, brief, reviewerRetry: true});
       try { refusal = checkEvidenceRefusal({review, gate}); } catch { refusal = null; }
     }
     if (isFinalReviewBypass({review, evidenceRefusal: refusal})) {

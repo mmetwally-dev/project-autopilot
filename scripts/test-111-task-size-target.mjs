@@ -17,19 +17,19 @@ check("planner text carries the top rule task size wins over phase count", taskS
 const rv = taskSizeReviewText(25);
 check("reviewer text: target, annotation accepted, concrete split required", rv.includes("About 25 implementer turns") && rv.includes("size: cannot split") && rv.includes("accept it") && rv.includes("concrete split"));
 check("reviewer text FAILs the concrete count rule, not a turn guess", rv.includes("more than 3 distinct changes") && rv.includes("more than 2 files to edit") && rv.includes("never FAIL a task on a turn estimate alone"));
-check("defaults: implementer 40, plan_reviewer 30, free 45, code_reviewer 22", PER_TASK_MAX_TURNS_DEFAULT === 40 && PER_ROLE_CAPS_DEFAULT.plan_reviewer.maxTurns === 30 && FREE_MODEL_TURNS_CAP_DEFAULT === 45 && PER_ROLE_CAPS_DEFAULT.code_reviewer.maxTurns === 22);
+check("defaults: every role 40 turns, free 45", PER_TASK_MAX_TURNS_DEFAULT === 40 && FREE_MODEL_TURNS_CAP_DEFAULT === 45 && ["planner", "plan_reviewer", "code_reviewer", "verifier"].every((r) => PER_ROLE_CAPS_DEFAULT[r].maxTurns === 40));
 
 const base = {schema_version: "1.4", project: {planning_framework: "gsd"}, roles: {}};
 // migrateConfig yields the v4 layout; wrap through toRuntimeConfig to read the
 // runtime policy the code consumes.
 const toRt = (input) => toRuntimeConfig(migrateConfig(input).config);
 const old = toRt({...base, policy: {per_task_max_turns: 30, caps: {plan_reviewer: {max_turns: 22}, code_reviewer: {max_turns: 22}}}});
-check("migration: old defaults 30/22 upgraded to 40/30", old.policy.per_task_max_turns === 40 && old.policy.caps.plan_reviewer.max_turns === 30 && old.policy.caps.code_reviewer.max_turns === 22);
+check("migration: old defaults 30/22 upgraded to 40/40", old.policy.per_task_max_turns === 40 && old.policy.caps.plan_reviewer.max_turns === 40 && old.policy.caps.code_reviewer.max_turns === 40);
 const custom = toRt({...base, policy: {per_task_max_turns: 35, caps: {plan_reviewer: {max_turns: 25}}}});
 check("migration: custom values kept", custom.policy.per_task_max_turns === 35 && custom.policy.caps.plan_reviewer.max_turns === 25);
 const layoutOld = migrateConfig({...base, policy: {per_task_max_turns: 30, caps: {plan_reviewer: {max_turns: 22}, code_reviewer: {max_turns: 22}}}});
 const again = toRt(layoutOld.config);
-check("migration: idempotent", again.policy.per_task_max_turns === 40 && again.policy.caps.plan_reviewer.max_turns === 30);
+check("migration: idempotent", again.policy.per_task_max_turns === 40 && again.policy.caps.plan_reviewer.max_turns === 40);
 // Test the one-time marker (defaults_111_applied) persistence through the
 // full load path with meta file. Scenario: v3 config with legacy default 30
 // migrates to v4 (rewritten to 40, marker set in meta). Operator then

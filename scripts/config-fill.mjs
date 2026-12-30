@@ -12,7 +12,7 @@ import fs from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { DEFAULTS, migrateTimeLimitNames, migratePlanApprovalKey } from "./config-layout.mjs";
+import { DEFAULTS, migrateTimeLimitNames, migratePlanApprovalKey, migrateDuplicateConfigKeys } from "./config-layout.mjs";
 import { schemaReferenceFor, schemaReferenceResolves } from "./config-schema-ref.mjs";
 import { loadAndMigrateConfig, CURRENT_SCHEMA, migrateV4Caps } from "./config-migration.mjs";
 import { normalizeAgyModelEffort } from "./agy-model-effort.mjs";
@@ -89,7 +89,7 @@ export function fillLayout(layout, configPath) {
   // `ap config fill` also rewrites the old `mission_timeout_minutes` name and
   // drops `approve_plan_myself` (replaced by `pause_for_plan_approval`).
   const timeRenamed = migrateTimeLimitNames(isPlainObject(layout) ? layout : {});
-  const source = migratePlanApprovalKey(timeRenamed.layout).layout;
+  const source = migrateDuplicateConfigKeys(migratePlanApprovalKey(timeRenamed.layout).layout);
   const out = {};
 
   for (const [key, value] of Object.entries(source)) {

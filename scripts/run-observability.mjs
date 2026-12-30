@@ -250,7 +250,10 @@ export function initRun(dir, meta = {}) {
   // Mission 094 Phase 3 task 3.2: keep the compact watch-summary cache current
   // at the run-write points so a later render never re-reads every run dir.
   // Best-effort (a failed cache write must never break a run); a dir that is
-  // not a mission run dir is a no-op.
+  // not a mission run dir is a no-op. Immediate flush preserves visibility
+  // before blocking work (and supersedes any stale pending timer for this dir).
+  { const pending = pendingSummary.get(dir); if (pending?.timer) clearTimeout(pending.timer); pendingSummary.delete(dir); }
+  lastSummaryFlush.set(dir, Date.now());
   updateSummaryForRunDir(dir);
   return status;
 }
@@ -258,11 +261,14 @@ export function initRun(dir, meta = {}) {
 // Mark a run as PREPARING (before its CLI exists) so status.json, and therefore
 // the watch report, names the setup step that is running instead of showing a
 // running run with pid null. Best-effort like every observability write.
+// Flush immediately so the blocking-step label (e.g. git-guard, snapshot-before)
+// is visible in WATCH-REPORT.md before the synchronous work begins; post-step
+// metadata writes (prepareRun, updateRunSnapshots) coalesce via scheduleSummaryUpdate.
 export function setRunPreparing(dir, action) {
   const name = String(action || "").trim();
   if (!name) return false;
   updateStatus(dir, { updated_at: localIso(), last_action: `preparing: ${name}` });
-  try { updateSummaryForRunDir(dir); } catch { /* ignore */ }
+  try { flushSummaryNow(dir); } catch { /* ignore */ }
   return true;
 }
 
@@ -276,9 +282,46 @@ export function prepareRun(dir, { action, detail = null, durationMs = null } = {
   const duration = Number.isFinite(Number(durationMs)) && Number(durationMs) >= 0 ? ` | DURATION=${formatDuration(Number(durationMs))}` : "";
   appendProgress(dir, `PREPARE | ${name}${suffix}${duration}`);
   updateStatus(dir, { updated_at: localIso(), last_action: `preparing: ${name}` });
-  try { updateSummaryForRunDir(dir); } catch { /* ignore */ }
+  try { scheduleSummaryUpdate(dir); } catch { /* ignore */ }
   return true;
 }
+
+// Backlog #7: observe() ran updateSummaryForRunDir ~1/s, and each call reads,
+// parses and rewrites the whole (tens of MB) watch-summary.json. Live-progress
+// updates are debounced per run dir: at most one pending trailing update, default
+// 20 s (AP_SUMMARY_DEBOUNCE_MS overrides). Run end / process exit always flush,
+// and the report renderer patches the few stale run dirs in memory meanwhile.
+const SUMMARY_DEBOUNCE_MS_DEFAULT = 20000;
+const pendingSummary = new Map(); // dir -> { timer, lastFlush }
+const lastSummaryFlush = new Map();
+function summaryDebounceMs() {
+  const v = Number(process.env.AP_SUMMARY_DEBOUNCE_MS);
+  return Number.isFinite(v) && v >= 0 ? v : SUMMARY_DEBOUNCE_MS_DEFAULT;
+}
+function flushSummaryNow(dir) {
+  const p = pendingSummary.get(dir);
+  if (p?.timer) clearTimeout(p.timer);
+  pendingSummary.delete(dir);
+  lastSummaryFlush.set(dir, Date.now());
+  try { updateSummaryForRunDir(dir); } catch { /* ignore */ }
+}
+export function scheduleSummaryUpdate(dir, { delayMs = summaryDebounceMs() } = {}) {
+  if (pendingSummary.has(dir)) return "pending";
+  const since = Date.now() - (lastSummaryFlush.get(dir) ?? 0);
+  if (delayMs <= 0 || since >= delayMs) { flushSummaryNow(dir); return "flushed"; }
+  const timer = setTimeout(() => flushSummaryNow(dir), delayMs - since);
+  timer.unref?.();
+  pendingSummary.set(dir, { timer });
+  return "scheduled";
+}
+// Flush one run dir's pending update (or every pending one when dir is omitted).
+export function flushPendingSummaryUpdates(dir = null) {
+  const dirs = dir ? (pendingSummary.has(dir) ? [dir] : []) : [...pendingSummary.keys()];
+  for (const d of dirs) flushSummaryNow(d);
+  return dirs.length;
+}
+export function pendingSummaryUpdateCount() { return pendingSummary.size; }
+process.on("exit", () => { try { flushPendingSummaryUpdates(); } catch { /* ignore */ } });
 
 export function observe(dir, { stream = "stdout", bytes = 0, minIntervalMs = 1000, last } = {}) {
   // Backlog #6a: a chunk carrying a real tool action writes its OWN progress
@@ -320,7 +363,7 @@ export function observe(dir, { stream = "stdout", bytes = 0, minIntervalMs = 100
   updateStatus(dir, { updated_at: localIso(), last_action: "streaming" });
   // Mission 094 Phase 3 task 3.2: live progress rewrote status.json, so refresh
   // the compact summary cache for this run (best-effort, never breaks a run).
-  try { updateSummaryForRunDir(dir); } catch { /* ignore */ }
+  scheduleSummaryUpdate(dir);
 }
 
 // TASK-27: persist live per-invocation usage totals to a run's status.json
@@ -387,7 +430,9 @@ export function updateRunSnapshots(dir, patch = {}) {
   if (Object.keys(next).length === 0) return false;
   updateStatus(dir, { ...next, updated_at: localIso() });
   // Mission 094 Phase 3 task 3.2: status.json changed, refresh the summary cache.
-  try { updateSummaryForRunDir(dir); } catch { /* ignore */ }
+  // Backlog #6c: coalesce rapid prep snapshot writes; initRun/finalizeRun/flush
+  // flush immediately at run/phase boundaries.
+  try { scheduleSummaryUpdate(dir); } catch { /* ignore */ }
   return true;
 }
 
@@ -417,6 +462,8 @@ export function finalizeRun(dir, { status, exitCode, decision, startedAt, usage 
   seenAgyActions.delete(dir);
   // Mission 094 Phase 3 task 3.2: finalize changed this run's status, so
   // refresh the compact watch-summary cache (best-effort, never breaks a run).
+  // Backlog #7: this is the run-end flush; it also supersedes any pending debounced update.
+  { const pending = pendingSummary.get(dir); if (pending?.timer) clearTimeout(pending.timer); pendingSummary.delete(dir); lastSummaryFlush.delete(dir); }
   updateSummaryForRunDir(dir);
   return { duration, durationMs };
 }

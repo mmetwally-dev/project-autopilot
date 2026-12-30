@@ -51,7 +51,7 @@ const mkroot = (prefix) => {
   // the shipped saveState body against stubs so this asserts behaviour, not
   // just source text.
   const source = fs.readFileSync(new URL("./autopilot.mjs", import.meta.url), "utf8");
-  const block = source.match(/let lastStatePhaseStep=null;[\s\S]*?const saveState=s=>\{[\s\S]*?\n\};/);
+  const block = source.match(/let lastStatePhaseStep=null;[\s\S]*?const saveState=s=>\{[\s\S]*?\n\};\s*const saveStateInner=s=>\{[\s\S]*?\n\};/);
   check("stage: saveState transition block found", Boolean(block));
   if (block) {
     const refreshes = [];
@@ -61,6 +61,7 @@ const mkroot = (prefix) => {
       atomicWriteFileSync: () => {},
       linkDetachedOrchestratorLog: () => {},
       now: () => "2026-10-28T00:24:13.000Z",
+      stepMark: () => {}, // #27 wrapper emits a step event only for slow saves
       refreshHook: (s, tag) => refreshes.push(`${s.phase}/${s.step}/${tag}`),
     };
     vm.createContext(context);

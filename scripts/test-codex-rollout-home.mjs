@@ -217,9 +217,9 @@ try {
   check("evaluateCaps live read calls resolveCodexHomes", evaluateCapsSlice.includes("resolveCodexHomes({launchEnv,effectiveScratchDir,dir})") || evaluateCapsSlice.includes("resolveCodexHomes("));
   check("evaluateCaps live read logs warning on error", evaluateCapsSlice.includes("[codex] rollout usage not read:"));
 
-  // Final read site checks (~line 4440)
+  // Final read site checks (~line 5930)
   const finalReadIdx = runRelayBody.indexOf("if(role.adapter===\"codex\"){", evaluateIdleIdx);
-  const finalReadEndIdx = runRelayBody.indexOf("if(result?.failure?.class===", finalReadIdx);
+  const finalReadEndIdx = runRelayBody.indexOf("cleanupDisposableWorkspace();", finalReadIdx);
   const finalReadSlice = finalReadIdx !== -1 && finalReadEndIdx !== -1 ? runRelayBody.slice(finalReadIdx, finalReadEndIdx) : "";
 
   check("final read site calls resolveCodexHomes", finalReadSlice.includes("resolveCodexHomes({launchEnv,effectiveScratchDir,dir})") || finalReadSlice.includes("resolveCodexHomes("));

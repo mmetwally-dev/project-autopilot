@@ -25,7 +25,7 @@ eq(DEFAULTS.workflow.pause_for_plan_approval, false, "DEFAULTS.workflow.pause_fo
 eq("approve_plan_myself" in DEFAULTS.workflow, false, "DEFAULTS.workflow must not contain approve_plan_myself");
 eq(DEFAULTS.workflow.plan_review, true, "DEFAULTS.workflow.plan_review");
 eq(DEFAULTS.workflow.plan_review_rounds_converge, true, "DEFAULTS.workflow.plan_review_rounds_converge");
-eq(DEFAULTS.workflow.gsd_planning_review, false, "DEFAULTS.workflow.gsd_planning_review");
+eq("gsd_planning_review" in DEFAULTS.workflow, false, "DEFAULTS.workflow must not emit legacy gsd_planning_review");
 eq(DEFAULTS.workflow.spec_review, true, "DEFAULTS.workflow.spec_review");
 eq(DEFAULTS.workflow.code_review_per_phase, true, "DEFAULTS.workflow.code_review_per_phase");
 eq(DEFAULTS.workflow.final_review, true, "DEFAULTS.workflow.final_review");
@@ -38,7 +38,6 @@ eq(DEFAULTS.workflow.commit_by_human, true, "DEFAULTS.workflow.commit_by_human")
 deep(DEFAULTS.workflow, {
   plan_review: true,
   plan_review_rounds_converge: true,
-  gsd_planning_review: false,
   spec_review: true,
   standalone_spec: false,
   code_review_per_phase: true,

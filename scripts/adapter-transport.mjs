@@ -39,7 +39,7 @@ export function resolveAdapterTransport({driver = null, profile = null, request 
   const resolvedBinary = typeof driver?.resolveBinary === "function"
     ? driver.resolveBinary(request.binary)
     : resolveAgentBinary(request.binary);
-  const identity = classifyBinary(resolvedBinary);
+  const identity = classifyBinary(resolvedBinary, {includeDigest: false});
   const admission = binaryAdmission(identity);
   if (!admission.admitted) {
     return unavailable(admission.reason, {

@@ -40,13 +40,22 @@ export function timeCutInstruction(note) {
   return matches.at(-1)?.[0] || '';
 }
 
-export function isTimeCut({timedOut, adapter, elapsedMs, limitMs, failed, hasResult, idle, policyViolation}) {
+const GENERIC_TIME_CUT_FAILURE_CLASSES = new Set([
+  "TIMEOUT",
+  "PROCESS_EXIT_NONZERO",
+  "STRUCTURED_OUTPUT_MISSING",
+]);
+
+export function isTimeCut({timedOut, adapter, elapsedMs, limitMs, failed, failureClass, hasResult, idle, policyViolation}) {
   if (!Number.isFinite(Number(limitMs)) || Number(limitMs) <= 0 || hasResult || idle || policyViolation) return false;
+  if (!timedOut && failureClass && !GENERIC_TIME_CUT_FAILURE_CLASSES.has(failureClass)) return false;
   return Boolean(timedOut || (adapter === 'antigravity' && failed && elapsedMs >= limitMs - 1000));
 }
 
 export function classifyTimeCutContinuation(result, facts) {
-  if (!isTimeCut(facts)) return null;
+  const failureClass = facts?.failureClass ?? result?.failure?.class ?? null;
+  const policyViolation = facts?.policyViolation ?? result?.policyViolation;
+  if (!isTimeCut({...facts, failureClass, policyViolation})) return null;
   const elapsedMs = Math.max(0, Number(facts?.elapsedMs) || 0);
   const limitMs = Math.max(1, Number(facts?.limitMs) || 1);
   result.failure = null;

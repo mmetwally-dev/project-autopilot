@@ -72,6 +72,7 @@ for (const section of ["caps", "time_limits", "roles"]) {
   for (const key of Object.keys(DEFAULTS[section])) {
     const entry = props[key];
     if (!entry) fail(`schema.${section} is missing key '${key}'`);
+    if (entry.deprecated) continue;
     if (!own(entry, "default")) fail(`${section}.${key} has no default`);
     deep(entry.default, DEFAULTS[section][key], `${section}.${key} default`);
   }
@@ -91,7 +92,7 @@ function checkDescriptions(node, path) {
     // escalation_model is an optional schema-only setting: DEFAULTS has no
     // key for it (and must not gain one), so it and its children carry no
     // default.
-    if (!label.includes(".escalation_model") && own(entry, "default") === false) fail(`${label} has no default`);
+    if (!entry.deprecated && !label.includes(".escalation_model") && own(entry, "default") === false) fail(`${label} has no default`);
     checkDescriptions(entry, label);
   }
 }

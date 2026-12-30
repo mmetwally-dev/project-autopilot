@@ -26,6 +26,7 @@ const expectedMinimums = {
   "retries.plan_revisions": 0,
   "retries.spec_revisions": 0,
   "retries.implementation": 0,
+  "retries.precheck": 0,
   "retries.verification": 0,
   "retries.final_review_fix_rounds": 1,
   "retries.cli_errors": 0,
@@ -52,10 +53,18 @@ const expectedMinimums = {
   "advanced.handoff_wrapup_tokens": 1,
   "advanced.fallback_retry_primary_minutes": 0,
   "advanced.rate_limit_wait_max_minutes": 0,
+  "advanced.max_quota_wait_minutes": 0,
   "advanced.network_wait_minutes": 0,
+  "advanced.network_down_max_hours": 1,
+  "tests.fast_gate_full_every_n_phases": 0,
+  "tests.fast_gate_final_fix_rounds": 1,
   "tests.retry_max_files": 1,
+  "tests.retry_max_reader_tests": 1,
+  // Backlog #3 (j): a ratio in (0, 1] — bounded by exclusiveMinimum/maximum, not `minimum`.
+  "tests.retry_full_selected_ratio": undefined,
   "tests.app_server.port": 1,
   "tests.app_server.ready_timeout_ms": 1000,
+  "tests.app_server.prepare_timeout_ms": 1000,
 };
 const CAP_MINIMUMS = {max_turns: 1, max_tokens: 1, extra_sessions: 0, wrap_up_at_tokens: 1};
 for (const role of ROLE_NAMES) {
@@ -102,6 +111,14 @@ for (const [path, minimum] of Object.entries(expectedMinimums)) {
   assert.equal(actual.get(path), minimum, `${path} minimum matches validation`);
   assert.equal(minimumFor(path), minimum, `${path} minimumFor() lookup`);
 }
+
+assert.equal(nodeAt(schema, "retries.precheck").type, "integer", "precheck budget requires an integer");
+
+const ratioNode = nodeAt(schema, "tests.retry_full_selected_ratio");
+assert.equal(ratioNode.exclusiveMinimum, 0, "retry_full_selected_ratio is > 0");
+assert.equal(ratioNode.maximum, 1, "retry_full_selected_ratio is <= 1");
+assert.equal(validateNewConfig({tests: {retry_full_selected_ratio: 0}}).errors.length > 0, true, "validation rejects 0");
+assert.equal(validateNewConfig({tests: {retry_full_selected_ratio: 1}}).errors.length, 0, "validation accepts 1");
 
 const roleTimeout = nodeAt(schema, "time_limits.role_timeout_minutes");
 assert.deepEqual([...roleTimeout.type].sort(), ["null", "number", "object"], "role_timeout_minutes accepts object, number or null");

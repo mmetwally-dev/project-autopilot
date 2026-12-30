@@ -89,7 +89,7 @@ check("v4: config bytes unchanged", beforeV4 === afterV4);
 const textV4 = fs.readFileSync(outFileV4, "utf8");
 check("v4: caps line", textV4.includes("Caps:"));
 check("v4: of 8", textV4.includes("of 8"));
-check("v4: session 1 of 6", textV4.includes("session 1 of 6"));
+check("v4: first-session rows omit session text", !textV4.includes("session 1 of 6"));
 
 // --- 3.x config fixture ---
 const repo3 = mkRepo();

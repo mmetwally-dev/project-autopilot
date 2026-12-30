@@ -29,7 +29,7 @@ function check(name, cond, detail) {
   const cont = handlePlanningContinuation(s, "planner", relayResult, "task:standalone:planning:planner", {}, "capped");
   const expected = resolvePerRoleLimits("planner", {}).continuationAllowance;
   check("capped: returns continuation decision (allowed, used=1)", cont !== null && cont.allowed === true && cont.used === 1, cont);
-  check("capped: continuationAllowance consumed from resolvePerRoleLimits", cont !== null && cont.limit === expected && expected === 2, {cont, expected});
+  check("capped: continuationAllowance consumed from resolvePerRoleLimits", cont !== null && cont.limit === expected && expected === 4, {cont, expected});
   const ends = readRolloverDeadEnds(s, "task:standalone:planning:planner");
   check("capped: dead end recorded with cap reason", ends.length === 1 && ends[0].reason === "tokens" && ends[0].generation === 1, ends);
 }
@@ -49,7 +49,7 @@ function check(name, cond, detail) {
   const cont = handlePlanningContinuation(s, "planner", {status: "completed"}, "task:standalone:planning:planner", {}, "incomplete");
   const expected = resolvePerRoleLimits("planner", {}).continuationAllowance;
   check("incomplete: returns continuation decision (allowed, used=1)", cont !== null && cont.allowed === true && cont.used === 1, cont);
-  check("incomplete: continuationAllowance consumed from resolvePerRoleLimits", cont !== null && cont.limit === expected && expected === 2, {cont, expected});
+  check("incomplete: continuationAllowance consumed from resolvePerRoleLimits", cont !== null && cont.limit === expected && expected === 4, {cont, expected});
   const ends = readRolloverDeadEnds(s, "task:standalone:planning:planner");
   check("incomplete: dead end recorded with reason incomplete", ends.length === 1 && ends[0].reason === "incomplete" && ends[0].generation === 1, ends);
 }
@@ -65,10 +65,9 @@ function check(name, cond, detail) {
   check("capped: 5th consume refused at default allowance 4", fifth.allowed === false && fifth.used === 5 && fifth.limit === 4, fifth);
 
   const s2 = {};
-  handlePlanningContinuation(s2, "planner", {}, "task:standalone:planning:planner", {}, "incomplete");
-  handlePlanningContinuation(s2, "planner", {}, "task:standalone:planning:planner", {}, "incomplete");
-  const third2 = handlePlanningContinuation(s2, "planner", {}, "task:standalone:planning:planner", {}, "incomplete");
-  check("incomplete: 3rd consume refused at default allowance 2", third2.allowed === false && third2.used === 3 && third2.limit === 2, third2);
+  for (let i = 0; i < 4; i++) handlePlanningContinuation(s2, "planner", {}, "task:standalone:planning:planner", {}, "incomplete");
+  const fifth2 = handlePlanningContinuation(s2, "planner", {}, "task:standalone:planning:planner", {}, "incomplete");
+  check("incomplete: 5th consume refused at default allowance 4", fifth2.allowed === false && fifth2.used === 5 && fifth2.limit === 4, fifth2);
 }
 
 // --- policy override flows through to the consumed allowance ---

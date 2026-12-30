@@ -135,6 +135,15 @@ function parseRepoFromArgs(rest) {
 // flags (`--repo`, `--mission`, `--stage`, in either spelling) and other flags
 // are stripped, exactly as `parseRunArgs()` does for a normal run.
 const DETACHED_VALUE_FLAGS = new Set(['--repo', '--mission', '--stage']);
+function hasMissionFlag(rest) {
+  const arr = Array.isArray(rest) ? rest : [];
+  for (let i = 0; i < arr.length; i += 1) {
+    const token = String(arr[i]);
+    if (token === '--mission' && arr[i + 1] && !String(arr[i + 1]).startsWith('--')) return true;
+    if (token.startsWith('--mission=') && token.slice('--mission='.length).trim()) return true;
+  }
+  return false;
+}
 function detachedRequest(rest) {
   const list = Array.isArray(rest) ? rest : [];
   const residual = [];
@@ -167,10 +176,16 @@ function runDetached(rest, options) {
   let unitSuffix;
   let detachedLog = null;
   let previousMission = null;
+  let statePhase = '';
   try {
     const st = JSON.parse(fs.readFileSync(path.join(repo, '.autopilot', 'state.json'), 'utf8'));
     previousMission = st.mission || st.missionName || null;
+    statePhase = typeof st.phase === 'string' ? st.phase : '';
   } catch {}
+  if (!request && !hasMissionFlag(restNoDetach) && (statePhase === 'complete' || statePhase === 'completed' || statePhase === 'cancelled')) {
+    console.error('ERROR: No open task to continue and no feature description provided. Run `ap run <description>` or use `--mission <name>`.');
+    return 2;
+  }
   if (request) {
     // Backlog #209: a NEW request has no mission yet. Naming the unit/log
     // after `state.json.mission` would report the previous (finished) mission

@@ -216,7 +216,7 @@ failing code. An interrupted `baseline_check` continues where it stopped on
   ```text
   BASELINE CHECK: 2 checks already fail before the mission starts (list below).
   Choose one:
-    1) Fix them first, then run: ap run   (Recommended)
+    1) Fix them, commit the fixes, then run: ap run   (Recommended)
     2) Continue with the old failures: ap run --accept-baseline
   Ready-to-paste fix prompt: .autopilot/missions/<mission>/BASELINE-FIX.md
   ```
@@ -265,7 +265,7 @@ commands with bash syntax errors (`bash -n`) or unquoted path tokens containing
 `( ) [ ] * ?`, and standalone checks flag out-of-order or duplicate phase
 numbers (phases are numbered in run order). The read-only plan reviewer then reads the plan against the request and the
 code. If it finds problems (verdict **DENIED**), the planner revises and the
-reviewer looks again, up to `retries.plan_revisions` rounds (default 8). Findings
+reviewer looks again, up to `retries.plan_revisions` rounds (default 10). Findings
 repeated from the previous round (even when reworded, matching the same
 non-planning file or same `TASKS`/`SPEC` ID with overlapping problem words) are
 tagged `not_fixed` for the escalation counter. With
@@ -282,8 +282,8 @@ checklist forward.
 Untracked git-ignored files that tools write during planning (for example
 `playwright-report/`) are logged, not treated as a write outside the plan. The
 spec has its own review first, up to `retries.spec_revisions` revisions (default
-3), with spec-stage continuation budgets resetting between review rounds; if they run out, the open findings go to the plan stage instead of stopping
-the mission. With the spec on, the full plan-review rounds also cross-check
+5), with spec-stage continuation budgets resetting between review rounds; if they run out, the open findings go to the plan stage only when there are at most 2 and their count is falling (as in SpecKit); otherwise the mission escalates
+for you to fix `SPEC.md` and `ap run` again. With the spec on, the full plan-review rounds also cross-check
 `SPEC.md`, `PLAN.md` and `TASKS.md` together (coverage, naming, vague wording,
 duplicates, conflicts with the request). An
 **APPROVED** plan moves on to coding. With `ap run --stage planning` the mission
@@ -309,7 +309,7 @@ For each phase:
    only writes a hand-off note (`handoff/<task>.md`: what is done, what is next);
    the turn is skipped if the note is fresh, and if the session cannot be
    resumed or the turn fails (or is cut by its time limit), Autopilot writes a fallback note itself. A new
-   session then continues from the note, up to `caps.implementer.extra_sessions` more sessions (default 5).
+   session then continues from the note, up to `caps.implementer.extra_sessions` more sessions (default 4).
    If a role's first turn alone is over its token cap (the brief is too big),
    Autopilot stops with a clear message instead of starting new sessions that
    would be cut off the same way.
@@ -327,7 +327,10 @@ For each phase:
    after implementation and before code review. `{changed_tests}` expands to
    phase-changed test files plus test files matching changed source basenames
    (empty skips that command). Failures go straight back to the implementer
-   without spending a review round.
+   without spending a review round. They have their own budget,
+   `retries.precheck` (default 3 per phase; `0` stops on the first failure), so they do not use up
+   the implementation or verification attempts; when it runs out the mission escalates
+   with the findings kept, and `ap reset` gives fresh attempts. A running pre-check shows in WATCH-REPORT right away.
 3. **Code review** — the read-only code reviewer checks the phase's changes. On
    DENIED, only the tasks named by the findings are re-run with the findings
    attached, and the reviewer then checks just its earlier findings plus the fix.
@@ -362,22 +365,82 @@ For each phase:
    changed, and test files the mission itself changed are never "old". Reviewer
    and verifier briefs list these tests, and findings about them are dropped.
    **After a red gate,** failures not linked to a task get one normal implementer
-   run (if that run makes no file changes, Autopilot re-runs only the failed
-   commands once and continues without spending budget when they pass); before
-   the next full gate, a quick re-check runs only the checks that
-   failed. An interrupted gate on a vitest project resumes with the failed and
+   run (if that run makes no file changes, Autopilot re-runs the failed non-test
+   commands (type-check, lint, build) once per phase and continues without spending budget
+   when they pass; a failing test command with no change stops the phase as no progress);
+   before the next full gate, a quick re-check runs only the checks that
+   failed (long file lists are split into several short commands), and WATCH-REPORT shows it as
+   `RECHECK (orchestrator)`. An interrupted gate on a vitest project resumes with the failed and
    unfinished test files only.
-   **Related retry gates (opt-in).** With `tests.retry_gate: "related"`, the first
-   gate of each phase stays full; later attempts (after a red gate or a review
-   or verifier denial) run every non-test gate command plus only the tests
-   related to the code changed since the last full gate and the tests still
-   failing from it (never known old failures). A deleted or renamed file, any
-   non-code change, a shared config/setup/fixture file
-   (`tests.retry_full_gate_paths`), more than `tests.retry_max_files` files, a new
-   commit, or an empty selection runs the full gate instead. A verifier approval
-   on a related gate is provisional: one full confirmation gate runs before any
-   task is ticked; if it fails, its failures go back to the implementer and code
-   review and verification run again. Default `"full"` keeps every retry gate full.
+   **Related retry gates (opt-in).** With `tests.retry_gate: "related"`, gates run
+   every non-test gate command plus only the tests related to the code changed since
+   the last passing full gate and the tests still failing from it (never known old
+   failures). The starting point is the last full gate that passed; a phase that follows
+   one starts from that gate's tree (and the first phase from the green baseline check),
+   so even its first attempt can be a related gate. A gate that failed is never carried over.
+   Anything that cannot be judged safely runs the full gate. After a related gate
+   whose test commands all ran and passed (a "tests-green checkpoint"), later related
+   gates in the same phase select only the files changed since that point; set
+   `tests.retry_related_since_green: false` to always select from the last full gate.
+   A related run that finished with failures also moves the checkpoint forward and
+   carries the failed test files as still unresolved.
+   Data and docs files (`json`, `md`, `mdx`, `sql`, `yaml`, `yml`, `txt`, `csv`) no
+   longer force a full gate when the related command is `vitest`: they go through
+   vitest's import graph, plus any code or test file that reads the file by path
+   (a real `readFileSync`, `readdir`, `glob` and similar call naming the file or its
+   folder). `tests.retry_max_reader_tests` (default `null`) counts those reader
+   test files separately from `tests.retry_max_files`; above the cap the gate runs
+   full. Translation files such as `messages/` and `i18n/` no longer force a full gate by
+   themselves. A deleted or renamed file, a migration, a shared config/setup/fixture
+   file (`tests.retry_full_gate_paths`), more than `tests.retry_max_files` files, a new
+   commit, or an empty selection still runs the full gate, and files Autopilot itself wrote
+   (for example a CLI cache a project hook refreshed) do not count as changes.
+   A verifier approval on a related gate is provisional: one full confirmation gate
+   runs before any task is ticked; if it fails, its failures go back to the implementer
+   and code review and verification run again (when the fix touched only test
+   files, the earlier verifier approval is reused). Default `"full"` keeps every retry
+   gate full. WATCH-REPORT names the reason on every full gate (`FULL (<reason>)`) and
+   where a related gate's starting point came from.
+   Optional early FULL (`tests.retry_full_selected_ratio`, default `null` = off, e.g. `0.5`):
+   when a related gate has at least 20 inputs (or a data file with readers), one bounded
+   vitest listing child (no test is executed; needs a direct vitest command and 2 GiB of
+   free memory, 90 s timeout) counts the test files the related run would select; at or
+   above the ratio the attempt runs the FULL gate instead, so a passing result needs no
+   separate full confirmation. Any probe problem keeps the related gate.
+   `tests.retry_selected_ratio_paths` (globs, default empty) also probes small changes (even 1 file)
+   that touch a widely imported path, e.g. `["packages/core/src/**"]`; the probe always runs afresh.
+   An interrupted related gate resumes with the same related test subset, not the whole suite.
+   **Fast gate (opt-in).** `tests.full_confirmation_cadence: "risk_or_final"` runs the
+   full suite less often: instead of one full confirmation per phase, a phase's full
+   confirmation is required only when it changed a path in `tests.fast_gate_risk_paths`
+   (repository-relative globs such as `["db/migrations/**", "package.json"]`, required and
+   non-empty for this mode), when `tests.fast_gate_full_every_n_phases` phases have passed since the
+   last green full run (default `0` = off; Autopilot may postpone it when the final phase or a risk
+   phase is close), or on the final phase. Other phases finish on their focused checks, so use it together
+   with `tests.retry_gate: "related"`. After the last phase, the final full suite runs once, and a full
+   suite that already passed on the exact same tree and the same gate settings is reused. If the final
+   suite finds a failure, Autopilot names the earlier phases that probably caused it and repairs it
+   in up to `tests.fast_gate_final_fix_rounds` rounds (default 3, separate from
+   `retries.final_review_fix_rounds`); a fix that touches any non-test file is reviewed and
+   verified again. Each phase writes a small record to `checkpoints/phase-<N>.json` in the mission
+   folder, and WATCH-REPORT shows the planned full runs and which phases skipped one. The default
+   `"per_phase"` keeps the existing behavior. This mode needs gate test commands that are plain
+   `vitest run` / `vitest related` (no `&&`, `;` or pipes, and no reporter other than
+   `default`, `verbose`, `dot` or `basic`, and no `--outputFile`); Autopilot checks that when a mission
+   starts and stops with a message naming the command that does not qualify (for example `npm test`).
+   **Which tests failed.** For plain `vitest run` / `vitest related` gate commands (in any mode), Autopilot adds a JSON reporter
+   next to your own reporter and saves the report under the mission's `logs/` folder. The failed
+   test files come from that report instead of from parsing the console output, and WATCH-REPORT links
+   it. Colored console summaries are read correctly, and a single failing file is no longer mistaken
+   for an incomplete run. A large or truncated failure list is no longer sent back to every task of
+   the phase: failures are matched to the task that wrote the file (or the source file the test imports),
+   shared files go to one task, and findings are delivered across several bounded prompts
+   until all are handled. Long failure lists in briefs are trimmed (each finding about 1,100
+   characters, the block about 12,000); the full output stays in `gates/`.
+   If a test worker is killed by the system (out of memory) with no failed test, Autopilot re-runs only
+   the files that had not run, with fewer workers, and `ap run` continues the remaining files if it
+   happens again. A gate that finished just as you stopped the mission is kept and reused
+   when you resume, as long as the changes and the gate commands are the same.
    If your tests need a running app, set `tests.app_server` (`ap setup` / `ap config`
    suggest a start command from your `package.json` `dev` / `start` script): the gate
    starts it only for commands that need it (tests, `e2e`/Playwright/Cypress, or
@@ -391,10 +454,35 @@ For each phase:
    reach `APP_BASE_URL` while the network stays closed to everything else. After a
    passing gate the server stays up for the verifier run of the same phase (the brief
    gets `APP_BASE_URL` and a line that the server is running) and is stopped when
-   the verifier ends, however it ends. Optional `tests.app_server.allow_hosts`
+   the verifier ends, however it ends. Set `tests.app_server.start_for` to `"verifier"` when
+   gate commands do not call the server (only the verifier starts it for browser checks, saving
+   memory during the gate), `"gate"` for gate-only, or `"both"` (default). Optional `tests.app_server.allow_hosts`
    (for example your Supabase and PowerSync domains) runs the server on the host network instead,
    with the gate commands and browser still closed in the namespace behind a socket bridge
    (and an allowlisting HTTP CONNECT proxy that opens only `allow_hosts` on port 443 to the verifier's browser; email-inbox flows stay manual checks).
+   **Database-backed browser checks (optional project hooks).** The skill never creates, resets or deletes a
+   database. When the mission's changes touch `tests.app_server.migration_paths` (default `**/migrations/**`)
+   and `prepare_command` is set, the orchestrator (never the read-only verifier) runs it in the repo root with the
+   `env_file`/`env` values plus `AP_MIGRATIONS_DIGEST` (sha256 over the migration files' paths and contents)
+   before EVERY app-server start for a verifier check; the hook decides whether to reset and re-bootstrap (digest
+   changed) or only start. `cleanup_command` runs after the app-server stops, also when the verifier fails.
+   Example: `"prepare_command": "npm run verifier:prepare"` (start a verifier-only database
+   stack; reset + bootstrap it only when the digest changed), `"cleanup_command": "npm run verifier:cleanup"` (stop it),
+   `"env_file": "apps/web/.env.verifier-local"`. A missing/failed/timed-out (`prepare_timeout_ms`, default 10 min)
+   prepare, or a missing `env_file`, only shows a WATCH-REPORT `Browser: ⚠ ...` warning and the verifier continues
+   as a manual check; it never blocks a phase. Hook output goes to `verifier-db-prepare-*.log` in the mission
+   folder with connection strings, JWTs and `*_KEY=`/`*_SECRET=` values redacted.
+   **Less waiting on the verifier stack.** When a phase only changes files and checks that Autopilot can
+   positively tell do not need a browser or a database (docs, plain unit tests and similar; anything
+   unknown counts as needing it), it does not start the verifier database or the app server for that
+   phase, and the report says so instead of showing a database warning. When the verifier is retried
+   or continues in a new session after hitting a cap, a healthy stack from the same phase is
+   reused instead of rebuilt, as long as the app process and its URL still answer and the code, the
+   settings, the env file and the migration digest are unchanged; otherwise it is stopped and started fresh.
+   An optional `tests.app_server.health_command` (run in the repo root; 30 s at most) lets your project confirm
+   the retained database is still the right one before it is reused; a non-zero exit rebuilds it. The stack
+   is always stopped when the mission ends or stops. Prepare/cleanup logs are kept in `logs/verifier-db/`
+   in the mission folder.
 5. **Verifier** — the read-only verifier checks every task of the phase against
    its acceptance line, using the gate's results as evidence, and only then
    ticks the tasks done in `TASKS.md`. When `tests.gate_commands` is configured,
@@ -432,7 +520,7 @@ For each phase:
 
 A failed review or verification sends the work back to the implementer. Each
 kind of failure has its own budget (`retries.implementation`,
-`retries.verification`, default 5). When a budget runs out the mission
+`retries.verification`, default 5; `retries.precheck`, default 3). When a budget runs out the mission
 **escalates** (see below) instead of looping forever.
 
 ### 3. Final gate and final review
@@ -447,7 +535,7 @@ Next, the code reviewer reads the whole mission's
 change once more, including a cross-phase security check. With a spec (standalone `SPEC.md` or SpecKit `spec.md`) it
 also checks every FR against the code and says where it is implemented; a
 missing or half-built FR is a finding. Findings get up to `retries.final_review_fix_rounds` fix
-rounds (default 3). If the final reviewer runs out of turns or context before
+rounds (default 5). If the final reviewer runs out of turns or context before
 it decides, it continues in a new session from its hand-off note, like a phase
 review, instead of failing; only items it really found wrong go to the fix
 rounds, and each fix-round session has the same limits as a phase task. If you
@@ -482,6 +570,8 @@ The messages name the exact command when one is needed, for example
   abandoned, at which step, what survives (the mission folder, your files, your
   Git tree — nothing is reverted) and which spent failure counters are cleared
   for the new mission. Use `ap cancel` to end a mission without starting another.
+- `ap run --detach` with no request after the last mission finished or was cancelled does not start
+  anything: it says there is no open task and asks for a request or `--mission <name>`.
 
 ### Smarter retries
 
@@ -517,11 +607,25 @@ The messages name the exact command when one is needed, for example
   not fail it for needing the network; the command to run it goes to
   `MANUAL-CHECKS.md` for you. Network use the task did not ask for is still a
   finding.
+- **Quota wait.** When every model a role can use (its primary and its fallbacks) is
+  rate-limited, Autopilot no longer escalates at once: it waits for the earliest reset
+  time any of them reports (or, when none is given, probes again after 5, 15 and 30 minutes)
+  and then continues with that model; WATCH-REPORT shows `WAITING FOR QUOTA RESET`. By default
+  it waits as long as needed; `advanced.max_quota_wait_minutes` (default `0` = no limit) makes it escalate
+  immediately when the earliest reset is further away than that. A run that hit a turn/token cap
+  or a wrap-up turn is never treated as a rate limit.
+- **Claude account refusals.** When Claude Code answers with an account-level refusal (an HTTP 403
+  saying the organization or account may not use the model), retrying cannot help, so Autopilot does
+  not retry. If the refused model was an `escalation_model`, that fix round continues on the role's normal
+  model; otherwise it moves to a fallback on a different CLI (a fallback on the same account is
+  skipped). With none left, the mission stops and asks you to check your subscription or billing.
 - **Network outage.** A run that fails because the provider cannot be reached
   (DNS failure, connection refused/reset, "Can't reach the API server", ...)
   uses no retry budget and does not switch models: the same role re-runs after
   a 30 s / 60 s / 2 min / 5 min backoff, up to `advanced.network_wait_minutes`
-  (default 60), then escalates with "network unavailable for <n> min".
+  (default 60), then escalates with "network unavailable for <n> min". When the internet
+  itself is down (not just the provider), Autopilot keeps waiting with cheap checks, without
+  switching models or spending any budget, up to `advanced.network_down_max_hours` (default 12).
 - **Rate-limit reset & provider errors.** A `RATE_LIMITED` run whose provider reports a reset time
   within `advanced.rate_limit_wait_max_minutes` (default 60) waits for the reset
   and re-runs the same session instead of escalating. An Antigravity (`agy`)
@@ -530,6 +634,11 @@ The messages name the exact command when one is needed, for example
   back to the role's configured fallbacks; if all options are exhausted, the
   mission escalates as `provider_error_escalation` naming the provider status,
   code, adapter, model and role.
+- **Capped runs.** A writing role that hits its turn or token cap counts as one retryable
+  implementation failure and continues from its hand-off note, not as an internal error. A retried plan
+  reviewer that hits a cap, comes back incomplete or is interrupted is continued the same way instead of
+  stopping the planning stage. When a planning budget runs out, the stop reason shown is the
+  planning failure itself, not an older infrastructure error that had already recovered.
 - **Logged-out CLI.** A CLI that is logged out (claude, opencode, agy, codex)
   stops the mission as `AUTH_REQUIRED` with the fix in the message, for example
   "agy is logged out — run `agy` and log in" or "run `codex login`". An
@@ -690,6 +799,18 @@ with no way to turn that off; use `ap stop --yes` / `ap cancel --yes` in a termi
 Headless `agy` runs use `--mode accept-edits` for writing roles and
 `--mode plan` for read-only roles, never `--dangerously-skip-permissions`; a
 write run that needs a command permission fails clearly with `PERMISSION_DENIED`.
+Read-only AGY runs (`plan_reviewer`, `code_reviewer`, `verifier`) receive a
+temporary per-run `--settings` file allowing `command(*)` and `/workspace/scratch/`
+writes while `bubblewrap` enforces repository read-only containment; the user's
+global AGY permissions are unchanged. Inside the sandbox, `agy` can use your existing
+sign-in (its OAuth token and settings file are made available read-only), so read-only roles no longer
+fail with `AUTH_REQUIRED`; `agy`'s own inner sandbox is not nested inside Autopilot's, so the
+verifier's `ap-browser-check` can reach the browser broker. An `agy` run that returns zero tokens and
+no output counts as a rate limit or provider error (never as completed). A first implementer session that
+says it edited files while the working tree is unchanged is rejected and retried, and an `agy` run that
+hits a turn or token cap is resumed for the one-turn wrap-up note like other CLIs. Using an
+Antigravity `claude-*` model for the `implementer` (primary or fallback) is refused at config time,
+because those runs report success without applying edits; use a Gemini model there, or another CLI.
 
 ## Adhoc reviews (plan-review, code-review, verify-file)
 
@@ -865,7 +986,25 @@ file ownership. The **Retries** line counts the current phase's
 implementation and verification attempts (SpecKit phases included), and
 `(reset by operator)` appears only for a reset made during the current phase.
 Gate rows say `RELATED GATE (N files) — full confirmation pending`, then
-`FULL CONFIRMATION PASS` / `FAIL`, when related retry gates are on.
+`FULL CONFIRMATION PASS` / `FAIL`, when related retry gates are on; a full gate says why it ran
+(`FULL (<reason>)`), and a related gate shows where its starting point came from and, when it uses the
+tests-green checkpoint, `since green checkpoint`. A gate that passed through a flaky re-run or because
+only known old failures remained shows `PASS` with the reason in NOTE, a gate reused on resume is marked
+`REUSED`, and the quick re-check between implementer batches appears as `RECHECK (orchestrator)`. When a
+Vitest gate fails, the report gives a short summary with a link to the saved JSON report. `=== CURRENT RUN ===`
+names the kind of the running gate (full, related, confirmation, reused) and its reason, shows a running
+pre-check and the running command of the final gate, and keeps the phase and attempt marked `IN PROGRESS` while a
+gate runs or a full confirmation is pending. While every model of a role is rate-limited it shows
+`WAITING FOR QUOTA RESET`. Long gate commands (for example a related run listing 150 files) are
+shortened, the `Events:` line shows the latest 8 events plus `(+N earlier)` and also lists crashes, resumes
+and config reloads, and a warning that repeats shows once with `(×N)`. The `next:` line is reset after a
+failed gate returns to the implementer, so it always shows the real next step. Time spent waiting or stopped
+has its own entry in the time split, so the parts add up, and `session 1 of 6` is shown only when it adds
+information. Continuation sessions of a capped planning or final-review run stay under the same `Round` header,
+and a final-review fix round names what triggered it and no longer shows an empty round. With
+`tests.full_confirmation_cadence: "risk_or_final"`, a `Fast gate:` line lists the planned full runs and each phase
+shows whether its full confirmation ran or was skipped (and why). The `Browser:` header line says whether the
+browser check could run, was not required for the phase, or fell back to a manual check.
 
 ```text
 ROLE                       MODEL                     TASK         STATUS     DURATION  PRICE   CONTEXT  TURNS  NOTE
@@ -921,6 +1060,8 @@ time (e.g. `"Resets in …"`, `"try again at …"`, or an ISO timestamp), or els
 `advanced.fallback_retry_primary_minutes` (default 60). A model that one
 role found rate-limited is skipped by the other roles for the same window.
 `ap reset --scope fallback:<role>` returns a role to its primary at once.
+When the primary and every fallback are rate-limited at once, Autopilot waits for the earliest reset
+instead of stopping (see "Quota wait" under Smarter retries).
 
 **Free models (opencode `*-free`).** When a free model has used up its
 configured fallbacks on a rate limit, Autopilot tries the other free models it
@@ -938,7 +1079,13 @@ Claude Code, its published aliases such as `opus`, `sonnet`, `haiku`, `fable`,
 marked as **non-live**, and always lets you type a model name or leave it blank
 for the CLI default. Effort levels come from the same sources (Codex has a
 documented fallback list). Before saving, each role is checked: a live model must
-be in the live list and unsupported flags are refused. `node scripts/doctor.mjs`
+be in the live list and unsupported flags are refused. Codex lists are read page by page and include
+hidden models; a Codex model missing from the list is probed once, and a model that answers is
+accepted with a warning that your Codex CLI looks outdated (an inconclusive probe keeps the choice
+unverified). A Claude model name the Claude CLI does not recognize is refused when you save it and at
+mission start (aliases and documented ids pass; a full id such as `claude-sonnet-5-5` gets one tiny live
+check, and a display name like "Opus 5.5" is refused with a suggested id), and a run that still hits an
+unrecognized model stops at once instead of retrying. `node scripts/doctor.mjs`
 flags a documented list older than 180 days.
 
 **What really ran.** For every run Autopilot records the exact CLI command and
@@ -963,8 +1110,8 @@ for all of them with their defaults.
   continues from that note. `caps.mission_token_backstop` (default 6M tokens)
   stops a runaway mission. `caps.task_size_target_turns` (default 30) tells the
   planner how big one task may be.
-- **Retries:** plan revisions (8), spec revisions (3), implementation failures (5), verification
-  failures (5), final-review fix rounds (2), CLI errors (3), infrastructure
+- **Retries:** plan revisions (10), spec revisions (5), implementation failures (5), precheck failures (3), verification
+  failures (5), final-review fix rounds (5), CLI errors (3), infrastructure
   failures (3), no-progress sessions (2).
 - **Timeouts:** `time_limits.role_timeout_minutes` (60 per session, 180 for the
   verifier, which waits for the full test suite), `time_limits.call_backstop_minutes`
@@ -1098,12 +1245,14 @@ Most-changed settings:
 | --- | --- |
 | `roles.<role>.cli` / `.model` / `.reasoning` | Which agent and model does each job |
 | `tests.gate_commands` | The test commands the gate runs, e.g. `["npm test"]` |
-| `tests.app_server` | An app/dev server the gate starts before the tests and stops afterwards (`start_command`, `ready_url`, `warmup_urls`, `env_file`, `allow_hosts`, ...); off by default |
+| `tests.app_server` | An app/dev server Autopilot starts for the gate, verifier, or both (`start_command`, `start_for`, `ready_url`, `warmup_urls`, `env_file`, `allow_hosts`, ...); off by default |
 | `tests.baseline_check`, `tests.baseline_reuse_on_resume`, `tests.baseline_extra_commands`, `tests.baseline_skip` | The check before a mission starts: on/off (on by default), reuse passed checks on resume (on by default), extra project checks, tsconfigs to leave out |
-| `tests.retry_gate` | `"related"` makes retry gates run only related tests, with a full confirmation before a phase closes (default `"full"`) |
+| `tests.retry_gate` | `"related"` makes retry gates run only related tests, with a full confirmation before a phase closes (default `"full"`); tune it with `tests.retry_max_files`, `retry_max_reader_tests`, `retry_related_since_green`, `retry_full_selected_ratio` |
+| `tests.full_confirmation_cadence` | `"risk_or_final"` runs the full suite only for risk paths, on a periodic safety net and at the end (default `"per_phase"`); see `tests.fast_gate_risk_paths`, `fast_gate_full_every_n_phases`, `fast_gate_final_fix_rounds` |
 | `workflow.plan_review`, `workflow.code_review_per_phase`, `workflow.final_review` | Turn a review stage off (all on by default) |
 | `workflow.mission_record_dir` | Tracked folder at the repo root where completed/cancelled missions copy small decision files + `README.md` index (default `"autopilot-missions"`; `""` or `false` turns it off) |
-| `retries.*` | More or fewer attempts before a mission escalates |
+| `retries.*` | More or fewer attempts before a mission escalates (including `retries.precheck`) |
+| `advanced.max_quota_wait_minutes`, `advanced.network_down_max_hours` | How long to wait for a model's quota reset, or for the internet to come back, before escalating |
 | `time_limits.role_timeout_minutes` | Longer sessions for a slow test suite |
 | `tests.require_browser`, `tests.browser` | When and how the verifier uses a browser |
 
@@ -1121,6 +1270,8 @@ Everything lives in `.autopilot/` (git-ignored by setup):
     WATCH-REPORT.md           live status
     orchestrator.log          full log
     gates/  handoff/  phase-briefs/  runs/
+    logs/                     gate JSON reports; logs/verifier-db/ holds database hook logs
+    checkpoints/              one phase-<N>.json per phase when the fast gate is on
   adhoc/<time>-<role>/        adhoc review results
   runs/                       shared run records
 ```

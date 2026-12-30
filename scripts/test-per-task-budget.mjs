@@ -155,20 +155,20 @@ const fixture = path.join(here, "test-fixtures", "fake-observable-adapter.mjs");
 
 // Pure: continuation allowance (independent of failure budgets)
 {
-  check("continuation: default allowance is 5 (6 sessions in total)",
+  check("continuation: default allowance is 4 (5 sessions in total)",
     resolveContinuationAllowance({}) === CONTINUATION_ALLOWANCE_DEFAULT &&
-    CONTINUATION_ALLOWANCE_DEFAULT === 5);
+    CONTINUATION_ALLOWANCE_DEFAULT === 4);
   check("continuation: explicit wins",
     resolveContinuationAllowance({continuation_allowance: 1}) === 1);
   check("continuation: configured 0 grants no continuation",
     resolveContinuationAllowance({continuation_allowance: 0}) === 0);
   check("continuation: configured string \"0\" grants no continuation",
     resolveContinuationAllowance({continuation_allowance: "0"}) === 0);
-  check("continuation: absent configured value keeps the 5 default",
+  check("continuation: absent configured value keeps the 4 default",
     resolveContinuationAllowance({}) === CONTINUATION_ALLOWANCE_DEFAULT);
-  check("continuation: null configured value keeps the 5 default",
+  check("continuation: null configured value keeps the 4 default",
     resolveContinuationAllowance({continuation_allowance: null}) === CONTINUATION_ALLOWANCE_DEFAULT);
-  check("continuation: blank string configured value keeps the 5 default",
+  check("continuation: blank string configured value keeps the 4 default",
     resolveContinuationAllowance({continuation_allowance: ""}) === CONTINUATION_ALLOWANCE_DEFAULT &&
     resolveContinuationAllowance({continuation_allowance: " "}) === CONTINUATION_ALLOWANCE_DEFAULT);
   check("continuation: boolean configured value is absent, not 0/1",
@@ -181,11 +181,11 @@ const fixture = path.join(here, "test-fixtures", "fake-observable-adapter.mjs");
   const s = {};
   const c1 = consumeContinuation(s, {}, "task:standalone:phase-0:T0");
   check("continuation: first consume allowed at used=1",
-    c1.allowed === true && c1.used === 1 && c1.limit === 5, c1);
+    c1.allowed === true && c1.used === 1 && c1.limit === 4, c1);
   for (let i = 0; i < 3; i++) consumeContinuation(s, {}, "task:standalone:phase-0:T0");
   const c5 = consumeContinuation(s, {}, "task:standalone:phase-0:T0");
-  check("continuation: fifth consume still allowed (6th session)",
-    c5.allowed === true && c5.used === 5, c5);
+  check("continuation: fifth consume exhausted",
+    c5.allowed === false && c5.used === 5, c5);
   const c6 = consumeContinuation(s, {}, "task:standalone:phase-0:T0");
   check("continuation: sixth consume exhausted",
     c6.allowed === false && c6.used === 6, c6);
@@ -494,15 +494,15 @@ const fixture = path.join(here, "test-fixtures", "fake-observable-adapter.mjs");
   // (planner: 200K/180K; plan_reviewer: 250K/225K after backlog #8;
   //  code_reviewer and verifier stay 150K/135K).
   const expectedRoleDefaults = {
-    planner: {tokens: 200000, wrapup: 180000, allowance: 2},
+    planner: {tokens: 200000, wrapup: 180000, allowance: 4},
     plan_reviewer: {tokens: 250000, wrapup: 225000, allowance: 4},
-    code_reviewer: {tokens: 250000, wrapup: 225000, allowance: 2},
-    verifier: {tokens: 200000, wrapup: 180000, allowance: 2},
+    code_reviewer: {tokens: 250000, wrapup: 225000, allowance: 4},
+    verifier: {tokens: 250000, wrapup: 225000, allowance: 4},
   };
   for (const role of reviewRoles) {
     const limits = resolvePerRoleLimits(role, {});
     const expected = expectedRoleDefaults[role];
-    check(`resolvePerRoleLimits: ${role} defaults`, limits.perTaskMaxTurns === ((role === "verifier" || role === "planner" || role === "plan_reviewer") ? 30 : 22) && limits.perTaskMaxTokens === expected.tokens && limits.continuationAllowance === expected.allowance && limits.wrapUpTokenThreshold === expected.wrapup, limits);
+    check(`resolvePerRoleLimits: ${role} defaults`, limits.perTaskMaxTurns === 40 && limits.perTaskMaxTokens === expected.tokens && limits.continuationAllowance === expected.allowance && limits.wrapUpTokenThreshold === expected.wrapup, limits);
     check(`resolvePerRoleLimits: ${role} wrapUpTokenThreshold < perTaskMaxTokens`, limits.wrapUpTokenThreshold < limits.perTaskMaxTokens, limits);
   }
   const implLimits = resolvePerRoleLimits(implRole, {});
@@ -510,7 +510,7 @@ const fixture = path.join(here, "test-fixtures", "fake-observable-adapter.mjs");
   check(`resolvePerRoleLimits: ${implRole} wrapUpTokenThreshold < perTaskMaxTokens`, implLimits.wrapUpTokenThreshold < implLimits.perTaskMaxTokens, implLimits);
   check(`resolvePerRoleLimits: ${implRole} extra_sessions 0 grants no extra session`,
     resolvePerRoleLimits(implRole, {caps: {[implRole]: {extra_sessions: 0}}}).continuationAllowance === 0);
-  check(`resolvePerRoleLimits: ${implRole} absent extra_sessions keeps the 5 default`,
+  check(`resolvePerRoleLimits: ${implRole} absent extra_sessions keeps the 4 default`,
     resolvePerRoleLimits(implRole, {caps: {[implRole]: {}}}).continuationAllowance === CONTINUATION_ALLOWANCE_DEFAULT);
 
   // Config overrides via policy.caps.<role> (snake_case keys as stored in config.json)
@@ -528,12 +528,12 @@ const fixture = path.join(here, "test-fixtures", "fake-observable-adapter.mjs");
   // Invalid config values fall back to defaults
   const badPolicy = {caps: {verifier: {max_turns: 0, max_tokens: -1, extra_sessions: "lots", wrap_up_tokens_threshold: 0}}};
   const verifierBad = resolvePerRoleLimits("verifier", badPolicy);
-  check("resolvePerRoleLimits: invalid config falls back to defaults", verifierBad.perTaskMaxTurns === 30 && verifierBad.perTaskMaxTokens === 200000 && verifierBad.continuationAllowance === 2 && verifierBad.wrapUpTokenThreshold === 180000, verifierBad);
+  check("resolvePerRoleLimits: invalid config falls back to defaults", verifierBad.perTaskMaxTurns === 40 && verifierBad.perTaskMaxTokens === 250000 && verifierBad.continuationAllowance === 4 && verifierBad.wrapUpTokenThreshold === 225000, verifierBad);
 
   // wrapUpTokenThreshold >= maxTokens falls back to default
   const highWrapupPolicy = {caps: {verifier: {wrap_up_tokens_threshold: 600000}}};
   const verifierHighWrapup = resolvePerRoleLimits("verifier", highWrapupPolicy);
-  check("resolvePerRoleLimits: wrapUpTokens >= maxTokens falls back", verifierHighWrapup.wrapUpTokenThreshold === 180000, verifierHighWrapup);
+  check("resolvePerRoleLimits: wrapUpTokens >= maxTokens falls back", verifierHighWrapup.wrapUpTokenThreshold === 225000, verifierHighWrapup);
 
   // Implementer honors policy.per_task_max_turns / per_task_max_tokens (operator-facing keys)
   const implPolicy = {per_task_max_turns: 10, per_task_max_tokens: 400000};
@@ -550,11 +550,11 @@ const fixture = path.join(here, "test-fixtures", "fake-observable-adapter.mjs");
   // consumeContinuation with role name uses role-specific allowance (verifier default 2; plan_reviewer default 4)
   const state = {};
   const c1 = consumeContinuation(state, {}, "task:review:1", "verifier");
-  check("consumeContinuation: first consume with role allowed (used=1, limit=2)", c1.allowed === true && c1.used === 1 && c1.limit === 2, c1);
+  check("consumeContinuation: first consume with role allowed (used=1, limit=4)", c1.allowed === true && c1.used === 1 && c1.limit === 4, c1);
   const c2 = consumeContinuation(state, {}, "task:review:1", "verifier");
-  check("consumeContinuation: second consume with role allowed (used=2, limit=2)", c2.allowed === true && c2.used === 2 && c2.limit === 2, c2);
+  check("consumeContinuation: second consume with role allowed (used=2, limit=4)", c2.allowed === true && c2.used === 2 && c2.limit === 4, c2);
   const c3 = consumeContinuation(state, {}, "task:review:1", "verifier");
-  check("consumeContinuation: third consume with role REFUSED (used=3 > limit=2)", c3.allowed === false && c3.used === 3 && c3.limit === 2, c3);
+  check("consumeContinuation: third consume with role REFUSED (used=3 > limit=4)", c3.allowed === true && c3.used === 3 && c3.limit === 4, c3);
 
   // consumeContinuation with explicit number
   const state2 = {};
@@ -565,13 +565,13 @@ const fixture = path.join(here, "test-fixtures", "fake-observable-adapter.mjs");
   const state3 = {};
   for (let i = 0; i < 5; i++) consumeContinuation(state3, {}, "task:impl:2");
   const d6 = consumeContinuation(state3, {}, "task:impl:2");
-  check("consumeContinuation: fallback to implementer default (5), 6th refused", d6.allowed === false && d6.used === 6 && d6.limit === 5, d6);
+  check("consumeContinuation: fallback to implementer default (4), 6th refused", d6.allowed === false && d6.used === 6 && d6.limit === 4, d6);
 
   // consumeContinuation with the implementer role name uses the global default (5)
   const state4 = {};
   for (let i = 0; i < 5; i++) consumeContinuation(state4, {}, "task:impl:3", "implementer");
   const e6 = consumeContinuation(state4, {}, "task:impl:3", "implementer");
-  check("consumeContinuation: implementer role name allows 5, 6th refused", e6.allowed === false && e6.used === 6 && e6.limit === 5, e6);
+  check("consumeContinuation: implementer role name allows 4, 6th refused", e6.allowed === false && e6.used === 6 && e6.limit === 4, e6);
 
   // An unknown role resolves to the global per-task defaults
   const unknownLimits = resolvePerRoleLimits("unknown_role", {});

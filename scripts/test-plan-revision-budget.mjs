@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {PLAN_REVISION_DEFAULT, resolvePlanRevisionBudget} from "./plan-revision-budget.mjs";
 
-assert.equal(PLAN_REVISION_DEFAULT, 8);
+assert.equal(PLAN_REVISION_DEFAULT, 10);
 assert.equal(resolvePlanRevisionBudget({max_plan_revisions: 0}), 0);
 assert.equal(resolvePlanRevisionBudget({max_plan_revisions: "0"}), 0);
 assert.equal(resolvePlanRevisionBudget({max_plan_revisions: 3}), 3);

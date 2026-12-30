@@ -62,6 +62,7 @@ export function normalizeReadyUrl(text) {
 export function buildAppServerBlock({start_command, cwd = "", ready_url, warmup_urls, env_file, base = {}}) {
   return {
     start_command,
+    start_for: typeof base.start_for === "string" && base.start_for ? base.start_for : "both",
     cwd: base.cwd ?? cwd,
     port: base.port ?? "auto",
     ready_url,
@@ -72,5 +73,9 @@ export function buildAppServerBlock({start_command, cwd = "", ready_url, warmup_
     env: base.env && typeof base.env === "object" ? base.env : {},
     allow_hosts: Array.isArray(base.allow_hosts) ? base.allow_hosts : [],
     credential_vars: Array.isArray(base.credential_vars) ? base.credential_vars : [],
+    prepare_command: typeof base.prepare_command === "string" ? base.prepare_command : "",
+    cleanup_command: typeof base.cleanup_command === "string" ? base.cleanup_command : "",
+    migration_paths: Array.isArray(base.migration_paths) ? base.migration_paths : [],
+    prepare_timeout_ms: base.prepare_timeout_ms ?? 600000,
   };
 }

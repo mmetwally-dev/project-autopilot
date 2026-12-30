@@ -26,8 +26,8 @@ function check(name, condition, detail) {
 
 // ---- Unit: resolveSpecRevisionBudget & config mapping ----
 {
-  check("unit: resolveSpecRevisionBudget({}) === 3",
-    resolveSpecRevisionBudget({}) === 3,
+  check("unit: resolveSpecRevisionBudget({}) === 5",
+    resolveSpecRevisionBudget({}) === 5,
     resolveSpecRevisionBudget({}));
   check("unit: resolveSpecRevisionBudget({max_spec_revisions:0}) === 0",
     resolveSpecRevisionBudget({max_spec_revisions: 0}) === 0,
@@ -35,8 +35,8 @@ function check(name, condition, detail) {
   check("unit: resolveSpecRevisionBudget({max_spec_revisions:5}) === 5",
     resolveSpecRevisionBudget({max_spec_revisions: 5}) === 5,
     resolveSpecRevisionBudget({max_spec_revisions: 5}));
-  check("unit: resolveSpecRevisionBudget({max_spec_revisions:-1}) === 3",
-    resolveSpecRevisionBudget({max_spec_revisions: -1}) === 3,
+  check("unit: resolveSpecRevisionBudget({max_spec_revisions:-1}) === 5",
+    resolveSpecRevisionBudget({max_spec_revisions: -1}) === 5,
     resolveSpecRevisionBudget({max_spec_revisions: -1}));
 
   const rtMapped = toRuntimeConfig({retries: {spec_revisions: 2}});
@@ -45,8 +45,8 @@ function check(name, condition, detail) {
     rtMapped.policy);
 
   const rtDefaults = toRuntimeConfig(DEFAULTS);
-  check("unit: DEFAULTS gives policy.max_spec_revisions === 3",
-    rtDefaults.policy?.max_spec_revisions === 3,
+  check("unit: DEFAULTS gives policy.max_spec_revisions === 5",
+    rtDefaults.policy?.max_spec_revisions === 5,
     rtDefaults.policy);
 }
 

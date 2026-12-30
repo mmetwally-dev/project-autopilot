@@ -213,6 +213,7 @@ function unlinkedFindingOwners(index, findings, record, phaseTasks) {
 
 function effectiveFindingOwners(entry, index, findings, record, phaseTasks) {
   const source = entry && typeof entry === "object" ? entry.source : undefined;
+  if (record?.origin === "gate" && record.inventoryComplete === true && ["none", "cross-phase"].includes(source)) return [];
   const declared = entryDeclaredOwners(entry);
   if (declared.length && MAPPED_FINDING_SOURCES.includes(source)) return declared;
   if (source === "phase") {
@@ -224,6 +225,7 @@ function effectiveFindingOwners(entry, index, findings, record, phaseTasks) {
 
 function normalizeBatchEntry(entry, index, findings, record, phaseTasks) {
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+  if (record?.origin === "gate" && record.inventoryComplete === true && ["none", "cross-phase"].includes(entry.source)) return entry;
   const declared = entryDeclaredOwners(entry);
   if (declared.length && MAPPED_FINDING_SOURCES.includes(entry.source)) return entry;
   const owners = effectiveFindingOwners(entry, index, findings, record, phaseTasks);
@@ -314,14 +316,20 @@ export function findingRecordForBatch(record, indexes, factsByTask, findings, ph
     .map(index => normalizeBatchEntry(record.entries[index], index, list, record, phaseTasks))
     .filter(Boolean);
   if (entries.length !== indexes.length) return null;
-  const affected = new Set(entries.flatMap(entry => Array.isArray(entry.taskIds) ? entry.taskIds : []));
+  const affected = new Set(entries.flatMap(entry => entry.source !== "cross-phase" && Array.isArray(entry.taskIds) ? entry.taskIds : []));
   const facts = factsByTask && typeof factsByTask === "object" ? factsByTask : record.factsByTask;
   const allMapped = entries.length > 0 && entries.every(entry =>
     ["declared", "file", "cross-phase", "phase"].includes(entry?.source) && Array.isArray(entry.taskIds) && entry.taskIds.length > 0);
   const carry = {};
-  if (allMapped) {
+  const blockedCarry = new Set(Array.isArray(record.blockedCarryTaskIds) ? record.blockedCarryTaskIds : []);
+  const canCarry = record.carryAllowed === false
+    ? false
+    : (record.origin === "gate" && record.inventoryComplete === true
+      ? record.carryAllowed === true && entries.length > 0
+      : allMapped);
+  if (canCarry) {
     for (const taskId of record.taskIds || []) {
-      if (affected.has(taskId) || !facts?.[taskId]) continue;
+      if (affected.has(taskId) || blockedCarry.has(taskId) || !facts?.[taskId]) continue;
       carry[taskId] = structuredClone(facts[taskId]);
     }
   }
@@ -331,6 +339,7 @@ export function findingRecordForBatch(record, indexes, factsByTask, findings, ph
     affected: [...affected],
     carry,
     allMapped,
+    ...(record.origin === "gate" && record.inventoryComplete === true ? {scopedGateRepairs: (record.scopedGateRepairs || []).filter(group => group.indexes.some(index => indexes.includes(index))).map(group => ({...group, indexes: group.indexes.filter(index => indexes.includes(index)).map(index => indexes.indexOf(index))}))} : {}),
   };
 }
 

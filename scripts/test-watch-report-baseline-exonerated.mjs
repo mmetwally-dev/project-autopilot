@@ -51,13 +51,21 @@ const makeModel = ({ classification, reason }) => {
   });
 };
 
-// 1. BASELINE_EXONERATED renders as verification continued (pre-existing failures only)
+// 1. BASELINE_EXONERATED renders STATUS PASS with pre-existing baseline failures note
 {
   const model = makeModel({ classification: "BASELINE_EXONERATED", reason: "pre-existing-only" });
   const rendered = renderImplementationStage(model, 0);
+  const gateLine = rendered.split("\n").find((l) => l.includes("GATE (orchestrator)"));
+  assert.ok(gateLine, `Expected GATE (orchestrator) row in rendered output:\n${rendered}`);
+  assert.ok(/\bPASS\b/.test(gateLine), `Expected STATUS PASS on BASELINE_EXONERATED gate row:\n${gateLine}`);
+  assert.ok(!/\bFAIL\b/.test(gateLine.split("PASS")[0] + "PASS"), `Expected no FAIL status before PASS:\n${gateLine}`);
   assert.ok(
-    rendered.includes("GATE FAIL — verification continued (pre-existing failures only)"),
+    rendered.includes("PASS (pre-existing baseline failures only)"),
     `Expected BASELINE_EXONERATED label in rendered output:\n${rendered}`,
+  );
+  assert.ok(
+    !rendered.includes("GATE FAIL"),
+    `BASELINE_EXONERATED must not say GATE FAIL:\n${rendered}`,
   );
   assert.ok(
     !rendered.includes("verification skipped"),
@@ -67,7 +75,7 @@ const makeModel = ({ classification, reason }) => {
     !rendered.includes("blocking:"),
     `BASELINE_EXONERATED must not say blocking:\n${rendered}`,
   );
-  console.log("PASS 1: BASELINE_EXONERATED gate renders verification continued (pre-existing failures only)");
+  console.log("PASS 1: BASELINE_EXONERATED gate renders STATUS PASS and PASS (pre-existing baseline failures only)");
 }
 
 // 2. BLOCKING renders unchanged

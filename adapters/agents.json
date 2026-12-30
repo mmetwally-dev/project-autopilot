@@ -325,6 +325,12 @@
       "model_flag": "--model",
       "effort_flag": "--effort",
       "variant_flag": null,
+      "permission_files": [
+        "~/.gemini/antigravity-cli/settings.json"
+      ],
+      "credential_files": [
+        "~/.gemini/antigravity-cli/antigravity-oauth-token"
+      ],
       "resume_last": [
         "--continue"
       ],

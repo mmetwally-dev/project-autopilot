@@ -45,6 +45,9 @@ const NON_RETRYABLE_ESCALATE_CLASSES = Object.freeze([
   // The CLI is logged out: another reviewer attempt on the same adapter
   // cannot succeed any more than another path/permission attempt can.
   "AUTH_REQUIRED",
+  // Account/subscription entitlement refusal (e.g. HTTP 403
+  // oauth_not_allowed_for_organization): retrying the same adapter cannot help.
+  "ACCOUNT_ACCESS_REFUSED",
   // Backlog #5: the read-only launch-plan denial (containment not available
   // / adapter runtime sibling missing). Another attempt on the same adapter
   // fails identically until the operator fixes the environment.

@@ -13,7 +13,7 @@ export const FAILURE_CLASSES = Object.freeze([
   "PERMISSION_DENIED", "PATH_OUTSIDE_WORKSPACE", "PATH_UNSUPPORTED", "INVOCATION_MISMATCH",
   "STRUCTURED_OUTPUT_MISSING", "STRUCTURED_OUTPUT_INVALID",
   "READ_ONLY_VIOLATION", "GIT_MUTATION_BLOCKED", "GIT_COMMIT_DETECTED",
-  "COMMAND_FAILED", "SERVER_UNAVAILABLE", "NETWORK_UNAVAILABLE", "RATE_LIMITED", "AUTH_REQUIRED", "PROVIDER_ERROR", "IDLE_HANG", "IMPLEMENTATION_REJECTED",
+  "COMMAND_FAILED", "SERVER_UNAVAILABLE", "NETWORK_UNAVAILABLE", "RATE_LIMITED", "AUTH_REQUIRED", "ACCOUNT_ACCESS_REFUSED", "PROVIDER_ERROR", "IDLE_HANG", "IMPLEMENTATION_REJECTED",
   "VERIFICATION_REJECTED", "PLANNING_REJECTED", "READ_ONLY_CONTAINMENT_UNAVAILABLE",
   "INTERNAL_CONTRACT_ERROR"
 ]);
@@ -277,6 +277,39 @@ export function failure(failureClass, domain, retryable, evidence = []) {
   return {schema: FAILURE_SCHEMA, class: failureClass, domain, retryable: Boolean(retryable), evidence: Array.isArray(evidence) ? evidence : [evidence]};
 }
 
+// Backlog #4/#5: a write-role run that exits 0 but made no progress must never
+// be accepted as COMPLETED. Pure; the relay (makeRelayResult) calls it only when
+// no other failure was already classified.
+//  #4 antigravity, zero input+output tokens, empty final message, tree unchanged:
+//     RATE_LIMITED (non-retryable, like every other quota result) when any
+//     stdout/stderr text carries a quota/rate-limit marker, otherwise
+//     PROVIDER_ERROR (retryable, fallback trigger) - an empty response.
+//  #5 antigravity implementer (write role, not a continuation session), tree unchanged, no touched files, and the final
+//     message claims edits: IMPLEMENTATION_REJECTED (retryable). A message that
+//     says nothing was needed ("already satisfied", "no changes needed") or an
+//     empty/non-claiming message is the documented no-op path and is left alone.
+const NO_PROGRESS_QUOTA_MARKER = /rate[_\s-]?limit|\b429\b|quota|RESOURCE_EXHAUSTED|too many requests|credits? exhausted/i;
+const NO_OP_DISCLAIMER = /\bno (?:changes?|edits?|modifications?) (?:are |is )?(?:needed|required|necessary)|\bnothing (?:left )?to (?:change|do|update|edit)|\balready (?:satisfied|implemented|in place|complete[d]?|done|present|correct)\b/i;
+const EDIT_CLAIM = /\b(?:updated|added|modified|fixed|created|implemented|changed|wrote|written|refactored|renamed|removed|replaced|edited|applied|rewrote)\b/i;
+export function classifyNoProgressWriteRun({roleName, adapter, readOnly = false, usage = null, output = "", stdout = "", stderr = "", treeChanged, touchedFiles = [], sessionNumber = null, carriedForwardTasks = null} = {}) {
+  if (treeChanged !== false || (Array.isArray(touchedFiles) && touchedFiles.length > 0)) return null;
+  const message = String(output || "").trim();
+  if (adapter === "antigravity" && usage && Number(usage.input || 0) + Number(usage.output || 0) === 0 && message === "") {
+    const text = `${stdout || ""}\n${stderr || ""}`;
+    if (NO_PROGRESS_QUOTA_MARKER.test(text)) {
+      return failure("RATE_LIMITED", "infrastructure", false, [{source: "relay", type: "agy_empty_quota_result", message: "antigravity returned no tokens and an empty message with a quota/rate-limit marker"}]);
+    }
+    return failure("PROVIDER_ERROR", "infrastructure", true, [{source: "relay", type: "agy_empty_no_progress", message: "antigravity returned zero tokens, an empty final message and no tree change"}]);
+  }
+  // Only antigravity showed fake completions; a continuation session (sessionNumber > 1
+  // or carried-forward tasks) legitimately ends with no tree change.
+  const isContinuation = (Number(sessionNumber) > 1) || (Array.isArray(carriedForwardTasks) && carriedForwardTasks.length > 0);
+  if (adapter === "antigravity" && !isContinuation && roleName === "implementer" && !readOnly && message !== "" && EDIT_CLAIM.test(message) && !NO_OP_DISCLAIMER.test(message)) {
+    return failure("IMPLEMENTATION_REJECTED", "implementation", true, [{source: "relay", type: "claimed_edits_without_tree_change", message: "implementer reported edits but the tree is unchanged and no files were touched"}]);
+  }
+  return null;
+}
+
 // Mission 001 runs 27-28, live: a genuinely SUCCESSFUL Implementer (exit 0)
 // was misclassified PERMISSION_DENIED because its own investigation of a
 // read-only sandbox naturally produced the text "read-only file system";
@@ -344,6 +377,78 @@ function extractTextCandidatesFromStream(stdout) {
   return texts;
 }
 
+const CLAUDE_SUBSCRIPTION_REFUSAL_TEXT = /claude code can't use your claude subscription|plan has ended|payment is past due|claude\.ai\/settings\/billing/i;
+
+// Extract structured account/subscription access refusal metadata ONLY from a
+// CLI's own terminal error event (`type:"result"` with `is_error:true` or
+// `terminal_reason:"api_error"`) or synthetic API error assistant message
+// (`type:"assistant"` with `is_api_error_message:true`). Never matches ordinary
+// assistant prose.
+export function extractStructuredAccountRefusal(event) {
+  if (!event || typeof event !== "object") return null;
+  const isResultError = event.type === "result" && (event.is_error === true || event.terminal_reason === "api_error");
+  const isSyntheticApiError = event.type === "assistant" && event.is_api_error_message === true;
+  if (!isResultError && !isSyntheticApiError) return null;
+
+  const status = event.api_error_status == null ? null : Number(event.api_error_status);
+  const code = typeof event.api_error_code === "string" && event.api_error_code ? event.api_error_code : null;
+  const err = typeof event.error === "string" && event.error ? event.error : null;
+  const errType = typeof event.api_error_type === "string" && event.api_error_type ? event.api_error_type : null;
+  const terminalReason = typeof event.terminal_reason === "string" && event.terminal_reason ? event.terminal_reason : null;
+  const origin = typeof event.api_error_origin === "string" && event.api_error_origin ? event.api_error_origin : null;
+
+  let text = "";
+  if (typeof event.result === "string") text = event.result;
+  else if (Array.isArray(event.message?.content)) {
+    text = event.message.content
+      .filter((b) => b?.type === "text" && typeof b.text === "string")
+      .map((b) => b.text)
+      .join("\n");
+  }
+
+  const structuredOrgRefusal =
+    code === "oauth_not_allowed_for_organization" ||
+    err === "oauth_org_not_allowed" ||
+    (status === 403 && errType === "permission_error");
+
+  const textFallbackMatch =
+    !structuredOrgRefusal &&
+    ((event.type === "result" && event.is_error === true) || isSyntheticApiError) &&
+    CLAUDE_SUBSCRIPTION_REFUSAL_TEXT.test(text);
+
+  if (!structuredOrgRefusal && !textFallbackMatch) return null;
+
+  return {
+    adapter: "claude",
+    reason: code || err || (status === 403 ? "api_error_status_403" : "subscription_access_refused"),
+    is_error: event.is_error === true,
+    terminal_reason: terminalReason,
+    api_error_status: Number.isFinite(status) ? status : null,
+    api_error_code: code,
+    api_error_type: errType,
+    api_error_origin: origin,
+    error: err,
+    is_api_error_message: event.is_api_error_message === true,
+    textFallback: textFallbackMatch,
+    message: text.slice(0, 300),
+  };
+}
+
+function extractAccountRefusalsFromStdout(stdout) {
+  if (typeof stdout !== "string" || !stdout) return [];
+  const refusals = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const ev = JSON.parse(trimmed);
+      const parsed = extractStructuredAccountRefusal(ev);
+      if (parsed) refusals.push({type: "account_access_refused", source: "cli_event", ...parsed, event: ev});
+    } catch {}
+  }
+  return refusals;
+}
+
 function observationHasValidSentinel(observation) {
   if (observation?.hasValidSentinel === true) return true;
   if (hasValidSentinelInText(observation?.output)) return true;
@@ -366,7 +471,19 @@ export function classifyObservedFailure(observation) {
   // 4. Structured terminal rate limit — a CLI-protocol status field, not
   // text scraped from prose, so it is authoritative regardless of exit code.
   if (eventTypes.has("rate_limited")) return failure("RATE_LIMITED", "infrastructure", false, evidence);
-  // 4a. The CLI itself is logged out (claude 401 / revoked or expired OAuth).
+  // 4a. Account/subscription access refusal (e.g. Claude HTTP 403
+  // oauth_not_allowed_for_organization / oauth_org_not_allowed). Distinct
+  // from AUTH_REQUIRED (401 login) and RATE_LIMITED (429 quota): non-retryable,
+  // switches directly to another adapter or returns escalation_model to normal.
+  const structuredAccountRefusal = evidence.some((item) => item?.type === "account_access_refused" && (!item.textFallback || !validSentinel));
+  if (structuredAccountRefusal) return failure("ACCOUNT_ACCESS_REFUSED", "adapter", false, evidence);
+  if (!eventTypes.has("account_access_refused")) {
+    const stdoutRefusals = extractAccountRefusalsFromStdout(observation?.stdout).filter((item) => !item.textFallback || !validSentinel);
+    if (stdoutRefusals.length > 0) {
+      return failure("ACCOUNT_ACCESS_REFUSED", "adapter", false, [...evidence, ...stdoutRefusals]);
+    }
+  }
+  // 4b. The CLI itself is logged out (claude 401 / revoked or expired OAuth).
   // Non-retryable and adapter-domain: retrying the same CLI cannot restore
   // credentials. Placed beside RATE_LIMITED, before every generic adapter
   // error, so it can never degrade to a retryable PROCESS_EXIT_NONZERO.
@@ -551,7 +668,7 @@ export function verdictFailure(roleName, verdict) {
 // deliberately absent here — so a warning-only observation set on a clean
 // exit classifies to null below and the relay mapping falls through to the
 // missing-sentinel STRUCTURED_OUTPUT_MISSING path.
-const TRUSTED_FAILURE_EVENT_TYPES = new Set(["rate_limited", "auth_required", "agent_not_found", "invalid_model", "provider_error", "permission_denied", "path_unsupported", "server_unavailable"]);
+const TRUSTED_FAILURE_EVENT_TYPES = new Set(["rate_limited", "account_access_refused", "auth_required", "agent_not_found", "invalid_model", "provider_error", "permission_denied", "path_unsupported", "server_unavailable"]);
 // Reviewer FAIL verdicts live in the failure class (their findings are plain
 // strings, not typed events), so they are exempt from the evidence check.
 const VERDICT_FAILURE_CLASSES = new Set(["IMPLEMENTATION_REJECTED", "VERIFICATION_REJECTED", "PLANNING_REJECTED"]);
@@ -692,6 +809,21 @@ function toLinkedDurationMs(value) {
   return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : null;
 }
 
+function firstNonEmptyString(...values) {
+  for (const v of values) {
+    if (typeof v === "string" && v !== "") return v;
+  }
+  return "";
+}
+
+function normalizeCwdPath(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().replace(/\\/g, "/");
+  if (!trimmed) return null;
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/, "");
+}
+
 export function normalizeLinkedResult(record) {
   const metadata = record?.metadata ?? null;
   const statusNumber = toLinkedExitNumber(record?.status);
@@ -712,6 +844,11 @@ export function normalizeLinkedResult(record) {
   const durationMs = toLinkedDurationMs(record?.durationMs)
     ?? toLinkedDurationMs(metadata?.durationMs)
     ?? null;
+  const cwd = normalizeCwdPath(record?.cwd ?? record?.workdir ?? metadata?.cwd ?? metadata?.workdir ?? null);
+  const stdout = firstNonEmptyString(record?.stdout, metadata?.stdout);
+  const stderr = firstNonEmptyString(record?.stderr, record?.error, metadata?.stderr, metadata?.error);
+  const aggregatedOutput = firstNonEmptyString(record?.aggregated_output, record?.output, metadata?.aggregated_output, metadata?.output);
+  const output = aggregatedOutput || [stderr, stdout].filter(Boolean).join("\n");
   return {
     command: record?.command ?? null,
     status: status ?? null,
@@ -719,7 +856,580 @@ export function normalizeLinkedResult(record) {
     signal,
     timedOut,
     durationMs,
+    ...(cwd ? {cwd} : {}),
+    ...(aggregatedOutput ? {aggregated_output: aggregatedOutput} : {}),
+    ...(stderr ? {stderr} : {}),
+    ...(stdout ? {stdout} : {}),
+    ...(output ? {output} : {}),
   };
+}
+
+// Token-aware POSIX-like shell tokenizer: keeps quoted content (e.g.
+// `--grep "a|b"`) inside word tokens instead of treating quoted `|`/`&`/`;`/
+// newlines as unquoted shell control operators.
+export function tokenizeShellCommand(raw) {
+  const text = typeof raw === "string" ? raw : "";
+  const tokens = [];
+  let i = 0;
+  let cur = "";
+  let curRaw = "";
+  let inToken = false;
+  let curQuoted = false;
+  let inSingle = false;
+  let inDouble = false;
+  let hasUnsafeExpansion = false;
+
+  const flush = () => {
+    if (inToken) {
+      tokens.push({type: "word", value: cur, raw: curRaw, quoted: curQuoted});
+      cur = "";
+      curRaw = "";
+      inToken = false;
+      curQuoted = false;
+    }
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (inSingle) {
+      curRaw += ch;
+      if (ch === "'") {
+        inSingle = false;
+      } else {
+        cur += ch;
+      }
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      curRaw += ch;
+      if (ch === "\\") {
+        const next = text[i + 1];
+        if (next === "\n") {
+          curRaw += next;
+          i += 2;
+          continue;
+        }
+        if (next === "\r" && text[i + 2] === "\n") {
+          curRaw += "\r\n";
+          i += 3;
+          continue;
+        }
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          cur += next;
+          curRaw += next;
+          i += 2;
+          continue;
+        }
+        cur += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "`" || (ch === "$" && text[i + 1] === "(")) {
+        hasUnsafeExpansion = true;
+      }
+      cur += ch;
+      i += 1;
+      continue;
+    }
+
+    // Outside quotes
+    if (ch === "\\") {
+      const next = text[i + 1];
+      if (next === "\n") { i += 2; continue; }
+      if (next === "\r" && text[i + 2] === "\n") { i += 3; continue; }
+      if (next !== undefined) {
+        inToken = true;
+        cur += next;
+        curRaw += ch + next;
+        i += 2;
+        continue;
+      }
+    }
+    if (ch === "'") {
+      inSingle = true;
+      inToken = true;
+      curQuoted = true;
+      curRaw += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      inToken = true;
+      curQuoted = true;
+      curRaw += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      flush();
+      i += 1;
+      continue;
+    }
+    if (ch === "\r" || ch === "\n") {
+      flush();
+      if (ch === "\r" && text[i + 1] === "\n") i += 2;
+      else i += 1;
+      tokens.push({type: "op", value: "\n", raw: "\n", quoted: false});
+      continue;
+    }
+    const two = text.slice(i, i + 2);
+    if (two === "&&" || two === "||" || two === ";;" || two === ">>" || two === "<<") {
+      flush();
+      tokens.push({type: "op", value: two, raw: two, quoted: false});
+      i += 2;
+      continue;
+    }
+    if (ch === "|" || ch === "&" || ch === ";" || ch === "(" || ch === ")" || ch === "<" || ch === ">") {
+      flush();
+      tokens.push({type: "op", value: ch, raw: ch, quoted: false});
+      i += 1;
+      continue;
+    }
+    if (ch === "`" || (ch === "$" && text[i + 1] === "(")) {
+      hasUnsafeExpansion = true;
+    }
+    inToken = true;
+    cur += ch;
+    curRaw += ch;
+    i += 1;
+  }
+
+  if (inSingle || inDouble) {
+    return {ok: false, tokens: [], hasUnsafeExpansion: true};
+  }
+  flush();
+  return {ok: true, tokens, hasUnsafeExpansion};
+}
+
+function cmdBasename(token) {
+  const s = String(token || "").replace(/\\/g, "/");
+  const idx = s.lastIndexOf("/");
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+const SHELL_BINARIES = new Set(["bash", "sh", "dash", "ash", "zsh"]);
+
+// Unwrap `/bin/bash -lc '...'`, `bash -lc "..."`, `sh -c '...'`, etc. before
+// matching or parsing runners. Only unwraps a clean single-command wrapper
+// with no unquoted operators around it.
+export function unwrapShellCommand(raw) {
+  let current = typeof raw === "string" ? raw.trim() : "";
+  for (let depth = 0; depth < 3; depth += 1) {
+    const tok = tokenizeShellCommand(current);
+    if (!tok.ok || tok.hasUnsafeExpansion || tok.tokens.some((t) => t.type === "op")) break;
+    const words = tok.tokens.map((t) => t.value);
+    if (words.length < 3) break;
+    let idx = 0;
+    if (cmdBasename(words[idx]) === "env") {
+      idx += 1;
+      while (idx < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[idx])) idx += 1;
+    }
+    if (idx + 2 >= words.length) break;
+    if (!SHELL_BINARIES.has(cmdBasename(words[idx]))) break;
+    let flagIdx = idx + 1;
+    let sawC = false;
+    let validFlags = true;
+    while (flagIdx < words.length - 1) {
+      const f = words[flagIdx];
+      if (!/^-[a-zA-Z]+$/.test(f)) { validFlags = false; break; }
+      if (f.includes("c")) sawC = true;
+      flagIdx += 1;
+      if (sawC) break;
+    }
+    if (!validFlags || !sawC || flagIdx !== words.length - 1) break;
+    current = words[flagIdx].trim();
+  }
+  const finalTok = tokenizeShellCommand(current);
+  const words = finalTok.ok ? finalTok.tokens.filter((t) => t.type === "word").map((t) => t.value) : [];
+  const hasCd = words.length > 0 && (words[0] === "cd" || words[0] === "pushd" || words[0] === "popd");
+  const hasShellControl = !finalTok.ok
+    || finalTok.hasUnsafeExpansion
+    || finalTok.tokens.some((t) => t.type === "op")
+    || hasCd;
+  return {
+    raw: typeof raw === "string" ? raw : "",
+    unwrapped: current,
+    tokens: finalTok.tokens,
+    words,
+    hasShellControl,
+  };
+}
+
+const VALUE_TAKING_FLAGS = new Set([
+  "--configLoader", "--config", "-c", "--project", "--workspace", "--root", "--dir",
+  "--reporter", "--reporters", "--outputFile", "--output", "--pool",
+  "--maxWorkers", "--max-workers", "--minWorkers", "--min-workers",
+  "--testNamePattern", "-t", "--grep", "-g", "--grep-invert", "--filter",
+  "--exclude", "--testPathIgnorePatterns", "--ignore", "--include",
+  "--environment", "--env", "--mode", "--bail", "--shard", "--sequence",
+  "--retry", "--testTimeout", "--hookTimeout", "--teardownTimeout",
+  "--slowTestThreshold", "--coverageProvider", "--coverage.provider",
+  "--cache-dir", "--cacheDirectory", "--setupFiles", "--setupFilesAfterEnv",
+  "--loader", "--import", "--require", "-r",
+  "-k", "-m", "-o", "--rootdir", "--basetemp", "-p", "-n", "--maxfail", "--tb",
+  "--deselect", "--confcutdir", "--junitxml", "--cov", "--cov-report",
+  "-run", "-skip", "-bench", "-count", "-timeout", "-parallel", "-cpu",
+  "-tags", "-ldflags", "-coverprofile", "-coverpkg", "-outputdir", "-exec",
+  "--package", "--bin", "--test", "--bench", "--example", "--features",
+  "--manifest-path", "--target", "--jobs", "-j", "--test-threads",
+]);
+
+function normalizeTargetPath(target) {
+  let s = String(target || "").trim().replace(/\\/g, "/");
+  while (s.startsWith("./")) s = s.slice(2);
+  return s;
+}
+
+function stripToolExt(name) {
+  return String(name || "").replace(/\.(?:mjs|cjs|js|ts|cmd|exe)$/i, "");
+}
+
+function extractRunnerAndArgs(words) {
+  if (!words.length) return {runner: null, subcommand: null, args: []};
+  let i = 0;
+  const head = stripToolExt(cmdBasename(words[i]));
+
+  // Package manager / launcher wrappers
+  if (head === "npx") {
+    i += 1;
+    while (i < words.length) {
+      const w = words[i];
+      if (w === "-p" || w === "--package") { i += 2; continue; }
+      if (w.startsWith("-")) { i += 1; continue; }
+      break;
+    }
+  } else if (head === "bunx") {
+    i += 1;
+  } else if (head === "pnpm" || head === "yarn" || head === "npm") {
+    const next = words[i + 1];
+    if (next === "exec" || next === "dlx") {
+      i += 2;
+      if (words[i] === "--") i += 1;
+    } else if (next === "test") {
+      const rest = words.slice(i + 2).filter((w, idx) => !(idx === 0 && w === "--"));
+      return {runner: head, subcommand: "test", args: rest};
+    } else if (next === "run" && words[i + 2]) {
+      const script = words[i + 2];
+      const rest = words.slice(i + 3).filter((w, idx) => !(idx === 0 && w === "--"));
+      return {runner: `${head}:run`, subcommand: script, args: rest};
+    } else if ((head === "pnpm" || head === "yarn") && next && !next.startsWith("-")) {
+      i += 1;
+    } else {
+      return {runner: null, subcommand: null, args: words};
+    }
+  } else if (head === "uv" || head === "poetry" || head === "pipenv") {
+    if (words[i + 1] === "run") {
+      i += 2;
+      while (i < words.length && words[i].startsWith("-")) i += 1;
+    } else {
+      return {runner: null, subcommand: null, args: words};
+    }
+  }
+
+  if (i >= words.length) return {runner: null, subcommand: null, args: words};
+  const tool = stripToolExt(cmdBasename(words[i]));
+  const rest = words.slice(i + 1);
+
+  if (tool === "python" || tool === "python3" || /^python3\.\d+$/.test(tool)) {
+    if (rest[0] === "-m" && (rest[1] === "pytest" || rest[1] === "unittest")) {
+      return {runner: rest[1], subcommand: "run", args: rest.slice(2)};
+    }
+    return {runner: null, subcommand: null, args: words};
+  }
+  if (tool === "vitest") {
+    const first = rest[0];
+    if (first === "run" || first === "list" || first === "watch" || first === "bench" || first === "typecheck" || first === "related") {
+      return {runner: "vitest", subcommand: first, args: rest.slice(1)};
+    }
+    if (rest.includes("--run")) {
+      return {runner: "vitest", subcommand: "run", args: rest.filter((w) => w !== "--run")};
+    }
+    return {runner: "vitest", subcommand: "default", args: rest};
+  }
+  if (tool === "jest") return {runner: "jest", subcommand: "run", args: rest};
+  if (tool === "pytest" || tool === "py.test") return {runner: "pytest", subcommand: "run", args: rest};
+  if (tool === "mocha" || tool === "ava" || tool === "tap" || tool === "rspec" || tool === "phpunit") {
+    return {runner: tool, subcommand: "run", args: rest};
+  }
+  if (tool === "go" && rest[0] === "test") return {runner: "go", subcommand: "test", args: rest.slice(1)};
+  if (tool === "cargo" && rest[0] === "test") return {runner: "cargo", subcommand: "test", args: rest.slice(1)};
+  if (tool === "bun" && rest[0] === "test") return {runner: "bun", subcommand: "test", args: rest.slice(1)};
+  if (tool === "playwright" && rest[0] === "test") return {runner: "playwright", subcommand: "test", args: rest.slice(1)};
+  if (tool === "node" && rest.includes("--test")) {
+    return {runner: "node", subcommand: "test", args: rest.filter((w) => w !== "--test")};
+  }
+  return {runner: null, subcommand: null, args: words};
+}
+
+export function parseCommandSpec(raw) {
+  const unwrapped = unwrapShellCommand(raw);
+  const {runner, subcommand, args} = extractRunnerAndArgs(unwrapped.words);
+  const flags = [];
+  const targets = [];
+  let hasHelpOrVersion = false;
+  if (runner !== null) {
+    let afterDoubleDash = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const token = args[i];
+      if (!afterDoubleDash && token === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && token.startsWith("-")) {
+        if (token === "--help" || token === "-h" || token === "--version" || token === "-v" || token === "-V") {
+          hasHelpOrVersion = true;
+        }
+        const eqIdx = token.indexOf("=");
+        if (eqIdx > 0) {
+          flags.push({name: token.slice(0, eqIdx), value: token.slice(eqIdx + 1)});
+        } else if (VALUE_TAKING_FLAGS.has(token) && i + 1 < args.length) {
+          flags.push({name: token, value: args[i + 1]});
+          i += 1;
+        } else {
+          flags.push({name: token, value: null});
+        }
+      } else {
+        targets.push(normalizeTargetPath(token));
+      }
+    }
+  }
+  return {
+    ...unwrapped,
+    runner,
+    subcommand,
+    flags,
+    targets,
+    hasHelpOrVersion,
+  };
+}
+
+function sameWords(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isLinkedCommandMatch(cmdSpec, linkedSpec) {
+  if (!cmdSpec.words.length || !linkedSpec.words.length) return false;
+  if (sameWords(cmdSpec.words, linkedSpec.words)) return true;
+  if (cmdSpec.runner !== null && cmdSpec.runner === linkedSpec.runner && cmdSpec.subcommand === linkedSpec.subcommand && !cmdSpec.hasHelpOrVersion) {
+    if (linkedSpec.targets.length === 0) return true;
+    const linkedSet = new Set(linkedSpec.targets);
+    return cmdSpec.targets.some((t) => linkedSet.has(t));
+  }
+  return false;
+}
+
+function isAllowlistedCompatFlag(flag) {
+  if (!flag || typeof flag.name !== "string") return false;
+  switch (flag.name) {
+    case "--configLoader":
+      return flag.value === "runner" || flag.value === "native";
+    case "--no-cache":
+    case "--no-file-parallelism":
+    case "--runInBand":
+    case "--no-watch":
+      return flag.value === null || flag.value === "true";
+    case "--cache":
+    case "--watch":
+      return flag.value === "false";
+    case "--maxWorkers":
+    case "--max-workers":
+      return typeof flag.value === "string" && /^\d+%?$/.test(flag.value);
+    case "-p":
+      return flag.value === "no:cacheprovider";
+    case "-count":
+    case "--count":
+      return flag.value === "1";
+    default:
+      return false;
+  }
+}
+
+function flagKey(flag) {
+  return `${flag.name}\0${flag.value ?? ""}`;
+}
+
+export function isEquivalentRerun(failedRecord, passingRecord) {
+  const failedCwd = normalizeCwdPath(failedRecord?.cwd ?? null);
+  const passingCwd = normalizeCwdPath(passingRecord?.cwd ?? null);
+  if (failedCwd && passingCwd && failedCwd !== passingCwd) return false;
+
+  const failedSpec = parseCommandSpec(failedRecord?.command ?? "");
+  const passingSpec = parseCommandSpec(passingRecord?.command ?? "");
+  if (passingSpec.hasShellControl) return false;
+
+  if (failedSpec.runner === null) {
+    if (failedSpec.hasShellControl) return false;
+    return failedSpec.words.length > 0 && sameWords(failedSpec.words, passingSpec.words);
+  }
+  if (failedSpec.hasShellControl) return false;
+  if (passingSpec.runner !== failedSpec.runner || passingSpec.subcommand !== failedSpec.subcommand) return false;
+  if (passingSpec.hasHelpOrVersion) return false;
+
+  if (failedSpec.targets.length === 0) {
+    if (passingSpec.targets.length !== 0) return false;
+  } else {
+    const passingTargets = new Set(passingSpec.targets);
+    for (const t of failedSpec.targets) {
+      if (!passingTargets.has(t)) return false;
+    }
+  }
+
+  // Every original flag must still be present with the exact same value.
+  const remainingPassing = [...passingSpec.flags];
+  for (const origFlag of failedSpec.flags) {
+    const key = flagKey(origFlag);
+    const matchIdx = remainingPassing.findIndex((f) => flagKey(f) === key);
+    if (matchIdx < 0) return false;
+    remainingPassing.splice(matchIdx, 1);
+  }
+
+  // Any newly added flag must be in the strict compatibility/cache allowlist.
+  for (const added of remainingPassing) {
+    if (!isAllowlistedCompatFlag(added)) return false;
+  }
+  return true;
+}
+
+const KNOWN_CACHE_PATH_RE = /(?:^|\/)(?:node_modules\/(?:\.vite-temp|\.vite|\.cache|\.vitest)|\.vite-temp|\.pytest_cache|__pycache__|\.ruff_cache|\.mypy_cache|\.cache|\.eslintcache|\.parcel-cache)(?:\/|$)/;
+const EROFS_SYSCALL_LINE_RE = /(?:EROFS:\s*read-only file system,\s*(?:open|mkdir|rmdir|unlink|rename|write|stat|lstat|chmod|chown|symlink|link|copyfile|scandir|mkdtemp|access|truncate|utime)\s+['"]?([^'"\r\n]+)['"]?|\[Errno 30\]\s*Read-only file system:\s*['"]?([^'"\r\n]+)['"]?)/i;
+const TEST_EXECUTION_FAILURE_RE = /AssertionError\b|Test Files\s+\d+\s+failed|Tests\s+\d+\s+failed|^\s*FAIL\s+|---\s+FAIL:|FAILED\s*\(|^\s*Expected:|^\s*Received:/m;
+const ASSERTION_PROSE_LINE_RE = /^\s*(?:expected|received|assert|expect\(|console\.|\/\/|#)/i;
+
+// Conservative EROFS classification: only returns true when the tool output
+// shows an OS/Node/Python read-only filesystem error on a known cache path
+// during tool startup/cache write (never on repo source paths or arbitrary
+// stdout text or alongside test-execution failure markers).
+export function classifySandboxCacheErofs(record) {
+  const candidates = [
+    record?.stderr,
+    record?.aggregated_output,
+    record?.output,
+  ].filter((v) => typeof v === "string" && v !== "");
+  const combined = candidates.join("\n");
+  if (!combined) return {isCacheErofs: false, path: null};
+  if (TEST_EXECUTION_FAILURE_RE.test(combined)) return {isCacheErofs: false, path: null};
+
+  for (const line of combined.split(/\r?\n/)) {
+    if (ASSERTION_PROSE_LINE_RE.test(line)) continue;
+    const m = line.match(EROFS_SYSCALL_LINE_RE);
+    if (!m) continue;
+    const rawTarget = (m[1] || m[2] || "").trim();
+    if (!rawTarget) continue;
+    const destMatch = rawTarget.match(/->\s*['"]?([^'"\r\n]+)['"]?$/);
+    const extracted = (destMatch ? destMatch[1] : rawTarget).replace(/\\/g, "/").trim();
+    if (KNOWN_CACHE_PATH_RE.test(extracted)) {
+      return {isCacheErofs: true, path: extracted};
+    }
+  }
+  return {isCacheErofs: false, path: null};
+}
+
+const NARROWING_FILTER_FLAGS = new Set([
+  "-t", "--testNamePattern", "--grep", "-g", "--grep-invert", "--filter",
+  "-k", "-run", "--passWithNoTests", "--bail", "-x",
+]);
+
+function globMatchesTarget(pattern, target) {
+  const p = normalizeTargetPath(pattern);
+  const t = normalizeTargetPath(target);
+  if (!p) return false;
+  const escaped = p
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*/g, "\0GLOBSTAR\0")
+    .replace(/\*/g, "[^/]*")
+    .replace(/\0GLOBSTAR\0/g, ".*");
+  return new RegExp(`^${escaped}$`).test(t);
+}
+
+// Gate clearance at verifier stage: a passing gate clears an unresolved
+// sandbox cache EROFS ONLY when it actually ran all linked verify targets of
+// that blocked tool command (either equivalently, or via a full-suite gate
+// command of the same runner/subcommand that does not exclude any target).
+export function doesGateCoverBlockedTool(gateRecord, blockedToolRecord) {
+  if (classifyLinkedResult(gateRecord) !== null) return false;
+  if (isEquivalentRerun(blockedToolRecord, gateRecord)) return true;
+
+  const gateSpec = parseCommandSpec(gateRecord?.command ?? "");
+  const blockedSpec = parseCommandSpec(blockedToolRecord?.command ?? "");
+  if (gateSpec.hasShellControl || blockedSpec.hasShellControl) return false;
+  if (gateSpec.runner === null || gateSpec.runner !== blockedSpec.runner || gateSpec.subcommand !== blockedSpec.subcommand) {
+    return false;
+  }
+  if (gateSpec.hasHelpOrVersion) return false;
+  if (gateSpec.flags.some((f) => NARROWING_FILTER_FLAGS.has(f.name))) return false;
+
+  if (gateSpec.targets.length === 0) {
+    const excludePatterns = gateSpec.flags
+      .filter((f) => f.name === "--exclude" || f.name === "--ignore" || f.name === "--testPathIgnorePatterns")
+      .map((f) => f.value)
+      .filter(Boolean);
+    for (const target of blockedSpec.targets) {
+      if (excludePatterns.some((pat) => globMatchesTarget(pat, target))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (blockedSpec.targets.length === 0) return false;
+  const gateTargets = new Set(gateSpec.targets);
+  return blockedSpec.targets.every((t) => gateTargets.has(t));
+}
+
+export function normalizeRefusalFingerprint({
+  role = null,
+  outcome = null,
+  reason = null,
+  command = null,
+  exitCode = null,
+  status = null,
+  signal = null,
+  erofsPath = null,
+  output = null,
+} = {}) {
+  const unwrapped = unwrapShellCommand(command || "");
+  const normCmd = (unwrapped.words.length ? unwrapped.words.join(" ") : String(command || "").trim())
+    .replace(/\s+/g, " ");
+  const cleanText = (val) => String(val || "")
+    .replace(/\x1b\[[0-9;]*m/g, "")
+    .replace(/timestamp-\d+-[a-f0-9]+/gi, "timestamp-<ts>-<hash>")
+    .replace(/\.timestamp-\d+/gi, ".timestamp-<ts>")
+    .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?/g, "<iso-ts>")
+    .replace(/\bpid[:=\s]+\d+\b/gi, "pid=<pid>")
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s)\b/gi, "<dur>")
+    .replace(/-[0-9a-f]{8,}(?=\b|\.)/gi, "-<hash>")
+    .replace(/\.[0-9a-f]{8,}\./gi, ".<hash>.")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const normErofs = erofsPath ? cleanText(erofsPath) : "";
+  const firstErrLine = (() => {
+    const raw = String(output || "");
+    if (!raw) return "";
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const chosen = lines.find((l) => /error|erofs|fail|timeout|denied/i.test(l)) || lines[0] || "";
+    return cleanText(chosen).slice(0, 200);
+  })();
+  const exitStr = signal ? `sig:${signal}` : `exit:${exitCode ?? status ?? "unknown"}`;
+  return [
+    role || "reviewer",
+    outcome || "fail",
+    reason || "failed",
+    normCmd,
+    exitStr,
+    normErofs || firstErrLine,
+  ].join("|");
 }
 
 // Mission 025 task 2.1 (isolated for unit testing, task 2.3): linked
@@ -758,7 +1468,9 @@ export function linkedVerifyCommandsForPhase(phaseTasks = [], gatesCommands = []
 // gate command count — routine inspection (grep/test/git diff/repro) must
 // never refuse PASS. Empty linked set returns [].
 export function reviewerLinkedToolResults(result, linkedCommands = []) {
-  const linked = Array.isArray(linkedCommands) ? linkedCommands.filter((c) => typeof c === "string" && c.trim()) : [];
+  const linked = Array.isArray(linkedCommands)
+    ? linkedCommands.filter((c) => typeof c === "string" && c.trim()).map((c) => parseCommandSpec(c))
+    : [];
   if (!linked.length) return [];
   const observations = Array.isArray(result?.observations) ? result.observations : [];
   const seen = new Set();
@@ -772,6 +1484,10 @@ export function reviewerLinkedToolResults(result, linkedCommands = []) {
     let signal = null;
     let timedOut = false;
     let durationMs = null;
+    let cwd = null;
+    let stdout = "";
+    let stderr = "";
+    let aggregatedOutput = "";
     let isCommand = false;
     if (part && typeof part === "object" && part.tool === "bash") {
       isCommand = true;
@@ -787,6 +1503,10 @@ export function reviewerLinkedToolResults(result, linkedCommands = []) {
       durationMs = toLinkedDurationMs(meta?.durationMs)
         ?? toLinkedDurationMs(state?.durationMs)
         ?? toLinkedDurationMs(obs?.durationMs);
+      cwd = normalizeCwdPath(input?.workdir ?? input?.cwd ?? meta?.cwd ?? state?.cwd ?? obs?.cwd ?? null);
+      stdout = firstNonEmptyString(meta?.stdout, state?.stdout, obs?.stdout);
+      stderr = firstNonEmptyString(meta?.stderr, state?.stderr, state?.error, obs?.stderr);
+      aggregatedOutput = firstNonEmptyString(meta?.aggregated_output, state?.aggregated_output, meta?.output, state?.output, obs?.aggregated_output, obs?.output);
     } else {
       const item = event?.item || event;
       const itemType = String(item?.type ?? event?.type ?? "");
@@ -803,31 +1523,50 @@ export function reviewerLinkedToolResults(result, linkedCommands = []) {
         durationMs = toLinkedDurationMs(item?.durationMs)
           ?? toLinkedDurationMs(item?.duration_ms)
           ?? toLinkedDurationMs(event?.durationMs);
+        cwd = normalizeCwdPath(item?.cwd ?? item?.workdir ?? event?.cwd ?? obs?.cwd ?? null);
+        stdout = firstNonEmptyString(item?.stdout, obs?.stdout);
+        stderr = firstNonEmptyString(item?.stderr, item?.error, obs?.stderr);
+        aggregatedOutput = firstNonEmptyString(item?.aggregated_output, item?.output, obs?.aggregated_output, obs?.output);
       }
     }
     if (!isCommand) continue;
     {
-      const normCmd = typeof command === "string" ? command.trim() : "";
-      const matches = normCmd && linked.some((lc) => {
-        const l = String(lc).trim();
-        if (!l) return false;
-        return normCmd.includes(l) || l.includes(normCmd);
-      });
+      const cmdSpec = typeof command === "string" && command.trim() ? parseCommandSpec(command) : null;
+      const matches = Boolean(cmdSpec && linked.some((linkedSpec) => isLinkedCommandMatch(cmdSpec, linkedSpec)));
       if (!matches) { seen.add(event); continue; }
     }
     seen.add(event);
     if (exit == null && signal == null && !timedOut) continue;
-    toolResults.push({command, status: exit ?? null, exitCode: exit ?? null, signal, timedOut, durationMs});
+    const output = aggregatedOutput || [stderr, stdout].filter(Boolean).join("\n");
+    toolResults.push({
+      command,
+      status: exit ?? null,
+      exitCode: exit ?? null,
+      signal,
+      timedOut,
+      durationMs,
+      ...(cwd ? {cwd} : {}),
+      ...(aggregatedOutput ? {aggregated_output: aggregatedOutput} : {}),
+      ...(stderr ? {stderr} : {}),
+      ...(stdout ? {stdout} : {}),
+      ...(output ? {output} : {}),
+    });
   }
   return toolResults;
 }
 
-// Single refusal entry point for both evidence channels: normalize every
-// gate result and every parsed role-tool result, then delegate to the shared
-// predicate so both channels return the same refusal. Accepts either
-// shouldRefusePassForEvidence({gateResults, toolResults}) or
-// shouldRefusePassForEvidence(gateResults, toolResults).
-export function shouldRefusePassForEvidence(gateResultsOrBag, toolResults = []) {
+// 3-state evidence resolver across gateResults and toolResults:
+//   - "pass":    every linked run passed, or every earlier failure was
+//                superseded by a later valid equivalent exit-0 rerun (with no
+//                later substantive failure), or a cache EROFS failure at
+//                verifier stage was cleared by a passing gate that actually
+//                ran all linked verify targets.
+//   - "blocked": unresolved failure(s) are strictly sandbox cache EROFS
+//                writes (never repo-source EROFS or arbitrary stdout text).
+//   - "fail":    any unresolved substantive failure (real failure, timeout,
+//                repo-source EROFS, or later failure invalidating an earlier
+//                PASS).
+export function resolveReviewerEvidence(gateResultsOrBag, toolResults = []) {
   let gateResults = gateResultsOrBag;
   if (!Array.isArray(gateResultsOrBag) && gateResultsOrBag != null && typeof gateResultsOrBag === "object") {
     gateResults = gateResultsOrBag.gateResults ?? [];
@@ -835,17 +1574,246 @@ export function shouldRefusePassForEvidence(gateResultsOrBag, toolResults = []) 
   }
   const gate = Array.isArray(gateResults) ? gateResults : [];
   const tools = Array.isArray(toolResults) ? toolResults : [];
-  const normalized = [...gate, ...tools].map(normalizeLinkedResult);
-  const refusal = shouldRefusePassForLinkedResults(normalized);
-  if (!refusal) return null;
-  // Re-attribute the command to the original (pre-normalization) record so
-  // the refusal names the failing gate command or tool call.
   const sources = [...gate, ...tools];
-  const origin = sources[refusal.index];
+  const gateCount = gate.length;
+  const normalized = sources.map(normalizeLinkedResult);
+
+  let unresolved = [];
+  const superseded = [];
+  const history = [];
+
+  for (let index = 0; index < normalized.length; index += 1) {
+    const record = normalized[index];
+    const origin = sources[index];
+    const isGate = index < gateCount;
+    const failure = classifyLinkedResult(record);
+    if (failure) {
+      const erofs = !isGate && failure.reason === LINKED_REFUSAL_FAILED
+        ? classifySandboxCacheErofs(record)
+        : {isCacheErofs: false, path: null};
+      const entry = {
+        index,
+        isGate,
+        record,
+        command: origin?.command ?? record.command ?? null,
+        failure,
+        isCacheErofs: erofs.isCacheErofs,
+        erofsPath: erofs.path,
+      };
+      history.push({type: "failure", index, isGate, command: entry.command, reason: failure.reason, isCacheErofs: erofs.isCacheErofs, erofsPath: erofs.path});
+      unresolved.push(entry);
+    } else {
+      history.push({type: "pass", index, isGate, command: origin?.command ?? record.command ?? null});
+      const stillUnresolved = [];
+      for (const f of unresolved) {
+        if (f.isGate && !isGate) {
+          stillUnresolved.push(f);
+          continue;
+        }
+        if (!f.isGate && !isGate && isEquivalentRerun(f.record, record)) {
+          superseded.push({failed: f, supersededBy: {index, command: origin?.command ?? record.command ?? null}});
+        } else {
+          stillUnresolved.push(f);
+        }
+      }
+      unresolved = stillUnresolved;
+    }
+  }
+
+  // At verifier stage, a passing gate that actually ran all linked verify
+  // targets may clear an unresolved sandbox cache EROFS block (never a
+  // substantive failure).
+  const passingGates = normalized.slice(0, gateCount).filter((g) => classifyLinkedResult(g) === null);
+  if (passingGates.length > 0 && unresolved.length > 0) {
+    const remaining = [];
+    for (const f of unresolved) {
+      if (!f.isGate && f.isCacheErofs && passingGates.some((g) => doesGateCoverBlockedTool(g, f.record))) {
+        superseded.push({failed: f, clearedByGate: true});
+      } else {
+        remaining.push(f);
+      }
+    }
+    unresolved = remaining;
+  }
+
+  if (unresolved.length === 0) {
+    return {
+      outcome: "pass",
+      refuse: false,
+      reason: null,
+      index: null,
+      command: null,
+      status: null,
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      erofsPath: null,
+      output: null,
+      fingerprint: null,
+      superseded,
+      history,
+      unresolved: [],
+    };
+  }
+
+  const substantive = unresolved.filter((f) => !f.isCacheErofs);
+  if (substantive.length > 0) {
+    const chosen = substantive[0];
+    return {
+      outcome: "fail",
+      refuse: true,
+      reason: chosen.failure.reason,
+      index: chosen.index,
+      command: chosen.command,
+      status: chosen.failure.status,
+      exitCode: chosen.failure.exitCode,
+      signal: chosen.failure.signal,
+      timedOut: chosen.failure.timedOut,
+      erofsPath: null,
+      output: chosen.record.output || null,
+      fingerprint: normalizeRefusalFingerprint({
+        outcome: "fail",
+        reason: chosen.failure.reason,
+        command: chosen.command,
+        exitCode: chosen.failure.exitCode,
+        status: chosen.failure.status,
+        signal: chosen.failure.signal,
+        output: chosen.record.output,
+      }),
+      superseded,
+      history,
+      unresolved,
+    };
+  }
+
+  const chosen = unresolved[0];
   return {
-    ...refusal,
-    command: origin?.command ?? refusal.command,
+    outcome: "blocked",
+    refuse: true,
+    reason: "sandbox_erofs",
+    index: chosen.index,
+    command: chosen.command,
+    status: chosen.failure.status,
+    exitCode: chosen.failure.exitCode,
+    signal: chosen.failure.signal,
+    timedOut: chosen.failure.timedOut,
+    erofsPath: chosen.erofsPath,
+    output: chosen.record.output || null,
+    fingerprint: normalizeRefusalFingerprint({
+      outcome: "blocked",
+      reason: "sandbox_erofs",
+      command: chosen.command,
+      exitCode: chosen.failure.exitCode,
+      status: chosen.failure.status,
+      signal: chosen.failure.signal,
+      erofsPath: chosen.erofsPath,
+      output: chosen.record.output,
+    }),
+    superseded,
+    history,
+    unresolved,
   };
+}
+
+// Single refusal entry point for both evidence channels: returns null on
+// "pass", or the structured refusal ({outcome: "fail"|"blocked", refuse:
+// true, ...}) on "fail" or "blocked".
+export function shouldRefusePassForEvidence(gateResultsOrBag, toolResults = []) {
+  const resolved = resolveReviewerEvidence(gateResultsOrBag, toolResults);
+  if (resolved.outcome === "pass") return null;
+  return resolved;
+}
+
+// Reviewer-blocked-by-sandbox-EROFS retry tracker: retry once, escalate on 2nd.
+export function recordEvidenceBlockedRetry(state, scope) {
+  if (!state || typeof state !== "object" || !scope) return {retry: false, count: 1};
+  state.evidenceBlockedRetries = state.evidenceBlockedRetries && typeof state.evidenceBlockedRetries === "object"
+    ? state.evidenceBlockedRetries
+    : {};
+  const next = (Number(state.evidenceBlockedRetries[scope]) || 0) + 1;
+  state.evidenceBlockedRetries[scope] = next;
+  return {retry: next <= 1, count: next};
+}
+
+export function clearEvidenceBlockedRetry(state, scopeOrPrefix) {
+  if (!state?.evidenceBlockedRetries || typeof state.evidenceBlockedRetries !== "object" || !scopeOrPrefix) return;
+  if (scopeOrPrefix.endsWith(":")) {
+    for (const k of Object.keys(state.evidenceBlockedRetries)) {
+      if (k.startsWith(scopeOrPrefix)) delete state.evidenceBlockedRetries[k];
+    }
+  } else {
+    delete state.evidenceBlockedRetries[scopeOrPrefix];
+  }
+}
+
+// PASS refusal loop breaker: stop and escalate if the same normalized refusal
+// fingerprint recurs after a 0-file implementer run (treeChanged === false), OR
+// 3 times in total regardless of changes.
+export function noteImplementerTreeChangeForRefusalLoop(state, scopePrefix, {treeChanged} = {}) {
+  if (!state?.passRefusalLoop || typeof state.passRefusalLoop !== "object" || typeof treeChanged !== "boolean") return;
+  for (const [k, bucket] of Object.entries(state.passRefusalLoop)) {
+    if (scopePrefix && !k.startsWith(scopePrefix)) continue;
+    if (bucket && typeof bucket === "object") {
+      bucket.implTreeChangedSinceRefusal = treeChanged;
+    }
+  }
+}
+
+export function recordPassRefusalAndCheckLoopBreaker(state, {scope, role, refusal, treeChanged = null} = {}) {
+  const fingerprint = refusal?.fingerprint || normalizeRefusalFingerprint({
+    role,
+    outcome: refusal?.outcome || "fail",
+    reason: refusal?.reason || "failed",
+    command: refusal?.command,
+    exitCode: refusal?.exitCode,
+    status: refusal?.status,
+    signal: refusal?.signal,
+    erofsPath: refusal?.erofsPath,
+    output: refusal?.output,
+  });
+  if (!state || typeof state !== "object" || !scope) {
+    return {stop: false, reason: null, count: 1, fingerprint};
+  }
+  state.passRefusalLoop = state.passRefusalLoop && typeof state.passRefusalLoop === "object"
+    ? state.passRefusalLoop
+    : {};
+  const bucket = state.passRefusalLoop[scope] && typeof state.passRefusalLoop[scope] === "object"
+    ? state.passRefusalLoop[scope]
+    : {entries: {}, implTreeChangedSinceRefusal: null};
+  bucket.entries = bucket.entries && typeof bucket.entries === "object" ? bucket.entries : {};
+  state.passRefusalLoop[scope] = bucket;
+
+  const prev = bucket.entries[fingerprint];
+  const prevCount = Number(prev?.count) || 0;
+  const nextCount = prevCount + 1;
+  const effectiveTreeChanged = typeof bucket.implTreeChangedSinceRefusal === "boolean"
+    ? bucket.implTreeChangedSinceRefusal
+    : (typeof treeChanged === "boolean" ? treeChanged : null);
+
+  bucket.entries[fingerprint] = {
+    count: nextCount,
+    lastAt: new Date().toISOString(),
+  };
+  bucket.implTreeChangedSinceRefusal = null;
+
+  if (prevCount >= 1 && effectiveTreeChanged === false) {
+    return {stop: true, reason: "no_change_recurrence", count: nextCount, fingerprint};
+  }
+  if (nextCount >= 3) {
+    return {stop: true, reason: "max_recurrences", count: nextCount, fingerprint};
+  }
+  return {stop: false, reason: null, count: nextCount, fingerprint};
+}
+
+export function clearPassRefusalLoop(state, scopeOrPrefix) {
+  if (!state?.passRefusalLoop || typeof state.passRefusalLoop !== "object" || !scopeOrPrefix) return;
+  if (scopeOrPrefix.endsWith(":")) {
+    for (const k of Object.keys(state.passRefusalLoop)) {
+      if (k.startsWith(scopeOrPrefix)) delete state.passRefusalLoop[k];
+    }
+  } else {
+    delete state.passRefusalLoop[scopeOrPrefix];
+  }
 }
 
 export function budgetName(domain) {
@@ -857,8 +1825,8 @@ export function budgetName(domain) {
   }[domain] || null;
 }
 
-export function recordFailureBudget(state, policy, observedFailure, scope) {
-  const name = budgetName(observedFailure?.domain);
+export function recordFailureBudget(state, policy, observedFailure, scope, budgetOverride = null) {
+  const name = budgetOverride || budgetName(observedFailure?.domain);
   if (!name) return {allowed: false, budget: null, used: 0, limit: 0, scope};
   const limit = positiveInteger(policy?.failure_budgets?.[name], defaultBudget(name));
   // RATE_LIMITED escalates immediately without consuming the budget: the
@@ -867,7 +1835,7 @@ export function recordFailureBudget(state, policy, observedFailure, scope) {
   // in again is an operator action, not a retry — so it must not burn the
   // adapter budget either. INVOCATION_MISMATCH (invalid model/effort pair or
   // unknown agent) is non-retryable and must not consume the retry budget.
-  if (observedFailure?.class === "RATE_LIMITED" || observedFailure?.class === "NETWORK_UNAVAILABLE" || observedFailure?.class === "AUTH_REQUIRED" || observedFailure?.class === "INVOCATION_MISMATCH") return {allowed: false, budget: name, used: 0, limit, scope};
+  if (observedFailure?.class === "RATE_LIMITED" || observedFailure?.class === "NETWORK_UNAVAILABLE" || observedFailure?.class === "AUTH_REQUIRED" || observedFailure?.class === "ACCOUNT_ACCESS_REFUSED" || observedFailure?.class === "INVOCATION_MISMATCH") return {allowed: false, budget: name, used: 0, limit, scope};
   const key = `${name}:${scope}`;
   state.failureBudgets = state.failureBudgets || {};
   state.failureBudgets[key] = (state.failureBudgets[key] || 0) + 1;

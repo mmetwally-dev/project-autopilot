@@ -227,7 +227,7 @@ if (process.argv[2] === "final" && fs.existsSync(${JSON.stringify(failFlag)})) {
   // and MISSION_SCOPED_STATE_KEYS includes finalGate.
   const autopilotSrc = fs.readFileSync(path.join(here, "autopilot.mjs"), "utf8");
   const callMatches = autopilotSrc.match(/await runFinalGateBeforeReview\(/g) || [];
-  assert.equal(callMatches.length, 3, "expected 3 runFinalGateBeforeReview call sites (standalone early, standalone post-loop, speckit post-loop)");
+  assert.equal(callMatches.length, 7, "expected 7 runFinalGateBeforeReview call sites (standalone/speckit pre-review + post-final-review + fast-gate recursion)");
   assert.ok(autopilotSrc.includes('"finalGate"'), "MISSION_SCOPED_STATE_KEYS must include finalGate");
 
   console.log("PASS test-final-gate-commands");

@@ -16,6 +16,7 @@ import {
   baselineCommandTimeoutMs,
   DEFAULT_AUTO_BASELINE_TIMEOUT_MS,
   AUTO_DETECTED_SKIP_HINT,
+  autoSkipHint,
   NODE_MODULES_ONLY_TS_NOTE,
 } from "./baseline-check.mjs";
 import { DEFAULTS, toRuntimeConfig, toNewLayoutConfig } from "./config-layout.mjs";
@@ -201,10 +202,11 @@ await test("failing auto-detected row, stop message, and WATCH-REPORT show the b
   ];
   const classified = classifyBaselineRun({ entries, results });
   assert.equal(classified.ok, false);
-  assert.ok(classified.results[0].note.includes(AUTO_DETECTED_SKIP_HINT), `expected skip hint in note, got: ${classified.results[0].note}`);
+  // Backlog #5: a real type error must NOT invite skipping the check.
+  assert.ok(!classified.results[0].note.includes("baseline_skip"), `no skip hint on a real error, got: ${classified.results[0].note}`);
 
   const stopMsg = formatBaselineStopMessage(classified, { acceptAvailable: false });
-  assert.ok(stopMsg.includes(AUTO_DETECTED_SKIP_HINT), `expected skip hint in stop message, got:\n${stopMsg}`);
+  assert.ok(!stopMsg.includes("baseline_skip"), `no skip hint on a real error, got:\n${stopMsg}`);
   assert.ok(stopMsg.includes("tests/e2e/expiry-popup-multitab.spec.ts:12 TS2339"));
 
   // WATCH-REPORT renders failing auto row with the hint
@@ -227,7 +229,7 @@ await test("failing auto-detected row, stop message, and WATCH-REPORT show the b
     ],
   });
   const report = renderReport(model);
-  assert.ok(report.includes(AUTO_DETECTED_SKIP_HINT));
+  assert.ok(!report.includes("baseline_skip"));
   assert.ok(report.includes("auto"));
 });
 
@@ -384,11 +386,12 @@ await test("exit 134 with heap OOM and exit 137 classify as infrastructure with 
   assert.equal(clsOom.results[0].infra, true);
   assert.equal(clsOom.results[0].infraReason, "command crashed (exit 134, out of memory)");
   assert.ok(clsOom.results[0].note.includes("command crashed (exit 134, out of memory)"));
-  assert.ok(clsOom.results[0].note.includes(AUTO_DETECTED_SKIP_HINT));
+  assert.ok(clsOom.results[0].note.includes(autoSkipHint(oomEntry.command)));
+  assert.ok(clsOom.results[0].note.includes('add "tsconfig.json" to `tests.baseline_skip`'), clsOom.results[0].note);
 
   const stopOom = formatBaselineStopMessage(clsOom, { acceptAvailable: true });
   assert.ok(stopOom.includes("[infrastructure] command crashed (exit 134, out of memory)"));
-  assert.ok(stopOom.includes(AUTO_DETECTED_SKIP_HINT));
+  assert.ok(stopOom.includes(autoSkipHint(oomEntry.command)));
   assert.ok(!stopOom.includes("--accept-baseline"), "infra crash must never be acceptable");
 
   const killEntry = { index: 0, kind: "gate", command: "npm test" };
@@ -415,10 +418,10 @@ await test("tsc errors only under node_modules get skipLibCheck note; mixed node
   assert.equal(clsLib.hasInfraFailure, false, "node_modules-only TS errors remain a real failure, not infra");
   assert.equal(clsLib.results[0].nodeModulesOnly, true);
   assert.ok(clsLib.results[0].note.includes(NODE_MODULES_ONLY_TS_NOTE));
-  assert.ok(clsLib.results[0].note.includes(AUTO_DETECTED_SKIP_HINT));
+  assert.ok(!clsLib.results[0].note.includes("baseline_skip"));
   const stopLib = formatBaselineStopMessage(clsLib, { acceptAvailable: false });
   assert.ok(stopLib.includes(NODE_MODULES_ONLY_TS_NOTE));
-  assert.ok(stopLib.includes(AUTO_DETECTED_SKIP_HINT));
+  assert.ok(!stopLib.includes("baseline_skip"));
 
   const mixedLog = [
     "node_modules/@electric-sql/pglite/dist/pglite-1.d.ts(10,5): error TS2503: Cannot find namespace 'Emscripten'.",
@@ -432,7 +435,7 @@ await test("tsc errors only under node_modules get skipLibCheck note; mixed node
   assert.equal(clsMixed.results[0].nodeModulesOnly, false);
   assert.ok(!clsMixed.results[0].note.includes(NODE_MODULES_ONLY_TS_NOTE), `mixed errors must not use skipLibCheck note: ${clsMixed.results[0].note}`);
   assert.ok(clsMixed.results[0].note.includes("2 errors"));
-  assert.ok(clsMixed.results[0].note.includes(AUTO_DETECTED_SKIP_HINT));
+  assert.ok(!clsMixed.results[0].note.includes("baseline_skip"));
 });
 
 // 10. Follow-up 1: auto row timeout defaults to 15 min (or gate timeout) and classifies as infrastructure
@@ -459,7 +462,7 @@ await test("auto row timeout defaults to 15 min, respects gate timeout, and clas
   assert.equal(cls.results[0].infra, true);
   assert.equal(cls.results[0].infraReason, "timed out after 15 min");
   assert.ok(cls.results[0].note.includes("timed out after 15 min"));
-  assert.ok(cls.results[0].note.includes(AUTO_DETECTED_SKIP_HINT));
+  assert.ok(cls.results[0].note.includes(autoSkipHint(autoEntry.command)));
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed`);

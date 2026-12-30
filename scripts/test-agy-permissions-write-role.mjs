@@ -41,10 +41,27 @@ check("(b) implementer allow contains scratch write_file rule", iAllow.includes(
 check("(b) planner and implementer write roles get identical command rules", JSON.stringify(agyAllowRulesForRole("planner", config)) === JSON.stringify(agyAllowRulesForRole("implementer", config)));
 check("(b) write role gets exactly ['command(*)']", JSON.stringify(agyAllowRulesForRole("planner", config)) === JSON.stringify(["command(*)"]));
 
-// (c) read-only run and other adapters unchanged
-check("(c) read_only agy run gets no extra args", agyRelayExtraArgs({adapter: "antigravity", readOnly: true, roleName: "plan_reviewer", config, runDir: path.join(tmp, "run-r"), repo: tmp}).length === 0);
-check("(c) read_only run writes no settings dir", !fs.existsSync(path.join(tmp, "run-r")));
+// (c) all 3 read-only AGY roles (plan_reviewer, code_reviewer, verifier) get per-run command(*) + scratch write grants.
+for (const roRole of ["plan_reviewer", "code_reviewer", "verifier"]) {
+  const roRunDir = path.join(tmp, `run-${roRole}`);
+  const roArgs = agyRelayExtraArgs({adapter: "antigravity", readOnly: true, roleName: roRole, config, runDir: roRunDir, repo: tmp, visibleRepo: "/workspace/repository", scratchDir: path.join(tmp, `scratch-${roRole}`), visibleScratch: "/workspace/scratch", inEnvelope: true, homeDir: isolatedHome});
+  const roSettings = path.join(roRunDir, "agy", AGY_SETTINGS_RELATIVE_PATH);
+  check(`(c) ${roRole} settings path is remapped inside read-only repository`, JSON.stringify(roArgs) === JSON.stringify(["--settings", path.join("/workspace/repository", path.relative(tmp, roSettings))]), roArgs);
+  const roAllow = allowOf(roSettings);
+  check(`(c) ${roRole} allow contains command(*) and write_file(/workspace/scratch/)`, roAllow.includes("command(*)") && roAllow.includes("write_file(/workspace/scratch/)"), roAllow);
+}
+check("(c) read-only grants do not change global AGY settings", !fs.existsSync(path.join(isolatedHome, AGY_SETTINGS_RELATIVE_PATH)));
+// Out-of-repo runDir falls back to scratchDir -> visibleScratch (e.g. adhoc / worktree).
+const outOfRepoRunDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-out-of-repo-"));
+const outScratchDir = path.join(tmp, "scratch-out");
+const outArgs = agyRelayExtraArgs({adapter: "antigravity", readOnly: true, roleName: "code_reviewer", config, runDir: outOfRepoRunDir, repo: tmp, visibleRepo: "/workspace/repository", scratchDir: outScratchDir, visibleScratch: "/workspace/scratch", inEnvelope: true, homeDir: isolatedHome});
+const outSettings = path.join(outScratchDir, ".autopilot-agy-settings", AGY_SETTINGS_RELATIVE_PATH);
+check("(c) out-of-repo runDir falls back to visibleScratch settings path", JSON.stringify(outArgs) === JSON.stringify(["--settings", path.join("/workspace/scratch", path.relative(outScratchDir, outSettings))]) && fs.existsSync(outSettings), outArgs);
+fs.rmSync(outOfRepoRunDir, {recursive: true, force: true});
+const verifierCompatArgs = agyRelayExtraArgs({adapter: "antigravity", readOnly: true, roleName: "verifier", config, runDir: path.join(tmp, "run-v-compat"), repo: tmp, visibleRepo: "/disposable/repository", inEnvelope: false, homeDir: isolatedHome});
+check("(c) verifier outside bubblewrap uses host settings path", verifierCompatArgs[1]?.startsWith(path.join(tmp, "run-v-compat")));
 check("(c) non-agy write run gets no extra args", agyRelayExtraArgs({adapter: "codex", readOnly: false, roleName: "planner", config, runDir: path.join(tmp, "run-c"), repo: tmp}).length === 0);
+check("(c) non-agy read-only run gets no extra args", agyRelayExtraArgs({adapter: "codex", readOnly: true, roleName: "verifier", config, runDir: path.join(tmp, "run-c-ro"), repo: tmp}).length === 0);
 
 // (d) PERMISSION_DENIED write-role result: stop (no reviewer), fallback first
 const denied = {

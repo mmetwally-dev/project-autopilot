@@ -49,7 +49,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function spinToCap() {
   emit({type: "step_start", part: {type: "step-start"}});
-  for (let i = 0; i < 45; i++) {
+  for (let i = 0; i < 80; i++) {
     step();
     await sleep(80);
   }
@@ -104,6 +104,9 @@ if (prompt.includes("Planning phase: tasks")) {
   if (isRevision && !isContinuation) {
     if (sc === "case1_speckit_revision_capped_with_edit") {
       fs.writeFileSync("specs/001-feat/tasks.md", "## Phase 1: Test\n\n- [ ] Task 1 edited — accept: ok ; verify: none\n");
+      // Separate the project edit from the wrapper's hand-off note write beyond
+      // coarse kernel mtime ticks so noteMtimeMs > lastProjectEditMtimeMs holds.
+      await sleep(30);
       await spinToCap();
       process.exit(0);
     }
@@ -149,6 +152,7 @@ if (prompt.includes("Create or continue an implementation plan")) {
         fs.mkdirSync(path.dirname(tasksPath), {recursive: true});
         fs.writeFileSync(tasksPath, "## Phase 1: Test\n\n- [ ] **1.1** Task 1 edited — accept: ok ; verify: none\n");
       }
+      await sleep(30);
       await spinToCap();
       process.exit(0);
     } else if (isContinuation) {
@@ -183,6 +187,7 @@ if (prompt.includes("Create or continue an implementation plan")) {
         fs.mkdirSync(path.dirname(tasksPath), {recursive: true});
         fs.writeFileSync(tasksPath, "## Phase 1: Test\n\n- [ ] **1.1** Task 1 — accept: ok ; verify: none\n");
       }
+      await sleep(30);
       await spinToCap();
       process.exit(0);
     } else {

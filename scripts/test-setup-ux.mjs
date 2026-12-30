@@ -9,27 +9,26 @@ const setup = path.join(root, 'scripts', 'setup.mjs');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'autopilot-setup-ux-'));
 
 // ap config before first setup must not enter the reconfiguration wizard.
-// Trusted-release policy: the mutable source tree fails closed before any UX
-// can render, so the runtime expectation is the clean integrity block.
+// It explains how to create the missing configuration and exits cleanly.
 const pre = spawnSync(process.execPath, [setup, '--edit', '--repo', tmp], {
   cwd: tmp,
   encoding: 'utf8',
   input: ''
 });
-assert.notEqual(pre.status, 0, 'mutable-tree execution must exit non-zero');
+assert.equal(pre.status, 0, 'missing config exits cleanly');
 {
   const combined = `${pre.stdout}\n${pre.stderr}`;
-  assert.match(combined, /BLOCKED_INTEGRITY \[UNTRUSTED_RELEASE_LOCATION\]/);
+  assert.match(combined, /No Autopilot configuration found/);
   assert.doesNotMatch(combined, /ReferenceError|SyntaxError|EINVAL/);
 }
 
 const source = fs.readFileSync(setup, 'utf8');
 assert.match(source, /if \(wizardMode\) \{\n      console\.log\("CLI availability:"\)/);
 assert.match(source, /console\.log\("\\nFramework availability:"\)/);
-assert.match(source, /console\.log\("\\nBrowser testing:"\)/);
+assert.match(source, /console\.log\("\\nBrowser checks \(Playwright\):"\)/);
 assert.match(source, /printCurrentSummary\(current\);/);
 const summaryIndex = source.indexOf("printCurrentSummary(current);");
-const browserIndex = source.indexOf('console.log("\nBrowser testing:");');
+const browserIndex = source.indexOf('console.log("\\nBrowser checks (Playwright):");');
 const continueIndex = source.indexOf("Press Enter to continue to role configuration...");
 assert.ok(summaryIndex > browserIndex, "current configuration should be after browser testing");
 assert.ok(summaryIndex < continueIndex, "current configuration should be before the continue prompt");

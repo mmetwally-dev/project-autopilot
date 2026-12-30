@@ -34,16 +34,16 @@ function captureLog(fn) {
 
 try {
   // 1. New defaults in fresh config
-  check("code constant: FINAL_REVIEW_FIX_ROUNDS_DEFAULT is 3", FINAL_REVIEW_FIX_ROUNDS_DEFAULT === 3, FINAL_REVIEW_FIX_ROUNDS_DEFAULT);
+  check("code constant: FINAL_REVIEW_FIX_ROUNDS_DEFAULT is 5", FINAL_REVIEW_FIX_ROUNDS_DEFAULT === 5, FINAL_REVIEW_FIX_ROUNDS_DEFAULT);
   check("DEFAULTS.retries.implementation is 5", DEFAULTS.retries.implementation === 5, DEFAULTS.retries.implementation);
   check("DEFAULTS.retries.verification is 5", DEFAULTS.retries.verification === 5, DEFAULTS.retries.verification);
-  check("DEFAULTS.retries.final_review_fix_rounds is 3", DEFAULTS.retries.final_review_fix_rounds === 3, DEFAULTS.retries.final_review_fix_rounds);
+  check("DEFAULTS.retries.final_review_fix_rounds is 5", DEFAULTS.retries.final_review_fix_rounds === 5, DEFAULTS.retries.final_review_fix_rounds);
   check("DEFAULTS.retries.escalate_after_not_fixed is 3", DEFAULTS.retries.escalate_after_not_fixed === 3, DEFAULTS.retries.escalate_after_not_fixed);
 
   const fresh = fillLayout({});
   check("fresh layout gains implementation 5", fresh.retries.implementation === 5, fresh.retries);
   check("fresh layout gains verification 5", fresh.retries.verification === 5, fresh.retries);
-  check("fresh layout gains final_review_fix_rounds 3", fresh.retries.final_review_fix_rounds === 3, fresh.retries);
+  check("fresh layout gains final_review_fix_rounds 5", fresh.retries.final_review_fix_rounds === 5, fresh.retries);
   check("fresh layout gains escalate_after_not_fixed 3", fresh.retries.escalate_after_not_fixed === 3, fresh.retries);
 
   // 2. migrateV4Caps moves old shipped defaults
@@ -60,7 +60,7 @@ try {
   check("migrateV4Caps marks changed for old defaults", migrated.changed === true, migrated);
   check("migrateV4Caps moved implementation to 5", migrated.layout.retries.implementation === 5, migrated.layout.retries);
   check("migrateV4Caps moved verification to 5", migrated.layout.retries.verification === 5, migrated.layout.retries);
-  check("migrateV4Caps moved final_review_fix_rounds to 3", migrated.layout.retries.final_review_fix_rounds === 3, migrated.layout.retries);
+  check("migrateV4Caps moved final_review_fix_rounds to 5", migrated.layout.retries.final_review_fix_rounds === 5, migrated.layout.retries);
   check("migrateV4Caps moved escalate_after_not_fixed to 3", migrated.layout.retries.escalate_after_not_fixed === 3, migrated.layout.retries);
   check("migrateV4Caps records 4 changes", migrated.changes.length === 4, migrated.changes);
 
@@ -91,13 +91,13 @@ try {
   check("fillConfigFile reports written", result.written === true, result);
   check("log prints ~ retries.implementation 4 -> 5", lines.includes("~ retries.implementation 4 -> 5"), lines);
   check("log prints ~ retries.verification 4 -> 5", lines.includes("~ retries.verification 4 -> 5"), lines);
-  check("log prints ~ retries.final_review_fix_rounds 2 -> 3", lines.includes("~ retries.final_review_fix_rounds 2 -> 3"), lines);
+  check("log prints ~ retries.final_review_fix_rounds 2 -> 5", lines.includes("~ retries.final_review_fix_rounds 2 -> 5"), lines);
   check("log prints ~ retries.escalate_after_not_fixed 2 -> 3", lines.includes("~ retries.escalate_after_not_fixed 2 -> 3"), lines);
 
   const onDisk = JSON.parse(fs.readFileSync(configFile, "utf8"));
   check("onDisk implementation is 5", onDisk.retries.implementation === 5, onDisk.retries);
   check("onDisk verification is 5", onDisk.retries.verification === 5, onDisk.retries);
-  check("onDisk final_review_fix_rounds is 3", onDisk.retries.final_review_fix_rounds === 3, onDisk.retries);
+  check("onDisk final_review_fix_rounds is 5", onDisk.retries.final_review_fix_rounds === 5, onDisk.retries);
   check("onDisk escalate_after_not_fixed is 3", onDisk.retries.escalate_after_not_fixed === 3, onDisk.retries);
 
   // 5. fillConfigFile on custom value does not change it

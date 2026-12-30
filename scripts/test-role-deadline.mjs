@@ -193,10 +193,10 @@ function skips(name, why) {
   }
   const appVerifierCalls = [...src.matchAll(/await relayVerifierWithApp\(/g)]
     .map((m) => src.slice(m.index, m.index + 2600));
-  check("pin: only verifier relay calls pass timeoutMs (both app-wrapper sites; GSD/planner/plan_reviewer unchanged)",
+  check("pin: only verifier relay calls pass timeoutMs (all app-wrapper sites; GSD/planner/plan_reviewer unchanged)",
     asyncWith.size === 0
-    && appVerifierCalls.length === 2
-    && appVerifierCalls.every((body) => /timeoutMs:verifyBudget\.timeoutMs/.test(body)),
+    && appVerifierCalls.length === 4
+    && appVerifierCalls.every((body) => /timeoutMs:\s*verifyBudget\.timeoutMs/.test(body)),
     {asyncWith: [...asyncWith], appVerifierCalls: appVerifierCalls.length});
   check("pin: reviewers never go through relay() directly (review()/relayAsync() carry the deadline)",
     !/relay\(\s*"code_reviewer"/.test(src) && !/relay\(\s*"verifier"/.test(src));

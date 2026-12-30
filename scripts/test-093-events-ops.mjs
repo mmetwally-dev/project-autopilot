@@ -213,16 +213,18 @@ async function runTest() {
   const repo4 = makeFixtureRepo("ops-resume");
   const binDir4 = makeFixtureBin("ops-resume");
   try {
-    writeConfig(repo4, { planningFramework: "standalone", gatesCommands: ["true"] });
+    // A completed mission has no open work (`ap resume` refuses it), so leave the
+    // mission escalated with a failing gate: escalated is an open phase to resume.
+    writeConfig(repo4, { planningFramework: "standalone", gatesCommands: ["false"], baselineCheck: false, failureBudgets: { implementationFailureBudget: 1 } });
     setScenario(repo4, "standalone_basic");
-    
+
     // Run a mission first
-    const run4 = runAutopilot(repo4, binDir4, { request: "implement the fixture task", timeoutMs: 60000 });
-    assert(run4.status === 0);
+    const run4 = runAutopilot(repo4, binDir4, { request: "implement the fixture task", timeoutMs: 120000 });
+    console.log(`  initial run exit: ${run4.status}`);
 
     // Resume (which just continues the mission)
     const resumeResult = runApCommand(repo4, binDir4, ["resume"]);
-    console.log(`  ap resume exit: ${resumeResult.status}, stdout: ${resumeResult.stdout?.slice(0,300)}`);
+    console.log(`  ap resume exit: ${resumeResult.status}, stdout: ${resumeResult.stdout?.slice(0,300)} stderr: ${resumeResult.stderr?.slice(0,600)}`);
     // Resume will run the mission again - it might complete or escalate
     // The key is that the resume event is written at the start
 

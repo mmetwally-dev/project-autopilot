@@ -107,17 +107,17 @@ const basePolicy = { continuation_allowance: allowance };
   const escalatedNote = implementationNote(escalatedRun, model);
 
   check("escalation: normal run NOTE is unchanged",
-    normalNote === "session 1 of 6", normalNote);
+    normalNote === "", normalNote);
   check("escalation: normal run does not contain escalated:",
     !normalNote.includes("escalated:"), normalNote);
 
   check("escalation: escalated run keeps existing NOTE text (session 1 of 6)",
-    escalatedNote.includes("session 1 of 6"), escalatedNote);
+    !escalatedNote.includes("session 1 of"), escalatedNote);
   check("escalation: escalated run appends escalation reason",
     escalatedNote.includes("escalated: deepseek-v4.1-flash-free → sonnet (verification budget 2/4, last 2 fix rounds)"),
     escalatedNote);
   check("escalation: rendered table row carries escalation reason in NOTE column",
-    renderImplementationStage(model).includes("session 1 of 6 · escalated: deepseek-v4.1-flash-free → sonnet (verification budget 2/4, last 2 fix rounds)"));
+    renderImplementationStage(model).includes("escalated: deepseek-v4.1-flash-free → sonnet (verification budget 2/4, last 2 fix rounds)"));
 }
 
 // ── 2. Other escalation sources (no-progress, operator, reviewer) ──────────
@@ -210,7 +210,7 @@ const basePolicy = { continuation_allowance: allowance };
 
   check("fallback: failed run has no escalation reason", !run1Note.includes("escalated:"), run1Note);
   check("fallback: fallback run has no escalation reason", !run2Note.includes("escalated:"), run2Note);
-  check("fallback: fallback run keeps normal session NOTE", run2Note === "session 1 of 6", run2Note);
+  check("fallback: fallback run keeps normal session NOTE", run2Note === "", run2Note);
 }
 
 // ── 4. Role or phase mismatch does not apply escalation ─────────────────────
@@ -444,6 +444,16 @@ const basePolicy = { continuation_allowance: allowance };
   check("unavailable: run on normal model carries escalation model unavailable note",
     note.includes("escalation model unavailable → back to model-y"),
     note);
+}
+
+// Backlog 24: session text only for session > 1 or a capped run; other notes intact.
+{
+  const mk = (extra) => ({ id: "x", role: "implementer", status: "completed", ...extra });
+  check("b24: first-session completed row has no session text", !implementationNote(mk({ sessionLabel: "session 1 of 6" }), null).includes("session"));
+  check("b24: session 2 row shows it", implementationNote(mk({ sessionLabel: "session 2 of 6" }), null) === "session 2 of 6");
+  check("b24: capped session 1 shows it", implementationNote(mk({ status: "capped", sessionLabel: "session 1 of 6" }), null).includes("session 1 of 6"));
+  check("b24: other note text unchanged, no stray separator", implementationNote(mk({ role: "verifier", sessionLabel: "session 1 of 6" }), null) === "phase verify");
+  check("b24: other note + session 2 joined cleanly", implementationNote(mk({ role: "verifier", sessionLabel: "session 2 of 6" }), null) === "phase verify · session 2 of 6");
 }
 
 if (failed > 0) {

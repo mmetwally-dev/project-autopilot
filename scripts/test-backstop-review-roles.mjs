@@ -75,8 +75,8 @@ check("wiring: handleRoleBackstopFiring imported from per-task-budget.mjs",
 // ── Wiring: all 7 non-implementer capped sites ──
 const sites = [
   {name: "standalone planner", role: "planner", re: /if\(planner\.capped\)\{/g, occurrence: 0, afterClear: "clearBackstopFirings(s,'task:standalone:planning:planner');"},
-  {name: "standalone plan_reviewer pre-helper", role: "plan_reviewer", re: /if\(reviewResult\.capped\)\{/g, occurrence: 0, afterClear: "clearBackstopFirings(s,'task:standalone:planning:plan_reviewer');"},
-  {name: "standalone plan_reviewer post-retry", role: "plan_reviewer", re: /if\(reviewResult\.capped\)\{/g, occurrence: 1, afterClear: "clearBackstopFirings(s,'task:standalone:planning:plan_reviewer');"},
+  {name: "standalone plan_reviewer pre-helper", role: "plan_reviewer", re: /if\(isCappedPlanningOutcome\(reviewResult\)\)\{/g, occurrence: 0, afterClear: "clearBackstopFirings(s,'task:standalone:planning:plan_reviewer');"},
+  {name: "standalone plan_reviewer post-retry", role: "plan_reviewer", re: /if\(isCappedPlanningOutcome\(reviewResult\)\)\{/g, occurrence: 1, afterClear: "clearBackstopFirings(s,'task:standalone:planning:plan_reviewer');"},
   {name: "standalone code_reviewer", role: "code_reviewer", re: /if\(rv\.capped\)\{/g, occurrence: 0, afterClear: "clearBackstopFirings(s,`task:standalone:phase-${s.phaseIndex}:code_reviewer`);"},
   {name: "standalone verifier", role: "verifier", re: /if\(vv\.capped\)\{/g, occurrence: 0, afterClear: "clearBackstopFirings(s,`task:standalone:phase-${s.phaseIndex}:verifier`);"},
   {name: "speckit code_reviewer", role: "code_reviewer", re: /if\(rv\.capped\)\{/g, occurrence: 1, afterClear: "clearBackstopFirings(s,`task:speckit:phase-${s.phaseIndex}:code_reviewer`);"},
@@ -93,12 +93,12 @@ for (const site of sites) {
   const body = src.slice(start, nextStart ?? start + 6000);
   const backstopIdx = body.indexOf("capped.backstop===true||");
   check(`site ${site.name}: backstop branch present`, backstopIdx !== -1);
-  const contIdx = body.search(/consumeContinuation\(|handlePlanningContinuation\(/);
+  const contIdx = body.search(/consumeContinuation(?:Live)?\(|(?:handlePlanningContinuation|planningContinuationLive)\(/);
   check(`site ${site.name}: backstop branch precedes the continuation call`,
     backstopIdx !== -1 && contIdx !== -1 && backstopIdx < contIdx, {backstopIdx, contIdx});
   const backstopBody = body.slice(backstopIdx, body.indexOf("continue;", backstopIdx));
   check(`site ${site.name}: backstop branch body has no continuation call`,
-    !/consumeContinuation\(|handlePlanningContinuation\(/.test(backstopBody));
+    !/consumeContinuation(?:Live)?\(|(?:handlePlanningContinuation|planningContinuationLive)\(/.test(backstopBody));
   check(`site ${site.name}: backstop branch records via the shared helper`,
     backstopBody.includes("handleRoleBackstopFiring("));
   check(`site ${site.name}: escalation step + evidence code`,

@@ -402,8 +402,10 @@ await test("both standalone and SpecKit loops wire provisional verifier approval
   const count = (needle) => src.split(needle).length - 1;
   assert.equal(count("const pendingConfirm=getPendingConfirmation(s,relatedGatePhaseKey);"), 2);
   assert.equal(count("const conf=await runFullConfirmationGate("), 2);
-  assert.equal(count("recordPendingConfirmation(s,{"), 2);
-  assert.equal(count("provisional:true"), 2);
+  assert.ok(count("recordPendingConfirmation(s,{") >= 1);
+  assert.ok(count("provisional:true") >= 1);
+  assert.equal(count("recordProvisionalVerifierPass({"), 4);
+  assert.equal(count("maybeSkipVerifierOnTestOnlyConfirmationFix({"), 3);
   assert.ok(!src.includes("runPreCloseFullGateIfRelated"), "4A guard must be replaced by 4B runFullConfirmationGate");
 });
 

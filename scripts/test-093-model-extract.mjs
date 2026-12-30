@@ -110,6 +110,14 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     ["sonnet[1m]", "claude-sonnet-5-5", false],
     ["haiku", "claude-sonnet-5-5", true],
     ["claude-opus-5-5", "claude-opus-5-5", false],
+    // Backlog #12: full id + context suffix + `-`/`.` spelling is the same model.
+    ["claude-sonnet-5-5[1m]", "claude-sonnet-5.5", false],
+    ["claude-sonnet-5-5[1m]", "sonnet-5.5", false],
+    ["claude-sonnet-5-5[1m]", "claude-sonnet-5-5", false],
+    ["claude-sonnet-5-5", "claude-sonnet-5-5-20261201", false],
+    ["claude-sonnet-5-5[1m]", "claude-sonnet-5-4", true],
+    ["claude-sonnet-5-5[1m]", "claude-opus-5-5", true],
+    ["claude-sonnet-5-5", "claude-sonnet-5-50", true],
   ];
   for (const [configured, model, mismatch] of cases) {
     const got = resolveRunModel("claude", resolved(model), configured);

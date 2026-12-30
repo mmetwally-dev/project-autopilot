@@ -4,12 +4,12 @@ import {spawnAgentSync, resolveAgentBinary, resolveCodexNativeBinary} from "./ag
 import {equivalentEventPath, eventReferencesPath} from "./event-paths.mjs";
 // agy stream-json event helpers (decode/observe/accumulate) plus the per-run
 // permissions allow-rule writer. Imported for driver dispatch.
-import {decodeAgyEvents, observeAgyEvents, accumulateAgyUsage, agyRunModelPatch, writeAgyAllowRule, AGY_SETTINGS_RELATIVE_PATH, agyModelEffortConflict} from "./agy-events.mjs";
+import {decodeAgyEvents, observeAgyEvents, accumulateAgyUsage, agyRunModelPatch, agySessionIdFromEvents, writeAgyAllowRule, AGY_SETTINGS_RELATIVE_PATH, agyModelEffortConflict} from "./agy-events.mjs";
 import {resolveRunModel} from "./model-extract.mjs";
 import {updateRunModel} from "./run-observability.mjs";
 import {FREE_QUOTA_REASON, PROVIDER_BALANCE_REASON, OPENCODE_TITLE_MODEL_LINE_RE} from "./idle-hang-watchdog.mjs";
 import {detectOpenCodeGeneration, splitOpenCodeModelSuffix} from "./opencode-generation.mjs";
-import {parseReviewContract} from "./failure-contract.mjs";
+import {parseReviewContract, extractStructuredAccountRefusal} from "./failure-contract.mjs";
 import {parseTaskResultContract} from "./task-result-contract.mjs";
 
 const DRIVERS = Object.freeze({
@@ -608,10 +608,13 @@ function agyAppliedSelections(invocation) {
   };
 }
 
+// Inside Autopilot's trusted bubblewrap envelope, outer bwrap already enforces
+// `--ro-bind` repository containment. Nesting AGY's own inner `--sandbox`
+// hides mounted runtime sockets such as `/autopilot/browser-broker.sock`
+// (causing `ap-browser-check` to fail with ENOENT), so keep `--sandbox` off
+// here — matching `codexTrustedEnvelopeArgs` (`--sandbox danger-full-access`).
 function agyTrustedEnvelopeArgs(values) {
-  const args = [...values];
-  args.push("--sandbox");
-  return args;
+  return [...values].filter(arg => arg !== "--sandbox");
 }
 
 // Claude Code 2.1.x contract-v2 driver. Transport is the native Linux
@@ -829,7 +832,52 @@ function claudeProviderProfile({binary}) {
 // for accounting. It does not introduce new containment, safety, or
 // isolation authority.
 function observeClaudeEvents(events, probe = {}) {
-  return [...detectClaudeRateLimited(events), ...detectClaudeAuthRequired(events), ...observeCodexEvents(events, probe)];
+  return [...detectClaudeRateLimited(events), ...detectClaudeAccountRefusal(events), ...detectClaudeAuthRequired(events), ...detectClaudeUnrecognizedModel(events), ...observeCodexEvents(events, probe)];
+}
+
+// Run 207 (2026-12-27): Claude CLI ended with HTTP 403
+// `oauth_not_allowed_for_organization` / `oauth_org_not_allowed` on both its
+// synthetic API-error assistant event (`is_api_error_message: true`) and its
+// terminal `result` event (`is_error: true, terminal_reason: "api_error"`).
+// Preserve all structured terminal API error fields onto the observation so
+// failure-contract classifies it as ACCOUNT_ACCESS_REFUSED instead of
+// PROCESS_EXIT_NONZERO. Never matches ordinary assistant prose.
+function detectClaudeAccountRefusal(events) {
+  const matches = [];
+  for (const event of Array.isArray(events) ? events : []) {
+    const details = extractStructuredAccountRefusal(event);
+    if (details) matches.push({event, details});
+  }
+  if (matches.length === 0) return [];
+  const resultMatch = matches.find((m) => m.event?.type === "result") || matches[0];
+  const merged = {
+    adapter: "claude",
+    reason: null,
+    is_error: false,
+    terminal_reason: null,
+    api_error_status: null,
+    api_error_code: null,
+    api_error_type: null,
+    api_error_origin: null,
+    error: null,
+    is_api_error_message: false,
+    textFallback: matches.every((m) => m.details.textFallback === true),
+    message: "",
+  };
+  for (const {details} of matches) {
+    if (!merged.reason && details.reason) merged.reason = details.reason;
+    if (details.is_error) merged.is_error = true;
+    if (!merged.terminal_reason && details.terminal_reason) merged.terminal_reason = details.terminal_reason;
+    if (merged.api_error_status == null && details.api_error_status != null) merged.api_error_status = details.api_error_status;
+    if (!merged.api_error_code && details.api_error_code) merged.api_error_code = details.api_error_code;
+    if (!merged.api_error_type && details.api_error_type) merged.api_error_type = details.api_error_type;
+    if (!merged.api_error_origin && details.api_error_origin) merged.api_error_origin = details.api_error_origin;
+    if (!merged.error && details.error) merged.error = details.error;
+    if (details.is_api_error_message) merged.is_api_error_message = true;
+    if (!merged.message && details.message) merged.message = details.message;
+  }
+  if (resultMatch.details.api_error_code) merged.reason = resultMatch.details.api_error_code;
+  return [observation("account_access_refused", resultMatch.event, merged)];
 }
 
 // Mission 002 runs 09-11 (2026-10-28, a real operator project): the claude CLI
@@ -869,6 +917,25 @@ function detectClaudeAuthRequired(events) {
       reason: status === 401 ? "api_error_status_401" : (matched ? matched[0] : "authentication failed"),
       status: Number.isFinite(status) ? status : null,
       message: text.slice(0, 200),
+    }));
+  }
+  return observations;
+}
+
+// Backlog P13: the claude CLI answers an unknown --model name with
+// `[claude-code:unrecognized_model]` on its terminal result record (0 tokens,
+// exit 0). A config error no retry can fix: emit the structured invalid_model
+// observation (INVOCATION_MISMATCH, non-retryable, no adapter budget spent).
+// Trusted only on the CLI's own result record, never on assistant prose.
+function detectClaudeUnrecognizedModel(events) {
+  const observations = [];
+  for (const event of events) {
+    if (!event || typeof event !== "object" || event.type !== "result" || (event.is_error !== true && event.terminal_reason !== "api_error")) continue;
+    const text = typeof event.result === "string" ? event.result : "";
+    if (!/\[claude-code:unrecognized_model\]/i.test(text)) continue;
+    observations.push(observation("invalid_model", event, {
+      reason: "claude_unrecognized_model",
+      message: `${text.slice(0, 160)} - fix the model name in .autopilot/config.json`,
     }));
   }
   return observations;
@@ -1230,13 +1297,16 @@ function observation(type, event, details = {}) {
 // never in finalAgentText's human-readable result text: Claude reports it
 // once, in a `{"type":"system","subtype":"init","session_id":...}` event;
 // OpenCode stamps `sessionID` on every single event; Codex reports
-// `thread_id` on its `thread.started` event. None of these fields are part
-// of the assistant's displayed message, so scanning finalAgentText's output
-// (as this codebase previously did) can never find them — every relay
-// session id was silently persisted as null, and every `resume:true` call
-// fell through to a blind "resume the last session" instead of resuming
-// THIS role's own prior session. Scan raw events directly instead.
+// `thread_id` on its `thread.started` event; AGY reports `conversation_id`
+// on `init` / `step_update` / `result` protocol events. None of these fields
+// are part of the assistant's displayed message, so scanning
+// finalAgentText's output (as this codebase previously did) can never find
+// them — every relay session id was silently persisted as null, and every
+// `resume:true` call fell through to a blind "resume the last session"
+// instead of resuming THIS role's own prior session. Scan raw events
+// directly instead.
 export function sessionIdFromEvents(events) {
+  if (!Array.isArray(events)) return null;
   let found = null;
   for (const event of events) {
     if (!event || typeof event !== "object") continue;
@@ -1244,7 +1314,7 @@ export function sessionIdFromEvents(events) {
     else if (typeof event.sessionID === "string" && event.sessionID) found = event.sessionID;
     else if (typeof event.thread_id === "string" && event.thread_id) found = event.thread_id;
   }
-  return found;
+  return found ?? agySessionIdFromEvents(events);
 }
 
 // Per-invocation token-usage price weights (TASK-19 phase 0 task 0a). A

@@ -396,7 +396,7 @@ async function main() {
     check('retries.cli_errors exists', 'cli_errors' in config.retries);
     check('retries.infrastructure exists', 'infrastructure' in config.retries);
     check('retries.no_progress_sessions exists', 'no_progress_sessions' in config.retries);
-    check('retries.extra_sessions_per_task exists', 'extra_sessions_per_task' in config.retries);
+    check('legacy retries key omitted', !('extra_sessions_per_task' in config.retries));
 
     // time_limits section uses minutes
     check('time_limits.role_timeout_minutes.default exists', config.time_limits.role_timeout_minutes?.default !== undefined);

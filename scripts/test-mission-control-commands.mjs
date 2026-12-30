@@ -488,7 +488,7 @@ try {
     const r = run(["reset", "--scope", scopeArg], repo);
     const s = readState(repo);
     check(`R7 reset --scope <${form}> exits 0 and prints counts`,
-      r.status === 0 && r.out.includes(`Reset '${CONT_KEY}': cleared allowance 6/5 and 5 dead-end entries.`), {status: r.status, out: r.out});
+      r.status === 0 && r.out.includes(`Reset '${CONT_KEY}': cleared allowance 6/4 and 5 dead-end entries.`), {status: r.status, out: r.out});
     check(`R7 <${form}> clears allowance and dead-ends`,
       !((s.continuationBudgets || {})[CONT_KEY]) && !((s.rolloverDeadEnds || {})[CONT_KEY]), {budgets: s.continuationBudgets, dead: s.rolloverDeadEnds});
     check(`R7 <${form}> stamps lastReset, drops the recorded continuation`,
@@ -562,7 +562,7 @@ try {
       const r = run(["reset", "--scope", scopeArg], repo);
       const s = readState(repo);
       check(`R7p ${role} reset --scope <${form}> exits 0 and prints counts`,
-        r.status === 0 && r.out.includes(`Reset '${key}': cleared allowance 3/5 and 1 dead-end entry.`), {status: r.status, out: r.out});
+        r.status === 0 && r.out.includes(`Reset '${key}': cleared allowance 3/4 and 1 dead-end entry.`), {status: r.status, out: r.out});
       check(`R7p ${role} <${form}> clears allowance and dead-ends`,
         !((s.continuationBudgets || {})[key]) && !((s.rolloverDeadEnds || {})[key]), {budgets: s.continuationBudgets, dead: s.rolloverDeadEnds});
       check(`R7p ${role} <${form}> stamps lastReset, drops the recorded continuation`,

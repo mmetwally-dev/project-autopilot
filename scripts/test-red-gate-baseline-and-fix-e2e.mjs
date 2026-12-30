@@ -602,9 +602,10 @@ for (const framework of ["standalone", "speckit"]) {
           `const n = (fs.existsSync(cFile) ? Number(fs.readFileSync(cFile, "utf8")) : 0) + 1;`,
           `fs.writeFileSync(cFile, String(n));`,
           `if (n >= 2) { console.log(" Test Files  1 passed (1)\\n Tests  1 passed (1)"); process.exit(0); }`,
-          `console.log(" ❯ tests/unit/linked-1.mjs (1 tests | 1 failed) 5ms");`,
-          `console.log(" FAIL  tests/unit/linked-1.mjs > suite > check 1\\nAssertionError: linked failure 1");`,
-          `console.log("Reached --max-failures, stopping early");`,
+          `console.log(" ❯ tests/unit/linked-1.mjs (21 tests | 21 failed) 5ms");`,
+          `for (let i = 1; i <= 21; i++) console.log(\` FAIL  tests/unit/linked-1.mjs > suite > check \${i}\\nAssertionError: linked failure \${i}\`);`,
+          `console.log(" Test Files  1 failed | 0 passed (1)");`,
+          `console.log(" Tests  21 failed | 0 passed (21)");`,
           `process.exit(1);`,
         ].join("\n") + "\n",
       };

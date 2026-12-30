@@ -10,6 +10,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { atomicWriteFileSync } from "./atomic-state-write.mjs";
 import { parseVitestGateLog } from "./gate-log-parser.mjs";
 import { SAFE_FILE_PATH_RE, timeoutRerunTemplate } from "./gate-timeout-rerun.mjs";
@@ -19,7 +20,7 @@ export const GATE_RESUME_VERSION = 1;
 const OPTION_VAL = String.raw`(?:"(?:[^"\\\x60$]|\\.)*"|'[^']*'|[^\s;|&><$\x60\\'"(){}\n\r]+)`;
 const SPACE_VAL = String.raw`(?:"(?:[^"\\\x60$]|\\.)*"|'[^']*'|(?!-)[^\s;|&><$\x60\\'"(){}\n\r]+)`;
 const VITEST_RUN_RE = new RegExp(
-  String.raw`^\s*((?:(?:npx|pnpm\s+exec|yarn|bunx)\s+)?(?:\.\/node_modules\/\.bin\/)?)vitest\s+run((?:\s+(?:--[\w-]+|-[A-Za-z])(?:=${OPTION_VAL}|\s+${SPACE_VAL})?)*)\s*$`
+  String.raw`^\s*((?:(?:npx|pnpm\s+exec|yarn|bunx)\s+)?(?:\.\/node_modules\/\.bin\/)?)vitest\s+run((?:\s+(?:--[\w.-]+|-[A-Za-z])(?:=${OPTION_VAL}|\s+${SPACE_VAL})?)*)\s*$`
 );
 const JEST_RUN_RE = new RegExp(
   String.raw`^\s*((?:(?:npx|pnpm\s+exec|yarn|bunx)\s+)?(?:\.\/node_modules\/\.bin\/)?)jest((?:\s+(?:--[\w-]+|-[A-Za-z])(?:=${OPTION_VAL}|\s+${SPACE_VAL})?)*)\s*$`
@@ -39,10 +40,51 @@ export function normalizeGateFilePath(file, repoRoot = null) {
   return p;
 }
 
+const VITEST_RELATED_RE = new RegExp(
+  String.raw`^\s*((?:(?:npx|pnpm\s+exec|yarn|bunx)\s+)?(?:\.\/node_modules\/\.bin\/)?)vitest\s+related((?:\s+${OPTION_VAL})+)\s*$`
+);
+// Flags that take a separate value; every other flag must be a known boolean.
+const VITEST_RELATED_VALUE_FLAGS = new Set([
+  "--exclude", "--config", "-c", "--root", "-r", "--dir", "--project", "--pool", "--environment",
+  "--mode", "--maxWorkers", "--testTimeout", "--hookTimeout", "--retry", "--shard", "--reporter",
+  "--outputFile", "--outputFile.json", "--testNamePattern", "-t",
+]);
+const VITEST_RELATED_BOOL_FLAGS = new Set([
+  "--run", "--passWithNoTests", "--no-file-parallelism", "--isolate", "--no-isolate", "--globals", "--silent",
+]);
+const RELATED_LIST_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "vitest-related-list.mjs");
+
+// Split `vitest related [flags] <source files>` into flags and related sources.
+// Returns null for anything not fully understood (fail closed to a full run).
+function parseVitestRelated(cmd) {
+  const m = cmd.match(VITEST_RELATED_RE);
+  if (!m) return null;
+  const tokens = m[2].match(new RegExp(OPTION_VAL, "g")) || [];
+  const flags = [];
+  const sources = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (!t.startsWith("-")) { sources.push(t); continue; }
+    const name = t.split("=")[0];
+    if (t.includes("=")) {
+      if (!VITEST_RELATED_VALUE_FLAGS.has(name)) return null;
+      flags.push(t);
+    } else if (VITEST_RELATED_VALUE_FLAGS.has(name)) {
+      if (i + 1 >= tokens.length) return null;
+      flags.push(t, tokens[++i]);
+    } else if (VITEST_RELATED_BOOL_FLAGS.has(name)) {
+      flags.push(t);
+    } else return null;
+  }
+  if (!sources.length) return null;
+  return { prefix: m[1] || "", flags, sources };
+}
+
 function stripVitestRunOnlyFlags(flagsStr) {
   if (!flagsStr) return "";
   return flagsStr
     .replace(/\s+--reporter(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|(?!-)\S+))/g, "")
+    .replace(/\s+--outputFile(?:\.[\w-]+)?(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|(?!-)\S+))/g, "")
     .replace(/\s+--coverage(?:\b|=(?:"[^"]*"|'[^']*'|\S+))/g, "")
     .replace(/\s+--bail(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|(?!-)\S+))?/g, "")
     .replace(/\s+--watch(?:\b|=(?:"[^"]*"|'[^']*'|\S+))/g, "")
@@ -55,6 +97,23 @@ function stripVitestRunOnlyFlags(flagsStr) {
 // runners, shell pipelines/chains, or missing `{files}` support so callers
 // fail closed to a full run.
 export function deriveTestResumeRunner(command, configuredTimeoutRerun = null) {
+  // List the related graph, then preserve the command and exclude passed files.
+  if (configuredTimeoutRerun == null && typeof command === "string") {
+    const rel = parseVitestRelated(command);
+    if (rel) {
+      const listFlags = stripVitestRunOnlyFlags(` ${rel.flags.join(" ")}`);
+      const listArgs = [listFlags, "--exclude", '"**/.autopilot/**"', ...rel.sources].filter(Boolean).join(" ");
+      return {
+        runner: "vitest",
+        related: true,
+        listCommand: `node "${RELATED_LIST_SCRIPT}" ${listArgs}`,
+        // Building the related module graph is slow on large repos.
+        listTimeoutMs: 300000,
+        template: `${command.trim()} {files}`,
+      };
+    }
+  }
+  if (typeof command === "string" && /\bvitest\s+related\b/.test(command)) return null;
   const tryBase = (cmd) => {
     if (typeof cmd !== "string" || !cmd.trim()) return null;
     const vm = cmd.match(VITEST_RUN_RE);
@@ -75,6 +134,9 @@ export function deriveTestResumeRunner(command, configuredTimeoutRerun = null) {
   };
 
   let template = timeoutRerunTemplate(command, configuredTimeoutRerun);
+  if (!template && configuredTimeoutRerun == null && typeof command === "string" && VITEST_RUN_RE.test(command)) {
+    template = `${command.trim()} {files}`;
+  }
   if (!template && configuredTimeoutRerun == null && typeof command === "string" && JEST_RUN_RE.test(command)) {
     template = `${command.trim()} {files}`;
   }
@@ -179,7 +241,7 @@ export function parseTestFileOutcomes(logText, repoRoot = null) {
 
 // Parse output from `vitest list --filesOnly` or `jest --listTests` into
 // deduplicated repo-relative test file paths.
-export function parseListedTestFiles(output, repoRoot = null) {
+export function parseListedTestFiles(output, repoRoot = null, { preserveDuplicates = false } = {}) {
   const clean = stripAnsi(output);
   const files = [];
   const seen = new Set();
@@ -192,7 +254,7 @@ export function parseListedTestFiles(output, repoRoot = null) {
     // Strip a leading vitest project label such as "[node] " or "[sequential] ".
     const withoutLabel = trimmed.replace(/^\[[^\]]+\]\s+/, "");
     const norm = normalizeGateFilePath(withoutLabel, repoRoot);
-    if (!norm || seen.has(norm)) continue;
+    if (!norm || (!preserveDuplicates && seen.has(norm))) continue;
     if (!norm.includes("/") && !/\.(?:test|spec)\.[^.\s/]+$/i.test(norm)) continue;
     seen.add(norm);
     files.push(norm);
@@ -291,8 +353,9 @@ export function collectPriorPassedForCommand(record, cmdIndex, command, repoRoot
         }
       }
     }
-    if (Array.isArray(entry.failedFiles)) {
-      for (const f of entry.failedFiles) {
+    const knownFailures = [...(Array.isArray(entry.failedFiles) ? entry.failedFiles : []), ...(Array.isArray(entry.inventory?.failures) ? entry.inventory.failures.map(f => f?.file) : [])];
+    if (knownFailures.length) {
+      for (const f of knownFailures) {
         const norm = normalizeGateFilePath(f, repoRoot);
         if (norm) failedSet.add(norm);
       }
@@ -306,6 +369,7 @@ export function collectPriorPassedForCommand(record, cmdIndex, command, repoRoot
 
   const active = record.activeCommand;
   if (active && active.index === cmdIndex && active.command === command) {
+    if (Array.isArray(active.priorFailedFiles)) mergeEntry({ failedFiles: active.priorFailedFiles });
     if (active.priorPassedDetails && typeof active.priorPassedDetails === "object") {
       mergeEntry({ passedDetails: active.priorPassedDetails });
     }
@@ -336,8 +400,12 @@ export function buildPartialTestResumePlanWithReason({
   priorPassedDetails = {},
   allTestFiles = [],
   repoRoot = null,
+  templateTransform = null,
 }) {
   const runnerInfo = deriveTestResumeRunner(command, configuredTimeoutRerun);
+  if (runnerInfo && typeof templateTransform === "function") {
+    runnerInfo.template = templateTransform(runnerInfo.template);
+  }
   if (!runnerInfo) {
     return { plan: null, reason: "unsupported test runner or missing {files} template" };
   }
@@ -346,7 +414,11 @@ export function buildPartialTestResumePlanWithReason({
   const seenAll = new Set();
   for (const f of allTestFiles) {
     const norm = normalizeGateFilePath(f, repoRoot);
-    if (!norm || seenAll.has(norm)) continue;
+    if (!norm) continue;
+    if (seenAll.has(norm)) {
+      if (runnerInfo.related) return { plan: null, reason: "duplicate related test path across projects" };
+      continue;
+    }
     if (!SAFE_FILE_PATH_RE.test(norm)) {
       return { plan: null, reason: `unsafe test file path: ${norm}` };
     }
@@ -355,6 +427,9 @@ export function buildPartialTestResumePlanWithReason({
   }
   if (!normalizedAll.length) {
     return { plan: null, reason: "no test files listed" };
+  }
+  if (runnerInfo.related && Object.keys(priorPassedDetails).some((file) => !seenAll.has(normalizeGateFilePath(file, repoRoot)))) {
+    return { plan: null, reason: "prior passed files do not match related selection" };
   }
 
   const skippedDetails = {};
@@ -379,10 +454,16 @@ export function buildPartialTestResumePlanWithReason({
     return { plan: null, reason: "all listed files already passed" };
   }
 
-  const quotedFiles = remainingFiles
+  if (runnerInfo.related && skippedFiles.some((file) => /[*?\[\]{}()!+@\\]/.test(file))) {
+    return { plan: null, reason: "related exclude contains glob characters" };
+  }
+  const quotedFiles = (runnerInfo.related ? skippedFiles : remainingFiles)
     .map((file) => `"${file.startsWith("-") ? `./${file}` : file}"`)
-    .join(" ");
+    .map((file) => runnerInfo.related ? `--exclude ${file}` : file).join(" ");
   const resumedCommand = runnerInfo.template.replaceAll("{files}", quotedFiles);
+  if (runnerInfo.related && Buffer.byteLength(resumedCommand, "utf8") > 7000) {
+    return { plan: null, reason: "related resume command too long" };
+  }
 
   return {
     plan: {

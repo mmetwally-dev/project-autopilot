@@ -785,16 +785,16 @@
       "description": "Per-role turn, token and session caps plus the mission token backstop.",
       "default": {
         "task_size_target_turns": 30,
-        "max_phase_tasks": 10,
-        "min_phase_tasks": 3,
+        "max_phase_tasks": 15,
+        "min_phase_tasks": 6,
         "planner": {
-          "max_turns": 30,
+          "max_turns": 40,
           "max_tokens": 200000,
-          "extra_sessions": 2,
+          "extra_sessions": 4,
           "wrap_up_at_tokens": 180000
         },
         "plan_reviewer": {
-          "max_turns": 30,
+          "max_turns": 40,
           "max_tokens": 250000,
           "extra_sessions": 4,
           "wrap_up_at_tokens": 225000
@@ -802,23 +802,23 @@
         "implementer": {
           "max_turns": 40,
           "max_tokens": 200000,
-          "extra_sessions": 5,
+          "extra_sessions": 4,
           "wrap_up_at_tokens": 180000
         },
         "code_reviewer": {
-          "max_turns": 22,
+          "max_turns": 40,
           "max_tokens": 250000,
-          "extra_sessions": 2,
+          "extra_sessions": 4,
           "wrap_up_at_tokens": 225000
         },
         "verifier": {
-          "max_turns": 30,
-          "max_tokens": 200000,
-          "extra_sessions": 2,
-          "wrap_up_at_tokens": 180000
+          "max_turns": 40,
+          "max_tokens": 250000,
+          "extra_sessions": 4,
+          "wrap_up_at_tokens": 225000
         },
         "mission_token_backstop": 6000000,
-        "final_review_max_turns": null
+        "final_review_max_turns": 50
       },
       "properties": {
         "task_size_target_turns": {
@@ -830,29 +830,29 @@
         "max_phase_tasks": {
           "type": "number",
           "description": "Most tasks one phase may hold; the plan review fails a larger phase and asks to split it.",
-          "default": 10,
+          "default": 15,
           "minimum": 1
         },
         "min_phase_tasks": {
           "type": "number",
           "description": "Phases with fewer tasks are merged into a neighbouring related phase when possible; guidance only, never a review failure.",
-          "default": 3,
+          "default": 6,
           "minimum": 1
         },
         "planner": {
           "type": "object",
           "description": "Caps for the planner role.",
           "default": {
-            "max_turns": 30,
+            "max_turns": 40,
             "max_tokens": 200000,
-            "extra_sessions": 2,
+            "extra_sessions": 4,
             "wrap_up_at_tokens": 180000
           },
           "properties": {
             "max_turns": {
               "type": "number",
               "description": "Most model turns this role may use in one session; at the limit the role stops and hands off, then extra_sessions decides whether a new session may continue.",
-              "default": 30,
+              "default": 40,
               "minimum": 1
             },
             "max_tokens": {
@@ -864,7 +864,7 @@
             "extra_sessions": {
               "type": "number",
               "description": "Extra sessions this role may start after hitting its turn or token cap; at the limit no further session starts and the mission stops or reports the cap.",
-              "default": 2,
+              "default": 4,
               "minimum": 0
             },
             "wrap_up_at_tokens": {
@@ -883,7 +883,7 @@
           "type": "object",
           "description": "Caps for the plan reviewer role.",
           "default": {
-            "max_turns": 30,
+            "max_turns": 40,
             "max_tokens": 250000,
             "extra_sessions": 4,
             "wrap_up_at_tokens": 225000
@@ -892,7 +892,7 @@
             "max_turns": {
               "type": "number",
               "description": "Most model turns this role may use in one session; at the limit the role stops and hands off, then extra_sessions decides whether a new session may continue.",
-              "default": 30,
+              "default": 40,
               "minimum": 1
             },
             "max_tokens": {
@@ -933,7 +933,7 @@
           "default": {
             "max_turns": 40,
             "max_tokens": 200000,
-            "extra_sessions": 5,
+            "extra_sessions": 4,
             "wrap_up_at_tokens": 180000
           },
           "properties": {
@@ -952,7 +952,7 @@
             "extra_sessions": {
               "type": "number",
               "description": "Extra sessions this role may start after hitting its turn or token cap; at the limit no further session starts and the mission stops or reports the cap.",
-              "default": 5,
+              "default": 4,
               "minimum": 0
             },
             "wrap_up_at_tokens": {
@@ -971,16 +971,16 @@
           "type": "object",
           "description": "Caps for the code reviewer role.",
           "default": {
-            "max_turns": 22,
+            "max_turns": 40,
             "max_tokens": 250000,
-            "extra_sessions": 2,
+            "extra_sessions": 4,
             "wrap_up_at_tokens": 225000
           },
           "properties": {
             "max_turns": {
               "type": "number",
               "description": "Most model turns this role may use in one session; at the limit the role stops and hands off, then extra_sessions decides whether a new session may continue.",
-              "default": 22,
+              "default": 40,
               "minimum": 1
             },
             "max_tokens": {
@@ -992,7 +992,7 @@
             "extra_sessions": {
               "type": "number",
               "description": "Extra sessions this role may start after hitting its turn or token cap; at the limit no further session starts and the mission stops or reports the cap.",
-              "default": 2,
+              "default": 4,
               "minimum": 0
             },
             "wrap_up_at_tokens": {
@@ -1011,34 +1011,34 @@
           "type": "object",
           "description": "Caps for the verifier role.",
           "default": {
-            "max_turns": 30,
-            "max_tokens": 200000,
-            "extra_sessions": 2,
-            "wrap_up_at_tokens": 180000
+            "max_turns": 40,
+            "max_tokens": 250000,
+            "extra_sessions": 4,
+            "wrap_up_at_tokens": 225000
           },
           "properties": {
             "max_turns": {
               "type": "number",
               "description": "Most model turns this role may use in one session; at the limit the role stops and hands off, then extra_sessions decides whether a new session may continue.",
-              "default": 30,
+              "default": 40,
               "minimum": 1
             },
             "max_tokens": {
               "type": "number",
               "description": "Largest single-turn context (input plus cached input) this role may use; at the limit the role stops and hands off, then extra_sessions decides whether a new session may continue.",
-              "default": 200000,
+              "default": 250000,
               "minimum": 1
             },
             "extra_sessions": {
               "type": "number",
               "description": "Extra sessions this role may start after hitting its turn or token cap; at the limit no further session starts and the mission stops or reports the cap.",
-              "default": 2,
+              "default": 4,
               "minimum": 0
             },
             "wrap_up_at_tokens": {
               "type": "number",
               "description": "Token count at which this role must wrap up: at the limit the session is stopped and resumed for one short turn that writes the hand-off note (skipped when the note is fresh; Autopilot writes a fallback note if the session cannot be resumed or the turn fails).",
-              "default": 180000,
+              "default": 225000,
               "minimum": 1
             }
           },
@@ -1058,8 +1058,8 @@
             "integer",
             "null"
           ],
-          "description": "Most model turns the final (whole-mission) code review may use in one session; null (default) uses 2x caps.code_reviewer.max_turns.",
-          "default": null,
+          "description": "Most model turns the final (whole-mission) code review may use in one session; defaults to 50; null also uses 50.",
+          "default": 50,
           "minimum": 1
         }
       },
@@ -1072,15 +1072,15 @@
       "type": "object",
       "description": "How many times each stage may retry or revise before it stops and asks you.",
       "default": {
-        "plan_revisions": 8,
-        "spec_revisions": 3,
+        "plan_revisions": 10,
+        "spec_revisions": 5,
         "implementation": 5,
+        "precheck": 3,
         "verification": 5,
-        "final_review_fix_rounds": 3,
+        "final_review_fix_rounds": 5,
         "cli_errors": 3,
         "infrastructure": 3,
         "no_progress_sessions": 2,
-        "extra_sessions_per_task": 5,
         "escalate_after_not_fixed": 3,
         "verifier_widening_rounds": 3,
         "max_findings_per_fix_run": 4
@@ -1088,20 +1088,26 @@
       "properties": {
         "plan_revisions": {
           "type": "number",
-          "description": "Plan-review escalation point, not a revision count. In standalone, 0 escalates at the first plan-review FAIL without a Planner revision and it runs one fewer revision than the number (the number is one higher than the revisions run), so 1 behaves like 0; SpecKit runs at most one revision per gate for any value above 0; GSD planning still treats 0 or an absent value as 8; an absent value uses the built-in default of 8.",
-          "default": 8,
+          "description": "Plan-review escalation point, not a revision count. In standalone, 0 escalates at the first plan-review FAIL without a Planner revision and it runs one fewer revision than the number (the number is one higher than the revisions run), so 1 behaves like 0; SpecKit runs at most one revision per gate for any value above 0; GSD planning still treats 0 or an absent value as 8; an absent value uses the built-in default of 10.",
+          "default": 10,
           "minimum": 0
         },
         "spec_revisions": {
           "type": "number",
-          "description": "Standalone with workflow.standalone_spec set to true: the most spec-stage planner revisions after a SPEC.md review FAIL. When they run out, the open findings are handed to the plan stage instead of stopping the mission. 0 = review once, never revise.",
-          "default": 3,
+          "description": "Standalone with workflow.standalone_spec set to true: the most spec-stage planner revisions after a SPEC.md review FAIL. When they run out, the open findings are handed to the plan stage only if there are at most 2 of them and the count fell over the review rounds (the SpecKit carry-forward rule); otherwise the mission escalates. 0 = review once, never revise (then it escalates).",
+          "default": 5,
           "minimum": 0
         },
         "implementation": {
           "type": "number",
           "description": "Implementer fix rounds per phase before the phase stops; 0 stops the phase on the first fix-requiring review with no fix round, at the limit the mission stops and asks you, and an absent value uses the built-in default of 5.",
           "default": 5,
+          "minimum": 0
+        },
+        "precheck": {
+          "type": "integer",
+          "description": "Precheck failures per phase before it stops; 0 stops on the first failure, the limit stops the mission, and an absent value defaults to 3.",
+          "default": 3,
           "minimum": 0
         },
         "verification": {
@@ -1113,7 +1119,7 @@
         "final_review_fix_rounds": {
           "type": "number",
           "description": "Final-review fix rounds per mission before it stops; 1 allows one round, and at the limit the mission stops.",
-          "default": 3,
+          "default": 5,
           "minimum": 1
         },
         "cli_errors": {
@@ -1134,12 +1140,6 @@
           "default": 2,
           "minimum": 1
         },
-        "extra_sessions_per_task": {
-          "type": "number",
-          "description": "Extra sessions the implementer may start per task after a cap; 0 starts no extra session and an absent value uses the built-in default of 5. The caps.implementer.extra_sessions value wins when both are set.",
-          "default": 5,
-          "minimum": 0
-        },
         "escalate_after_not_fixed": {
           "type": "number",
           "description": "Reviews in a row that must report the same finding not fixed before the stronger escalation model is used; 1 escalates on the first not-fixed report.",
@@ -1157,6 +1157,12 @@
           "description": "Maximum review or verification findings given to one implementer fix run. Remaining findings stay queued for later fix runs before review resumes.",
           "default": 4,
           "minimum": 1
+        },
+        "extra_sessions_per_task": {
+          "type": "integer",
+          "description": "Deprecated; use caps.implementer.extra_sessions. Extra sessions the implementer may start per task after a cap; 0 starts no extra session.",
+          "deprecated": true,
+          "minimum": 0
         }
       },
       "additionalProperties": false,
@@ -1284,7 +1290,6 @@
         "plan_review": true,
         "plan_review_rounds_converge": true,
         "standalone_spec": false,
-        "gsd_planning_review": false,
         "spec_review": true,
         "code_review_per_phase": true,
         "final_review": true,
@@ -1310,11 +1315,6 @@
         "standalone_spec": {
           "type": "boolean",
           "description": "Standalone only, off by default: set true to add a spec stage for big features — the planner first reads the related code and writes SPEC.md (user stories, numbered FR-### requirements, success criteria) and CODEMAP.md (code map), reviewed until they pass; then PLAN.md and TASKS.md, where every task cites the FRs it covers and the plan fails review while any FR has no task; the mission-final code review checks every FR. Costs more planning tokens; set false for small requests to keep the cheaper plan-only path. Default false.",
-          "default": false
-        },
-        "gsd_planning_review": {
-          "type": "boolean",
-          "description": "Use the GSD planning-review stages (true) or skip them (false). (GSD is not yet reviewed in this version).",
           "default": false
         },
         "spec_review": {
@@ -1369,6 +1369,11 @@
           ],
           "description": "Tracked folder at the repository root where completed and cancelled missions copy small decision files (DECISIONS.md, REPORT.md, and for standalone SPEC/CODEMAP/PLAN/TASKS) plus a README.md index; \"\" or false turns it off. Default \"autopilot-missions\".",
           "default": "autopilot-missions"
+        },
+        "gsd_planning_review": {
+          "type": "boolean",
+          "description": "Deprecated; use frameworks.gsd.planning_review.enabled.",
+          "deprecated": true
         }
       },
       "additionalProperties": false,
@@ -1386,9 +1391,17 @@
         "baseline_reuse_on_resume": true,
         "baseline_extra_commands": [],
         "baseline_skip": [],
+        "full_confirmation_cadence": "per_phase",
+        "fast_gate_risk_paths": [],
+        "fast_gate_full_every_n_phases": 0,
+        "fast_gate_final_fix_rounds": 3,
         "retry_gate": "full",
         "retry_test_command": null,
         "retry_max_files": 40,
+        "retry_max_reader_tests": null,
+        "retry_full_selected_ratio": null,
+        "retry_selected_ratio_paths": [],
+        "retry_related_since_green": true,
         "retry_full_gate_paths": [
           "package.json",
           "package-lock.json",
@@ -1404,9 +1417,6 @@
           "**/eslint.config.*",
           "**/.eslintrc*",
           "**/next.config.*",
-          "**/messages/**",
-          "**/i18n/**",
-          "**/locales/**",
           "**/migrations/**",
           "**/__mocks__/**",
           "**/fixtures/**",
@@ -1425,6 +1435,7 @@
         "not_run_in_missions_original_command": "",
         "app_server": {
           "start_command": "",
+          "start_for": "both",
           "cwd": "",
           "port": "auto",
           "ready_url": "/",
@@ -1434,7 +1445,12 @@
           "env_file": "",
           "env": {},
           "allow_hosts": [],
-          "credential_vars": []
+          "credential_vars": [],
+          "prepare_command": "",
+          "health_command": "",
+          "cleanup_command": "",
+          "migration_paths": [],
+          "prepare_timeout_ms": 600000
         },
         "require_reviewer": true,
         "browser": "native",
@@ -1484,6 +1500,37 @@
             "type": "string"
           }
         },
+        "full_confirmation_cadence": {
+          "type": "string",
+          "description": "FULL confirmation cadence: per_phase preserves the existing behavior; risk_or_final confirms risk paths and the final phase.",
+          "default": "per_phase",
+          "enum": [
+            "per_phase",
+            "risk_or_final"
+          ]
+        },
+        "fast_gate_risk_paths": {
+          "type": "array",
+          "description": "Repository-relative POSIX globs that trigger FULL confirmation; required and non-empty for risk_or_final.",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?![A-Za-z]:|/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$))(?!\\s*$).+"
+          }
+        },
+        "fast_gate_full_every_n_phases": {
+          "type": "integer",
+          "description": "Periodic FULL safety net measured since the last green FULL; 0 disables it.",
+          "default": 0,
+          "minimum": 0
+        },
+        "fast_gate_final_fix_rounds": {
+          "type": "integer",
+          "description": "Maximum late FULL fix rounds; separate from retries.final_review_fix_rounds.",
+          "default": 3,
+          "minimum": 1
+        },
         "retry_gate": {
           "type": "string",
           "description": "Gate scope on phase retry attempts after a full-gate anchor: \"full\" (default, always runs the full gate) or \"related\" (opt-in, runs non-test checks plus tests related to changed code files and unresolved failures).",
@@ -1507,9 +1554,41 @@
           "default": 40,
           "minimum": 1
         },
+        "retry_max_reader_tests": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Separate cap on reader TEST files (test files that read a changed data file such as i18n JSON) selected for a related retry gate; null (default) counts them inside tests.retry_max_files. When set, tests.retry_max_files counts only changed/unresolved files and reader source files, and exceeding either limit falls back to a full gate.",
+          "default": null,
+          "minimum": 1
+        },
+        "retry_full_selected_ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Opt-in early FULL promotion (null = off, default; otherwise a number in (0, 1], e.g. 0.5): when a related retry gate has >= 20 effective inputs or a data file with readers, one bounded vitest listing child counts the test files the related run would select vs. the files a full run would run; if selected/eligible >= this ratio (e.g. 0.5) the attempt runs the FULL gate instead, which can then be reused as the final result with no separate full confirmation. Needs a direct vitest gate command and >= 2 GiB free memory; any probe failure keeps the related gate.",
+          "default": null,
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "retry_selected_ratio_paths": {
+          "type": "array",
+          "description": "Repository-relative globs of widely imported paths (e.g. \"packages/core/src/**\"). Only with tests.retry_full_selected_ratio set: a related retry gate whose inputs touch one of these paths runs the selected-ratio probe even with fewer than 20 inputs (even 1 file); the probe is always run afresh and never reuses an earlier ratio. Empty (default) = probe only for >= 20 inputs or a data file with readers.",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "retry_related_since_green": {
+          "type": "boolean",
+          "description": "On a related retry gate after an earlier related gate whose test commands all ran and passed, select tests from changes since that tests-green checkpoint instead of cumulatively from the phase's full-gate anchor (true, default); false always selects from the full-gate anchor.",
+          "default": true
+        },
         "retry_full_gate_paths": {
           "type": "array",
-          "description": "Repository-relative paths or globs (shared config, setup, mocks, fixtures, i18n, migrations) that force a full gate even when tests.retry_gate is \"related\".",
+          "description": "Repository-relative paths or globs (shared config, setup, mocks, fixtures, migrations) that force a full gate even when tests.retry_gate is \"related\".",
           "default": [
             "package.json",
             "package-lock.json",
@@ -1525,9 +1604,6 @@
             "**/eslint.config.*",
             "**/.eslintrc*",
             "**/next.config.*",
-            "**/messages/**",
-            "**/i18n/**",
-            "**/locales/**",
             "**/migrations/**",
             "**/__mocks__/**",
             "**/fixtures/**",
@@ -1623,6 +1699,7 @@
           "description": "Optional app/dev server the gate starts before the gate commands and always stops afterwards; off while start_command is empty. Gate commands then see APP_BASE_URL (and PORT). The server, the gate commands and the verifier's browser command share one isolated network namespace (loopback only); the server is kept for the verifier run of the same phase and stopped afterwards.",
           "default": {
             "start_command": "",
+            "start_for": "both",
             "cwd": "",
             "port": "auto",
             "ready_url": "/",
@@ -1632,13 +1709,28 @@
             "env_file": "",
             "env": {},
             "allow_hosts": [],
-            "credential_vars": []
+            "credential_vars": [],
+            "prepare_command": "",
+            "health_command": "",
+            "cleanup_command": "",
+            "migration_paths": [],
+            "prepare_timeout_ms": 600000
           },
           "properties": {
             "start_command": {
               "type": "string",
               "description": "Command that starts the server, run through sh in its own process group; {port} is replaced by the chosen port, for example npx next dev --webpack -p {port} -H 127.0.0.1. Empty = no server.",
               "default": ""
+            },
+            "start_for": {
+              "type": "string",
+              "description": "Which stages start the app server: both (default — gate starts it for commands that need it and verifier uses it for browser checks), gate (only the gate starts it; stopped before the verifier), or verifier (gate runs without starting it; only the verifier starts it for browser checks).",
+              "default": "both",
+              "enum": [
+                "gate",
+                "verifier",
+                "both"
+              ]
             },
             "cwd": {
               "type": "string",
@@ -1714,6 +1806,35 @@
               "items": {
                 "type": "string"
               }
+            },
+            "prepare_command": {
+              "type": "string",
+              "description": "Optional project hook the ORCHESTRATOR runs (repo root, with the env_file/env values and AP_MIGRATIONS_DIGEST) before every app-server start for a verifier check, when the mission's changes touched migration_paths. The project decides what it does (for example start a verifier-only database stack and reset + bootstrap it only when the digest changed); the skill never resets or deletes anything. Empty = none: a mission with database changes then shows a WATCH-REPORT warning and the verifier continues as a manual check. A failed or timed-out hook also only warns (never blocks); its output goes to a log file in the mission folder, never to briefs or reports.",
+              "default": ""
+            },
+            "health_command": {
+              "type": "string",
+              "description": "Optional project hook run before reusing a retained verifier stack across continuation sessions (repo root, with env_file/env, AP_MIGRATIONS_DIGEST, and AP_EXPECTED_MIGRATIONS_DIGEST) to confirm the verifier database/fixture identity and readiness. Uses prepare_timeout_ms capped at 30 seconds (30000 ms). Non-zero exit or timeout tears down the retained stack cleanly and triggers one fresh prepare/start. Empty = skip the extra DB health command.",
+              "default": ""
+            },
+            "cleanup_command": {
+              "type": "string",
+              "description": "Optional project hook run after the verifier's app-server stops (also when the verifier failed or timed out), only when prepare_command ran. Best-effort; failures are ignored. Empty = none.",
+              "default": ""
+            },
+            "migration_paths": {
+              "type": "array",
+              "description": "Repository-relative glob patterns that count as database migrations (for example **/migrations/**). Empty = **/migrations/**. Drives the database warning and prepare_command; AP_MIGRATIONS_DIGEST is a sha256 over these files' paths and contents.",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "prepare_timeout_ms": {
+              "type": "number",
+              "description": "Time limit for prepare_command and cleanup_command in milliseconds (health_command uses this value capped at 30 seconds / 30000 ms); on timeout the hook is killed and the verifier continues as a manual check.",
+              "default": 600000,
+              "minimum": 1000
             }
           },
           "additionalProperties": false,
@@ -1777,7 +1898,31 @@
       "additionalProperties": false,
       "patternProperties": {
         "^_": {}
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "full_confirmation_cadence": {
+                "const": "risk_or_final"
+              }
+            },
+            "required": [
+              "full_confirmation_cadence"
+            ]
+          },
+          "then": {
+            "required": [
+              "fast_gate_risk_paths"
+            ],
+            "properties": {
+              "fast_gate_risk_paths": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
     },
     "safety": {
       "type": "object",
@@ -2142,10 +2287,11 @@
         "runs_dir": ".autopilot/runs",
         "handoff_max_chars": 2000,
         "handoff_note_max_chars": 4000,
-        "handoff_wrapup_tokens": 180000,
         "fallback_retry_primary_minutes": 60,
         "rate_limit_wait_max_minutes": 60,
+        "max_quota_wait_minutes": 0,
         "network_wait_minutes": 60,
+        "network_down_max_hours": 12,
         "daily_reset_time": "03:00",
         "checkpoint_after_task": true,
         "checkpoint_after_phase": true,
@@ -2179,12 +2325,6 @@
           "default": 4000,
           "minimum": 1000
         },
-        "handoff_wrapup_tokens": {
-          "type": "number",
-          "description": "Token count at which a role is told to wrap up its hand-off; it must be below the implementer token cap.",
-          "default": 180000,
-          "minimum": 1
-        },
         "fallback_retry_primary_minutes": {
           "type": "number",
           "description": "Minutes to wait before retrying the primary model after a fallback took over; 0 uses the built-in 60-minute wait.",
@@ -2197,11 +2337,23 @@
           "default": 60,
           "minimum": 0
         },
+        "max_quota_wait_minutes": {
+          "type": "number",
+          "description": "Optional maximum minutes to wait for the earliest quota reset across primary and fallback models when all candidates are rate-limited; 0 (default) waits without a cap, and a positive number escalates immediately when the earliest reset exceeds it.",
+          "default": 0,
+          "minimum": 0
+        },
         "network_wait_minutes": {
           "type": "number",
           "description": "Maximum minutes to wait with backoff when the network is unavailable before escalating; 0 disables waiting and escalates immediately; defaults to 60.",
           "default": 60,
           "minimum": 0
+        },
+        "network_down_max_hours": {
+          "type": "number",
+          "description": "Safety cap in hours for waiting while the internet itself is down (cheap checks only, no fallback, no budget spent) before escalating; defaults to 12.",
+          "default": 12,
+          "minimum": 1
         },
         "daily_reset_time": {
           "type": "string",
@@ -2270,6 +2422,12 @@
           "patternProperties": {
             "^_": {}
           }
+        },
+        "handoff_wrapup_tokens": {
+          "type": "integer",
+          "description": "Deprecated; use caps.<role>.wrap_up_at_tokens.",
+          "deprecated": true,
+          "minimum": 1
         }
       },
       "additionalProperties": false,

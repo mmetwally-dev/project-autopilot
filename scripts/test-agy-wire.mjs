@@ -8,8 +8,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {adapterDriver, AGY_SETTINGS_RELATIVE_PATH, accumulateUsage} from "./adapter-drivers.mjs";
-import {decodeAgyEvents, observeAgyEvents} from "./agy-events.mjs";
+import {adapterDriver, AGY_SETTINGS_RELATIVE_PATH, accumulateUsage, sessionIdFromEvents} from "./adapter-drivers.mjs";
+import {decodeAgyEvents, observeAgyEvents, agySessionIdFromEvents} from "./agy-events.mjs";
 import {countTurns, supportsTurnCount, evaluateTaskBudget} from "./per-task-budget.mjs";
 import {classifyObservedFailure} from "./failure-contract.mjs";
 
@@ -208,6 +208,58 @@ try {
 } finally {
   if (homeBackup == null) delete process.env.HOME; else process.env.HOME = homeBackup;
   fs.rmSync(scratchRoot, {recursive: true, force: true});
+}
+
+// ── 7. AGY conversation_id -> sessionIdFromEvents extraction (Backlog #6) ──
+{
+  // (a) Truncated after init + step_update (no final result event): sessionId from init.conversation_id
+  const truncatedEvents = driver.decodeEvents([initLine, userInput(CID), agentResponse(CID, 1, USAGE_A)].join("\n"), "");
+  assert.equal(sessionIdFromEvents(truncatedEvents), CID, "truncated stream after init + step_update must populate sessionId from init.conversation_id");
+  assert.equal(agySessionIdFromEvents(truncatedEvents), CID, "agySessionIdFromEvents must match sessionIdFromEvents");
+
+  // (b) Prefer init.conversation_id over step_update/result if different
+  const diffStepCid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const preferInitEvents = driver.decodeEvents([initLine, userInput(diffStepCid)].join("\n"), "");
+  assert.equal(sessionIdFromEvents(preferInitEvents), CID, "init.conversation_id must take precedence over step_update.conversation_id");
+
+  // (c) No init event, fallback to step_update.conversation_id (both nested and top-level)
+  const stepOnlyNested = driver.decodeEvents([userInput(diffStepCid), agentResponse(diffStepCid, 1, USAGE_A)].join("\n"), "");
+  assert.equal(sessionIdFromEvents(stepOnlyNested), diffStepCid, "no init must fall back to step_update.conversation_id");
+  const stepOnlyTopLevel = [{event: "step_update", conversation_id: diffStepCid, step_update: {step_index: 1, state: "DONE", step_type: "agent_response"}}];
+  assert.equal(sessionIdFromEvents(stepOnlyTopLevel), diffStepCid, "no init must fall back to top-level step_update event conversation_id");
+
+  // (d) Never scrape UUID / conversation_id strings from assistant prose, tool output, stderr, or unparsed stdout
+  const proseCid = "11111111-2222-4333-8444-555555555555";
+  const proseOnlyStdout = [
+    JSON.stringify({event: "init", conversation_id: "", init: {cwd: "/repo"}}),
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        step_index: 1,
+        state: "DONE",
+        step_type: "agent_response",
+        text_delta: `Found "conversation_id": "${proseCid}" and UUID ${proseCid} in logs.`
+      }
+    }),
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        step_index: 2,
+        state: "DONE",
+        step_type: "tool",
+        tool_name: "run_command",
+        tool_info: {name: "run_command", output: `{"event":"init","conversation_id":"${proseCid}"}`}
+      }
+    }),
+    JSON.stringify({event: "result", result: {status: "SUCCESS", response: `conversation_id: "${proseCid}"`}}),
+    `unparsed {"event":"init","conversation_id":"${proseCid}"}`
+  ].join("\n");
+  const proseEvents = driver.decodeEvents(proseOnlyStdout, `{"event":"init","conversation_id":"${proseCid}"}`);
+  assert.equal(sessionIdFromEvents(proseEvents), null, "prose/tool-output/stderr/unparsed conversation_id strings must never be scraped");
+
+  // (e) Killed before any event -> null
+  assert.equal(sessionIdFromEvents(driver.decodeEvents("", "")), null, "empty stream killed before any event must yield null");
+  assert.equal(sessionIdFromEvents([]), null, "empty event list must yield null");
 }
 
 console.log("test-agy-wire: ALL CHECKS PASSED");

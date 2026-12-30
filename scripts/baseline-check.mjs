@@ -13,6 +13,16 @@ export const BASELINE_FIX_FILENAME = "BASELINE-FIX.md";
 export const DEFAULT_BASELINE_FIX_MAX_LINES = 200;
 export const COMPLETED_WITH_ACCEPTED_BASELINE = "COMPLETED WITH ACCEPTED BASELINE FAILURES";
 export const AUTO_DETECTED_SKIP_HINT = "auto-detected — add it to `tests.baseline_skip` if it is not a real check";
+
+// Exact hint for one auto-detected command: `baseline_skip` matches tsconfig PATHS, not
+// commands, so name the path read back from `-p <path>` (generic text if none).
+export function autoSkipHint(command) {
+  const m = String(command || "").match(/(?:^|\s)(?:-p|--project)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))/);
+  const tsconfig = m ? (m[1] || m[2] || m[3]) : null;
+  return tsconfig
+    ? `auto-detected — add "${tsconfig}" to \`tests.baseline_skip\` if it is not a real check`
+    : AUTO_DETECTED_SKIP_HINT;
+}
 export const DEFAULT_AUTO_BASELINE_TIMEOUT_MS = 15 * 60 * 1000;
 
 export function baselineCommandTimeoutMs(entry, config = {}) {
@@ -319,7 +329,9 @@ export function collectCoveredTsconfigs(repo, commands) {
       }
 
       // Direct tsc / vue-tsc invocation
-      const isTsc = /(?:^|\s)(?:(?:npx|pnpm\s+exec|yarn|bunx)\s+)?(?:\.\/node_modules\/\.bin\/)?(?:vue-)?tsc(?:\s|$)/.test(part);
+      // Also `node <path>/typescript/bin/tsc` and `<path>/.bin/tsc` (a path before `tsc`).
+      const isTsc = /(?:^|\s)(?:(?:npx|pnpm\s+exec|yarn|bunx)\s+)?(?:\.\/node_modules\/\.bin\/)?(?:vue-)?tsc(?:\s|$)/.test(part)
+        || /[\\/](?:\.bin|bin)[\\/](?:vue-)?tsc(?:\s|$)/.test(part);
       if (isTsc) {
         const projMatches = [...part.matchAll(/(?:^|\s)(?:-p|--project)(?:=|\s+)("([^"]+)"|'([^']+)'|([^\s;|&]+))/g)];
         if (projMatches.length > 0) {
@@ -629,6 +641,19 @@ export function computeBaselineConfigDigest(entries, config = {}) {
   return sha256Hex(JSON.stringify(payload));
 }
 
+// Digest of the settings that change what a baseline result MEANS but are not the
+// command list: a resume matches previous results by command text, so adding or
+// removing a command (or a `baseline_skip` entry, which only changes the list) must
+// not look like a config change.
+export function computeBaselineSettingsDigest(config = {}) {
+  return sha256Hex(JSON.stringify({
+    networkIsolation: config?.gates?.network_isolation !== false,
+    envAllowlist: Array.isArray(config?.gates?.env_allowlist) ? [...config.gates.env_allowlist].sort() : [],
+    timeoutRerunCommand: config?.gates?.timeout_rerun_command ?? null,
+    appServer: config?.app_server ?? config?.tests?.app_server ?? null,
+  }));
+}
+
 export function computeBaselineDigest({ treeDigest, entries, config = {} }) {
   if (typeof treeDigest !== "string" || !treeDigest) {
     throw new Error("computeBaselineDigest requires a non-empty treeDigest");
@@ -917,7 +942,7 @@ export function buildBaselineNote(result, { kind = "gate", counts = null, errorC
   if (infra) {
     if (entryNote && !isAuto) parts.push(entryNote);
     parts.push(`infrastructure: ${infraReason || "infrastructure failure"}`);
-    if (isAuto) parts.push(AUTO_DETECTED_SKIP_HINT);
+    if (isAuto) parts.push(autoSkipHint(result?.command));
     return parts.join(" · ");
   }
   if (entryNote && !(isAuto && result?.ok === false)) parts.push(entryNote);
@@ -948,9 +973,8 @@ export function buildBaselineNote(result, { kind = "gate", counts = null, errorC
   } else if (result?.ok === false && result?.exitCode != null) {
     parts.push(`exit ${result.exitCode}`);
   }
-  if (isAuto && result?.ok === false) {
-    parts.push(AUTO_DETECTED_SKIP_HINT);
-  }
+  // The skip hint is printed for infrastructure failures only (above): on a real
+  // type error it would invite skipping a real failure.
   return parts.join(" · ");
 }
 
@@ -1077,7 +1101,7 @@ export function classifyBaselineRun({ entries = [], results = [], readLog = defa
 export function formatFailureSummaryLines(failureSummary, { indent = "  ", maxItemsPerCommand = 3 } = {}) {
   const list = Array.isArray(failureSummary) ? failureSummary : [];
   return list.map((f) => {
-    const autoSuffix = f.kind === "auto" ? ` (${AUTO_DETECTED_SKIP_HINT})` : "";
+    const autoSuffix = f.kind === "auto" && f.infra ? ` (${autoSkipHint(f.command)})` : "";
     if (f.infra) {
       return `${indent}${f.command} → [infrastructure] ${f.infraReason || "infrastructure failure"}${autoSuffix}`;
     }
@@ -1089,7 +1113,7 @@ export function formatFailureSummaryLines(failureSummary, { indent = "  ", maxIt
       return `${indent}${f.command} → ${items.join(", ")}${extra}${libHint}${autoSuffix}`;
     }
     const detail = f.note || (f.exitCode != null ? `exit ${f.exitCode}` : "failed");
-    const suffix = f.kind === "auto" && !detail.includes(AUTO_DETECTED_SKIP_HINT) ? autoSuffix : "";
+    const suffix = autoSuffix && !detail.includes("tests.baseline_skip") ? autoSuffix : "";
     return `${indent}${f.command} → ${detail}${suffix}`;
   });
 }
@@ -1097,11 +1121,11 @@ export function formatFailureSummaryLines(failureSummary, { indent = "  ", maxIt
 // Exact stop message from Part 1 (1.5) + Part 3 (3.3) fix prompt pointer:
 //   One choice (Part 1 or infra failure — no "Choose one:"):
 //     BASELINE CHECK: <N> checks already fail before the mission starts (list below).
-//       Fix them first, then run: ap run   (Recommended)
+//       Fix them, commit the fixes, then run: ap run   (Recommended)
 //   Two choices (Part 4 when acceptAvailable && !hasInfraFailure):
 //     BASELINE CHECK: <N> checks already fail before the mission starts (list below).
 //     Choose one:
-//       1) Fix them first, then run: ap run   (Recommended)
+//       1) Fix them, commit the fixes, then run: ap run   (Recommended)
 //       2) Continue with the old failures: ap run --accept-baseline
 export function formatBaselineStopMessage(classified, { acceptAvailable = false, fixPromptPath = null } = {}) {
   const failedCount = classified?.failedCount ?? (Array.isArray(classified?.failureSummary) ? classified.failureSummary.length : 0);
@@ -1111,10 +1135,10 @@ export function formatBaselineStopMessage(classified, { acceptAvailable = false,
   ];
   if (acceptAvailable && !hasInfraFailure) {
     lines.push("Choose one:");
-    lines.push("  1) Fix them first, then run: ap run   (Recommended)");
+    lines.push("  1) Fix them, commit the fixes, then run: ap run   (Recommended)");
     lines.push("  2) Continue with the old failures: ap run --accept-baseline");
   } else {
-    lines.push("  Fix them first, then run: ap run   (Recommended)");
+    lines.push("  Fix them, commit the fixes, then run: ap run   (Recommended)");
   }
   if (hasInfraFailure) {
     lines.push("Note: Infrastructure failure(s) detected — fix the environment/command first (cannot be accepted).");
@@ -1264,7 +1288,7 @@ export function buildBaselineFixPrompt(classified, {
     out.push("", "## Failing Commands");
     for (const r of codeFailures) {
       const kindTag = r.kind || "gate";
-      const autoHint = r.kind === "auto" ? ` (${AUTO_DETECTED_SKIP_HINT})` : "";
+      const autoHint = "";
       out.push("", `### \`${r.command}\` [${kindTag}]${autoHint}`);
       if (r.nodeModulesOnly) {
         out.push(`Note: ${NODE_MODULES_ONLY_TS_NOTE}`);
@@ -1294,7 +1318,7 @@ export function buildBaselineFixPrompt(classified, {
     out.push("Do NOT change code for these environment problems — fix the environment/tooling or exclude them in config:");
     for (const r of infraFailures) {
       const reason = redactBaselineText(r.infraReason || "infrastructure failure", secrets, credentialVars);
-      const autoHint = r.kind === "auto" ? ` (${AUTO_DETECTED_SKIP_HINT})` : "";
+      const autoHint = r.kind === "auto" ? ` (${autoSkipHint(r.command)})` : "";
       out.push(`- \`${r.command}\`: ${reason}${autoHint}`);
     }
   }
@@ -1307,6 +1331,9 @@ export function buildBaselineFixPrompt(classified, {
     "- Do not weaken tests (no skip, no deleted assertions).",
     "- Run each listed command until it passes and show the output.",
     "- Report changed files and why.",
+    "",
+    "## Next (operator)",
+    "Commit the fixes, then run: ap run",
     ""
   );
 
@@ -2086,7 +2113,7 @@ export function planBaselineRedResume({
   entries = [],
   repoRoot = null,
   currentSnapshot = null,
-  configDigest = null,
+  settingsDigest = null,
   readLog = defaultReadLog,
 } = {}) {
   if (!isBaselineReuseOnResumeEnabled(config)) {
@@ -2103,19 +2130,24 @@ export function planBaselineRedResume({
   if (!list.length) {
     return { mode: "full_rerun", reason: "no_entries", changedFiles: [] };
   }
-  if (prevBaselineCheck.configDigest && configDigest && prevBaselineCheck.configDigest !== configDigest) {
-    return { mode: "full_rerun", reason: "baseline commands or config changed", changedFiles: [] };
+  // Old state without the settings digest cannot be compared: safe full re-run.
+  if (!prevBaselineCheck.settingsDigest || !settingsDigest) {
+    return { mode: "full_rerun", reason: "previous baseline has no settings digest", changedFiles: [] };
   }
-  if (prevResults.length !== list.length || list.some((e, i) => prevResults[i]?.command !== e.command)) {
-    return { mode: "full_rerun", reason: "baseline commands changed", changedFiles: [] };
+  if (prevBaselineCheck.settingsDigest !== settingsDigest) {
+    return { mode: "full_rerun", reason: "baseline settings changed", changedFiles: [] };
   }
+  // Previous results are matched by command text: passed -> reuse, failed -> targeted
+  // or re-run, new command -> run, gone command -> dropped.
+  const prevByCommand = new Map(prevResults.map((r) => [r?.command, r]));
+  const commandsChanged = prevResults.length !== list.length || list.some((e, i) => prevResults[i]?.command !== e.command);
 
   const snapshotNow = currentSnapshot || (repoRoot ? captureBaselineTreeSnapshot(repoRoot) : null);
   const diff = diffBaselineTreeSnapshots(prevBaselineCheck.treeSnapshot, snapshotNow, repoRoot);
   if (!diff.ok) {
     return { mode: "full_rerun", reason: diff.reason, changedFiles: [] };
   }
-  if (!diff.changedFiles.length) {
+  if (!diff.changedFiles.length && !commandsChanged) {
     return { mode: "full_rerun", reason: "no changes since failed baseline", changedFiles: [] };
   }
 
@@ -2127,8 +2159,17 @@ export function planBaselineRedResume({
   }
 
   const actions = list.map((entry, idx) => {
-    const prev = prevResults[idx];
-    if (prev && prev.ok === true) {
+    const prev = prevByCommand.get(entry.command);
+    if (!prev) {
+      return {
+        index: idx,
+        command: entry.command,
+        kind: entry.kind || "gate",
+        action: "rerun",
+        reason: "new baseline command",
+      };
+    }
+    if (prev.ok === true) {
       return {
         index: idx,
         command: entry.command,

@@ -67,7 +67,7 @@ check("loops: backstop evidence carries total, turns, and largest single-turn co
 {
   const branches = src.split('taskImpl.capped.backstop===true||taskImpl.capped.type==="backstop"').slice(1);
   check("loops: backstop branch never touches the continuation allowance (no consumeContinuation)",
-    branches.length === 2 && branches.every((b) => !b.slice(0, 1500).includes("consumeContinuation(")), branches.length);
+    branches.length === 2 && branches.every((b) => !/consumeContinuation(?:Live)?\(/.test(b.slice(0, 1500))), branches.length);
   check("loops: backstop branch never touches failure budgets",
     branches.length === 2 && branches.every((b) => !/failureBudget|recordFailureBudget|enforceAttemptFailure/.test(b.slice(0, 1500))), branches.length);
   check("loops: backstop branch records no dead end (the fallback note carries the resume context)",
@@ -90,9 +90,9 @@ check("loops: backstop rollover log words the cumulative figure (both loops + 7 
   check("planning: capped handler logs the cumulative figure and continues",
     /crossed the cumulative backstop[\s\S]*?continuing as backstop session/.test(planningBackstop), planningBackstop.includes("crossed the cumulative backstop"));
   check("planning: non-backstop capped generation resets the firing count",
-    /clearBackstopFirings\(s,contScope\)[\s\S]*?handlePlanningContinuation\(/.test(planningBackstop));
+    /clearBackstopFirings\(s,contScope\)[\s\S]*?(?:handlePlanningContinuation|planningContinuationLive)\(/.test(planningBackstop));
   check("planning: incomplete generation resets the firing count",
-    /clearBackstopFirings\(s,contScope\)[\s\S]*?handlePlanningContinuation\(/.test(planningIncomplete));
+    /clearBackstopFirings\(s,contScope\)[\s\S]*?(?:handlePlanningContinuation|planningContinuationLive)\(/.test(planningIncomplete));
 }
 check("loops: firing ledger cleared on task success AND on non-backstop early exits (converge + carry + status/sentinel breaks, both loops + 4 review-role normal-completed clears)",
   count(/clearBackstopFirings\(s,`task:(standalone|speckit):phase-/g) === 12);

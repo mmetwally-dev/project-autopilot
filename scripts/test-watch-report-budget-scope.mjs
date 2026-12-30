@@ -53,6 +53,8 @@ const row = (text, prefix) => text.split("\n").find((l) => l.startsWith(prefix))
       "verificationFailureBudget:task:speckit:Phase 1 — Setup": 12,
       "verificationFailureBudget:task:speckit:Phase 2 — Parser": 18,
       "verificationFailureBudget:task:speckit:Phase 3 — Report builder": 2,
+      "precheckFailureBudget:task:speckit:Phase 1 — Setup": 2,
+      "precheckFailureBudget:task:speckit:Phase 3 — Report builder": 1,
       "implementationFailureBudget:task:speckit:Phase 1 — Setup": 4,
       "implementationFailureBudget:task:speckit:Phase 3 — Report builder:extra": 1,
     },
@@ -73,6 +75,7 @@ const row = (text, prefix) => text.split("\n").find((l) => l.startsWith(prefix))
   const impl = renderImplementationStage(model);
 
   const retriesLine = row(renderPipelineState(model), "Retries:");
+  check("a: header shows precheck=1/3 (2 in earlier phases)", retriesLine.includes("precheck=1/3 (2 in earlier phases)"), retriesLine);
   check("a: header shows verification=2/5 (30 in earlier phases)", retriesLine.includes("verification=2/5 (30 in earlier phases)"), retriesLine);
   check("a: header shows implementation=1/5 (4 in earlier phases)", retriesLine.includes("implementation=1/5 (4 in earlier phases)"), retriesLine);
 
@@ -87,6 +90,15 @@ const row = (text, prefix) => text.split("\n").find((l) => l.startsWith(prefix))
     },
   }, policy, null, { phaseName: "Phase 3 — Report builder" }).find((b) => b.domain === "verification").used);
   check("a: report renders cleanly", report.includes("verification=2/5 (30 in earlier phases)"), retriesLine);
+}
+
+// A lone explicitly scoped counter from a previous phase is not current.
+{
+  const state = {phase: "implementing", step: "implement", phaseIndex: 1,
+    failureBudgets: {"precheckFailureBudget:task:standalone:phase-0": 2}};
+  const model = buildReportModel({state, runs: [], events: [], phases: [], policy: {}, now: "2026-12-10T10:10:00Z"});
+  const retriesLine = row(renderPipelineState(model), "Retries:");
+  check("earlier-only precheck renders zero current usage", retriesLine.includes("precheck=0/3 (2 in earlier phases)"), retriesLine);
 }
 
 // ── (b) Standalone task:standalone:phase-2 still counted as current ─────────

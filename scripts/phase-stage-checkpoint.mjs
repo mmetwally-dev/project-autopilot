@@ -226,6 +226,16 @@ export function getLastGateResult(checkpoint, key) {
 export function isCleanLastGateForResume(gateResult) {
   if (!gateResult || typeof gateResult !== "object" || Array.isArray(gateResult)) return false;
   if (typeof gateResult.ok !== "boolean") return false;
+  // Backlog #7: a finished red gate whose red-gate classification was
+  // interrupted before completing is reusable on resume so only the
+  // classification re-runs. Blocked, timed-out, or signal-killed runs stay non-reusable.
+  if (gateResult.classificationPending === true && gateResult.ok !== true) {
+    const code = gateResult.exitCode;
+    if (gateResult.shellBlocked === true || gateResult.timedOut === true || typeof code !== "number" || code === 0 || code === 124 || code === 137 || code === 143) {
+      return false;
+    }
+    return true;
+  }
   const hasSlow = (Array.isArray(gateResult.slowFiles) && gateResult.slowFiles.length > 0)
     || (Array.isArray(gateResult.results) && gateResult.results.some((r) => Array.isArray(r?.slowFiles) && r.slowFiles.length > 0));
   const hasTimeoutRerun = (Array.isArray(gateResult.timeoutRerunFiles) && gateResult.timeoutRerunFiles.length > 0)
@@ -948,6 +958,7 @@ export function decideTransition(checkpoint, outcome = {}) {
         ok: true, action: "retry", nextStage: current, revision: checkpoint.revision,
         attempts: incrementedAttempts(checkpoint, current),
         clearApprovals: false, reason: `infrastructure failure; retry ${current}`,
+        ...(budget.skipRetryDelay === true ? {skipRetryDelay: true} : {}),
       };
     }
     // Functional rejection (implementation/verification/planning domain):
@@ -1054,6 +1065,7 @@ export function decideTransition(checkpoint, outcome = {}) {
 export function retryPauseStageOf(transition) {
   if (!transition || typeof transition !== "object" || transition.ok !== true) return null;
   if (transition.action !== "retry") return null;
+  if (transition.skipRetryDelay === true) return null;
   return transition.nextStage ?? null;
 }
 

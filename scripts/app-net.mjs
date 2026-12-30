@@ -41,7 +41,7 @@ import os from "node:os";
 import path from "node:path";
 import {spawn} from "node:child_process";
 import {networkIsolationPrefix} from "./shell-guard.mjs";
-import {startAppServer, isPortFree, pickFreePort, registerAppCleanup} from "./app-server.mjs";
+import {startAppServer, isPortFree, pickFreePort, registerAppCleanup, httpProbe, normalizeProbeResult, runReadinessCheck, safeErrorCode, safeSignalName, formatAllowlistedProbeReason, normalizeLivenessReason, waitGroupsExitSync} from "./app-server.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -52,13 +52,23 @@ export function appServerAllowHosts(cfg) {
 function groupAlive(pid) {
   try { process.kill(-pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
 }
-function pidAliveAndNotZombie(pid) {
+function pidAliveNoZombie(pid) {
   if (!pid || !groupAlive(pid)) return false;
   if (process.platform === "linux") {
     try {
       const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
       const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
       if (state === "Z" || state === "X") return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+function pidAliveAndNotZombie(pid) {
+  if (!pidAliveNoZombie(pid)) return false;
+  if (process.platform === "linux") {
+    try {
       fs.accessSync(`/proc/${pid}/ns/net`);
     } catch {
       return false;
@@ -123,26 +133,338 @@ export async function startNamespaceHolder({timeoutMs = 10000} = {}) {
   };
 }
 
-// Runs a node one-liner inside the namespace and resolves its trimmed stdout.
-function runInNamespace(joinPrefix, nodeArgs, timeoutMs) {
+const MAX_PROBE_STDERR_BYTES = 2048;
+
+// Runs a node one-liner inside the namespace and resolves structured outcome
+// including stdout, exit code, signal, spawnError, timedOut. Stderr is ignored
+// so raw child stderr can never leak into logs or diagnostics.
+function runInNamespaceDetailed(joinPrefix, nodeArgs, timeoutMs) {
   return new Promise((resolve) => {
-    const child = spawn(joinPrefix[0], [...joinPrefix.slice(1), process.execPath, ...nodeArgs], {stdio: ["ignore", "pipe", "ignore"]});
+    let settled = false;
+    let timedOut = false;
     let out = "";
-    child.stdout.on("data", (d) => { out += d.toString("utf8"); });
-    const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, timeoutMs);
-    child.on("error", () => { clearTimeout(timer); resolve(null); });
-    child.on("close", () => { clearTimeout(timer); resolve(out.trim()); });
+    let child;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ...res,
+        stdout: out.trim(),
+        stderr: null,
+        timedOut,
+      });
+    };
+    try {
+      child = spawn(
+        joinPrefix[0],
+        [...joinPrefix.slice(1), process.execPath, ...nodeArgs],
+        {detached: process.platform !== "win32", stdio: ["ignore", "pipe", "ignore"]},
+      );
+    } catch (e) {
+      return finish({exitCode: null, signal: null, spawnError: e});
+    }
+    child.stdout?.on("data", (d) => {
+      if (out.length < MAX_PROBE_STDERR_BYTES) out += d.toString("utf8");
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child?.pid) {
+        if (process.platform !== "win32") killGroup(child.pid, "SIGKILL");
+        else try { child.kill("SIGKILL"); } catch {}
+      }
+    }, Math.max(1, timeoutMs));
+    timer.unref?.();
+    child.on("error", (e) => finish({exitCode: null, signal: null, spawnError: e}));
+    child.on("close", (code, signal) => finish({exitCode: code, signal, spawnError: null}));
   });
 }
 
-const STATUS_SCRIPT = 'const h=require("http");const q=h.get({host:"127.0.0.1",port:+process.argv[1],path:process.argv[2],timeout:+process.argv[3]},r=>{r.resume();r.on("end",()=>console.log(r.statusCode));r.on("error",()=>console.log("null"))});q.on("timeout",()=>q.destroy());q.on("error",()=>console.log("null"))';
+// Structured HTTP probe executed inside the namespace (uses node:http directly
+// instead of fetch/undici to minimize cold-start overhead inside nsenter and
+// always report only allowlisted fields: HTTP status, timeout, or error code).
+const PROBE_STATUS_SCRIPT = [
+  'const h=require("http");',
+  'const port=+process.argv[1];',
+  'const path=process.argv[2]||"/";',
+  'const timeout=Math.max(1,+process.argv[3]||5000);',
+  'let done=false;',
+  'const emit=(o)=>{if(done)return;done=true;console.log(JSON.stringify(o));};',
+  'const timer=setTimeout(()=>{try{q.destroy();}catch{}emit({ok:false,status:null,errorCode:"ETIMEDOUT",timedOut:true});},timeout);',
+  'const q=h.get({host:"127.0.0.1",port,path,timeout},r=>{',
+  '  const s=r.statusCode??null;',
+  '  r.resume();',
+  '  r.on("end",()=>{clearTimeout(timer);emit({ok:s!==null&&s<500,status:s,errorCode:null,timedOut:false});});',
+  '  r.on("error",e=>{clearTimeout(timer);const c=e&&e.code||null;emit({ok:false,status:null,errorCode:c,timedOut:c==="ETIMEDOUT"});});',
+  '  r.on("close",()=>{if(!done&&!r.complete){clearTimeout(timer);emit({ok:false,status:null,errorCode:"ECONNRESET",timedOut:false});}});',
+  '});',
+  'q.on("timeout",()=>{clearTimeout(timer);q.destroy();emit({ok:false,status:null,errorCode:"ETIMEDOUT",timedOut:true});});',
+  'q.on("error",e=>{clearTimeout(timer);const c=e&&e.code||null;emit({ok:false,status:null,errorCode:c,timedOut:c==="ETIMEDOUT"});});',
+].join("");
+
+// HTTP protocol probe for the allowlist CONNECT proxy: sends a local CONNECT
+// request to an invalid host/port (requires zero external network or DNS) and
+// verifies the proxy actually answers with HTTP 400 or 403 over HTTP/1.x.
+const PROXY_PROTO_PROBE_SCRIPT = [
+  'const net=require("net");',
+  'const port=+process.argv[1];',
+  'const timeout=Math.max(1,+process.argv[2]||3000);',
+  'let done=false;let buf="";',
+  'const emit=(o)=>{if(done)return;done=true;clearTimeout(timer);try{c.destroy();}catch{}console.log(JSON.stringify(o));};',
+  'const timer=setTimeout(()=>emit({ok:false,status:null,errorCode:"ETIMEDOUT",timedOut:true}),timeout);',
+  'const c=net.connect({host:"127.0.0.1",port,timeout},()=>{c.write("CONNECT ap-probe.invalid:0 HTTP/1.1\\r\\nHost: ap-probe.invalid:0\\r\\nConnection: close\\r\\n\\r\\n");});',
+  'c.on("data",d=>{buf+=d.toString("latin1");const m=/^HTTP\\/1\\.[01] (\\d{3})\\b/.exec(buf);if(m){const s=+m[1];emit({ok:s===400||s===403,status:s,errorCode:null,timedOut:false});}else if(buf.length>4096||buf.includes("\\r\\n")){emit({ok:false,status:null,errorCode:null,timedOut:false});}});',
+  'c.on("end",()=>{if(!done){const m=/^HTTP\\/1\\.[01] (\\d{3})\\b/.exec(buf);if(m){const s=+m[1];emit({ok:s===400||s===403,status:s,errorCode:null,timedOut:false});}else{emit({ok:false,status:null,errorCode:"ECONNRESET",timedOut:false});}}});',
+  'c.on("timeout",()=>emit({ok:false,status:null,errorCode:"ETIMEDOUT",timedOut:true}));',
+  'c.on("error",e=>{const code=e&&e.code||null;emit({ok:false,status:null,errorCode:code,timedOut:code==="ETIMEDOUT"});});',
+].join("");
+
+function parseStructuredProbeOutput(res, urlPath, timeoutMs, {proxyProtocol = false} = {}) {
+  if (res.spawnError) {
+    const code = safeErrorCode(res.spawnError?.code);
+    return {
+      ok: false,
+      status: null,
+      errorCode: code,
+      timedOut: false,
+      timeoutMs,
+      exitCode: null,
+      signal: null,
+      spawnError: true,
+      stderr: null,
+      reason: formatAllowlistedProbeReason({spawnError: true, errorCode: code, proxyProtocol}),
+    };
+  }
+  const lastLine = res.stdout ? res.stdout.split(/\r?\n/).pop().trim() : "";
+  if (lastLine) {
+    try {
+      const parsed = JSON.parse(lastLine);
+      if (parsed && typeof parsed === "object") {
+        const norm = normalizeProbeResult(parsed, urlPath, timeoutMs);
+        const exitCode = Number.isFinite(res.exitCode) ? res.exitCode : norm.exitCode;
+        const signal = safeSignalName(res.signal) || norm.signal;
+        return {
+          ...norm,
+          exitCode,
+          signal,
+          stderr: null,
+          reason: norm.ok ? null : formatAllowlistedProbeReason({
+            status: norm.status,
+            errorCode: norm.errorCode,
+            timedOut: norm.timedOut,
+            timeoutMs,
+            exitCode,
+            signal,
+            proxyProtocol,
+          }),
+        };
+      }
+    } catch {}
+    const n = Number(lastLine);
+    if (Number.isFinite(n)) {
+      const norm = normalizeProbeResult(n, urlPath, timeoutMs);
+      return {
+        ...norm,
+        exitCode: Number.isFinite(res.exitCode) ? res.exitCode : null,
+        signal: safeSignalName(res.signal),
+        stderr: null,
+      };
+    }
+  }
+  if (res.timedOut) {
+    return {
+      ok: false,
+      status: null,
+      errorCode: "ETIMEDOUT",
+      timedOut: true,
+      timeoutMs,
+      exitCode: Number.isFinite(res.exitCode) ? res.exitCode : null,
+      signal: safeSignalName(res.signal) || "SIGKILL",
+      spawnError: false,
+      stderr: null,
+      reason: formatAllowlistedProbeReason({errorCode: "ETIMEDOUT", timedOut: true, timeoutMs, proxyProtocol}),
+    };
+  }
+  const exitCode = Number.isFinite(res.exitCode) ? res.exitCode : null;
+  const signal = safeSignalName(res.signal);
+  return {
+    ok: false,
+    status: null,
+    errorCode: null,
+    timedOut: false,
+    timeoutMs,
+    exitCode,
+    signal,
+    spawnError: false,
+    stderr: null,
+    reason: formatAllowlistedProbeReason({exitCode, signal, proxyProtocol}),
+  };
+}
+
+export function namespaceHttpProbe(joinPrefix) {
+  return async (port, urlPath, timeoutMs = 5000) => {
+    const safeTimeout = Math.max(1, Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : 5000);
+    const res = await runInNamespaceDetailed(
+      joinPrefix,
+      ["-e", PROBE_STATUS_SCRIPT, String(port), String(urlPath || "/"), String(safeTimeout)],
+      safeTimeout,
+    );
+    return parseStructuredProbeOutput(res, String(urlPath || "/"), safeTimeout);
+  };
+}
 
 export function namespaceProbe(joinPrefix) {
+  const probeDetailed = namespaceHttpProbe(joinPrefix);
   return async (port, urlPath, timeoutMs) => {
-    const out = await runInNamespace(joinPrefix, ["-e", STATUS_SCRIPT, String(port), urlPath, String(timeoutMs)], timeoutMs + 5000);
-    const n = Number(out);
-    return out && Number.isFinite(n) ? n : null;
+    const res = await probeDetailed(port, urlPath, timeoutMs);
+    return res.status;
   };
+}
+
+function hostProxyProtocolProbe(proxyPort, timeoutMs) {
+  const safeTimeout = Math.max(1, Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : 3000);
+  return new Promise((resolve) => {
+    let settled = false;
+    let buf = "";
+    let sock = null;
+    const finish = (o) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock?.destroy(); } catch {}
+      const status = Number.isFinite(o.status) ? o.status : null;
+      const errorCode = safeErrorCode(o.errorCode);
+      const timedOut = Boolean(o.timedOut);
+      resolve({
+        ok: Boolean(o.ok),
+        status,
+        errorCode,
+        timedOut,
+        timeoutMs: safeTimeout,
+        exitCode: null,
+        signal: null,
+        stderr: null,
+        reason: o.ok ? null : formatAllowlistedProbeReason({status, errorCode, timedOut, timeoutMs: safeTimeout, proxyProtocol: true}),
+      });
+    };
+    const timer = setTimeout(() => finish({ok: false, errorCode: "ETIMEDOUT", timedOut: true}), safeTimeout);
+    timer.unref?.();
+    sock = net.connect({host: "127.0.0.1", port: proxyPort, timeout: safeTimeout}, () => {
+      sock.write("CONNECT ap-probe.invalid:0 HTTP/1.1\r\nHost: ap-probe.invalid:0\r\nConnection: close\r\n\r\n");
+    });
+    sock.on("data", (d) => {
+      buf += d.toString("latin1");
+      const m = /^HTTP\/1\.[01] (\d{3})\b/.exec(buf);
+      if (m) {
+        const s = Number(m[1]);
+        finish({ok: s === 400 || s === 403, status: s});
+      } else if (buf.length > 4096 || buf.includes("\r\n")) {
+        finish({ok: false});
+      }
+    });
+    sock.on("end", () => {
+      if (!settled) {
+        const m = /^HTTP\/1\.[01] (\d{3})\b/.exec(buf);
+        if (m) {
+          const s = Number(m[1]);
+          finish({ok: s === 400 || s === 403, status: s});
+        } else {
+          finish({ok: false, errorCode: "ECONNRESET"});
+        }
+      }
+    });
+    sock.on("timeout", () => finish({ok: false, errorCode: "ETIMEDOUT", timedOut: true}));
+    sock.on("error", (e) => {
+      const code = safeErrorCode(e?.code);
+      finish({ok: false, errorCode: code, timedOut: code === "ETIMEDOUT"});
+    });
+  });
+}
+
+export async function probeProxyReachable(session, timeoutMs = 3000) {
+  if (!session?.proxyPort) return {ok: true, status: null, errorCode: null, timedOut: false, reason: null};
+  const safeTimeout = Math.max(1, Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : 3000);
+  if (session.joinPrefix) {
+    const res = await runInNamespaceDetailed(
+      session.joinPrefix,
+      ["-e", PROXY_PROTO_PROBE_SCRIPT, String(session.proxyPort), String(safeTimeout)],
+      safeTimeout,
+    );
+    return parseStructuredProbeOutput(res, "/", safeTimeout, {proxyProtocol: true});
+  }
+  return await hostProxyProtocolProbe(session.proxyPort, safeTimeout);
+}
+
+// Check app server, namespace holder, and bridge/proxy process & socket liveness.
+export function checkSessionLiveness(session) {
+  if (!session) return {alive: false, reason: "app session missing"};
+  if (typeof session.liveness === "function") {
+    const r = session.liveness();
+    if (r && typeof r.alive === "boolean") {
+      return {alive: r.alive, reason: r.alive ? null : normalizeLivenessReason(r.code || r.reason, "app server is not alive")};
+    }
+  }
+  if (session.alive?.() === false) return {alive: false, reason: "app server is not alive"};
+  if (session.holderPid && !pidAliveAndNotZombie(session.holderPid)) {
+    const raw = Number.isInteger(session.holderPid) && session.holderPid > 0
+      ? `namespace holder ${session.holderPid} is not alive`
+      : "namespace_holder_dead";
+    return {alive: false, reason: normalizeLivenessReason(raw, "namespace holder is not alive")};
+  }
+  if (Array.isArray(session.bridgePids) && session.bridgePids.length > 0) {
+    for (const pid of session.bridgePids) {
+      if (pid && !pidAliveNoZombie(pid)) {
+        const raw = Number.isInteger(pid) && pid > 0
+          ? `bridge process ${pid} is not alive`
+          : "host_bridge_dead";
+        return {alive: false, reason: normalizeLivenessReason(raw, "host bridge is not alive")};
+      }
+    }
+  }
+  return {alive: true, reason: null};
+}
+
+function normalizeUrlPath(baseUrl, readyUrl) {
+  const raw = String(readyUrl || "/").trim() || "/";
+  if (raw.startsWith("/")) return raw;
+  try {
+    const u = new URL(raw, baseUrl || "http://127.0.0.1");
+    return `${u.pathname || "/"}${u.search || ""}`;
+  } catch {
+    return `/${raw}`;
+  }
+}
+
+// Shared readiness probe used by BOTH host-bridge startup verification and
+// verifier-stack reuse across host, namespace, and host-bridge modes.
+export async function probeSessionReady(session, {
+  urlPath = "/",
+  timeoutMs = 5000,
+  maxWaitMs = 10000,
+  retryDelayMs = 250,
+  probeProxy = false,
+  maxRefusedRetries = 2,
+} = {}) {
+  const mode = session?.mode || "host";
+  const safePath = normalizeUrlPath(session?.baseUrl, urlPath);
+  const probe = session?.joinPrefix
+    ? namespaceHttpProbe(session.joinPrefix)
+    : ((p, u, t) => httpProbe(p, u, t));
+  const checkProxy = (probeProxy && mode === "host-bridge" && session?.proxyPort)
+    ? (remainingMs) => probeProxyReachable(session, remainingMs)
+    : null;
+  return await runReadinessCheck({
+    mode,
+    port: session?.port,
+    urlPath: safePath,
+    probe,
+    checkAlive: () => checkSessionLiveness(session),
+    checkProxy,
+    timeoutMs,
+    maxWaitMs,
+    retryDelayMs,
+    maxRefusedRetries,
+  });
 }
 
 // Listens on 127.0.0.1:<port> INSIDE the namespace and pipes every connection
@@ -357,15 +679,20 @@ export async function startAppSession({cfg, repo, baseEnv = process.env, log = (
   let proxyBridgeProc = null;
   let proxyPort = null;
   let sockDir = null;
+  let appSockPath = null;
+  let proxySockPath = null;
   let stopped = false;
+  let stopping = false;
   let unregister = () => {};
 
   const cleanupSync = () => {
+    const pids = [proxyBridgeProc?.pid, hostProxy?.pid, bridgeProc?.pid, hostBridge?.pid, holder?.pid].filter(Boolean);
     if (proxyBridgeProc?.pid) killGroup(proxyBridgeProc.pid, "SIGKILL");
     if (hostProxy?.pid) killGroup(hostProxy.pid, "SIGKILL");
     if (bridgeProc?.pid) killGroup(bridgeProc.pid, "SIGKILL");
     if (hostBridge?.pid) killGroup(hostBridge.pid, "SIGKILL");
     if (holder) holder.kill();
+    waitGroupsExitSync(pids, 3000);
     if (sockDir) { try { fs.rmSync(sockDir, {recursive: true, force: true}); } catch {} }
   };
 
@@ -382,7 +709,7 @@ export async function startAppSession({cfg, repo, baseEnv = process.env, log = (
       unregister = registerAppCleanup(cleanupSync);
     }
     const joinPrefix = holder ? holder.joinPrefix : null;
-    const probe = joinPrefix ? namespaceProbe(joinPrefix) : null;
+    const probe = joinPrefix ? namespaceHttpProbe(joinPrefix) : null;
 
     const started = mode === "namespace"
       ? await startAppServer({cfg, repo, baseEnv, log, spawnPrefix: joinPrefix, probe, portFreeCheck: async () => true})
@@ -400,18 +727,44 @@ export async function startAppSession({cfg, repo, baseEnv = process.env, log = (
       return {ok: false, message, tail: message};
     };
 
+    const sessionLiveness = () => {
+      if (stopped) return {alive: false, reason: "app session is stopped"};
+      if (!server.alive()) return {alive: false, reason: "app server process is not alive"};
+      if (holder && !holder.alive()) return {alive: false, reason: `namespace holder ${holder.pid} is not alive`};
+      if (mode === "host-bridge") {
+        const bridges = [
+          {name: "host-side bridge", proc: hostBridge},
+          {name: "namespace bridge", proc: bridgeProc},
+          {name: "host allowlist proxy", proc: hostProxy},
+          {name: "namespace proxy bridge", proc: proxyBridgeProc},
+        ];
+        for (const b of bridges) {
+          if (b.proc && !pidAliveNoZombie(b.proc.pid)) {
+            return {alive: false, reason: `${b.name} (pid ${b.proc.pid}) is not alive`};
+          }
+        }
+        if (appSockPath && !fs.existsSync(appSockPath)) {
+          return {alive: false, reason: "host-bridge app socket is missing"};
+        }
+        if (proxySockPath && !fs.existsSync(proxySockPath)) {
+          return {alive: false, reason: "host-bridge proxy socket is missing"};
+        }
+      }
+      return {alive: true, reason: null};
+    };
+
     if (mode === "host-bridge") {
       try {
         sockDir = makeSocketDir();
         fs.chmodSync(sockDir, 0o700);
-        const sockPath = path.join(sockDir, "app.sock");
-        hostBridge = await startHostSide(sockPath, port);
-        bridgeProc = await startNsForwarder(joinPrefix, port, sockPath);
+        appSockPath = path.join(sockDir, "app.sock");
+        hostBridge = await startHostSide(appSockPath, port);
+        bridgeProc = await startNsForwarder(joinPrefix, port, appSockPath);
 
         // Backlog #7: start the allowlisting HTTP CONNECT proxy on the host and
         // expose it inside the namespace at 127.0.0.1:<proxyPort> via a second
         // unix socket in the same private sockDir.
-        const proxySockPath = path.join(sockDir, "proxy.sock");
+        proxySockPath = path.join(sockDir, "proxy.sock");
         let pickedProxyPort = await pickFreePort();
         while (pickedProxyPort === port) pickedProxyPort = await pickFreePort();
         proxyPort = pickedProxyPort;
@@ -426,13 +779,14 @@ export async function startAppSession({cfg, repo, baseEnv = process.env, log = (
         return fail(`app_server: could not set up the namespace bridge (${error?.message || error}).`);
       }
       const readyUrl = cfg.ready_url || "/";
-      let status = null;
-      const until = Date.now() + 10000;
-      while (Date.now() < until && !(status !== null && status < 500)) {
-        status = await probe(port, readyUrl, 3000);
-        if (status === null) await sleep(200);
+      const readyCheck = await probeSessionReady(
+        {mode, port, baseUrl: server.baseUrl, proxyPort, joinPrefix, holderPid: holder?.pid, liveness: sessionLiveness},
+        {urlPath: readyUrl, timeoutMs: 3000, maxWaitMs: 10000, retryDelayMs: 200, probeProxy: true, maxRefusedRetries: -1},
+      );
+      if (!readyCheck.ok) {
+        const why = readyCheck.reason ? ` (${readyCheck.reason})` : "";
+        return fail(`app_server: the namespace bridge to the host server did not answer${why}.`);
       }
-      if (status === null || status >= 500) return fail("app_server: the namespace bridge to the host server did not answer.");
       log(`[app-server] host-bridge ready: the server uses the host network (allow_hosts: ${allowHosts.join(", ")}); gate commands and the browser reach it only through the closed namespace (browser CONNECT proxy on 127.0.0.1:${proxyPort})`);
     } else if (mode === "namespace") {
       log(`[app-server] network namespace ready (holder pid ${holder.pid}): server, gate commands and the verifier's browser command share loopback only`);
@@ -455,24 +809,35 @@ export async function startAppSession({cfg, repo, baseEnv = process.env, log = (
       // Spawns argv inside the session's namespace (host network in mode "host").
       spawnArgs(argv) { return joinPrefix ? [joinPrefix[0], [...joinPrefix.slice(1), ...argv.map(String)]] : [String(argv[0]), argv.slice(1).map(String)]; },
       outputTail: () => server.outputTail(),
-      alive: () => !stopped && (!holder || holder.alive()),
+      liveness: sessionLiveness,
+      alive: () => sessionLiveness().alive,
       async stop(opts) {
         if (stopped) return {portFree: true};
-        stopped = true;
-        let portFree = true;
-        const r = await server.stop(opts);
-        if (mode === "namespace") portFree = true;
-        else portFree = r.portFree;
-        cleanupSync();
-        unregister();
-        const pidsToReap = [holder?.pid, hostBridge?.pid, bridgeProc?.pid, hostProxy?.pid, proxyBridgeProc?.pid].filter(Boolean);
-        if (pidsToReap.length) {
-          const until = Date.now() + 3000;
-          while (Date.now() < until && pidsToReap.some((p) => groupAlive(p))) await sleep(50);
-          if (holder && groupAlive(holder.pid)) portFree = false;
+        if (stopping) {
+          const until = Date.now() + 8000;
+          while (stopping && Date.now() < until) await sleep(50);
+          return {portFree: true};
         }
-        if (mode === "host-bridge" && !(await isPortFree(port))) portFree = false;
-        return {portFree};
+        stopping = true;
+        let portFree = true;
+        try {
+          const r = await server.stop(opts);
+          if (mode === "namespace") portFree = true;
+          else portFree = r.portFree;
+          cleanupSync();
+          const pidsToReap = [holder?.pid, hostBridge?.pid, bridgeProc?.pid, hostProxy?.pid, proxyBridgeProc?.pid].filter(Boolean);
+          if (pidsToReap.length) {
+            const until = Date.now() + 3000;
+            while (Date.now() < until && pidsToReap.some((p) => groupAlive(p))) await sleep(50);
+            if (holder && groupAlive(holder.pid)) portFree = false;
+          }
+          if (mode === "host-bridge" && !(await isPortFree(port))) portFree = false;
+          return {portFree};
+        } finally {
+          stopped = true;
+          stopping = false;
+          unregister();
+        }
       },
     };
     return {ok: true, session};

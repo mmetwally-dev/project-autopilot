@@ -70,6 +70,11 @@ await test("buildBaselineFixPrompt includes failing commands, tsc + test errors,
   assert.ok(md.includes("- Do not weaken tests (no skip, no deleted assertions)."));
   assert.ok(md.includes("- Run each listed command until it passes and show the output."));
   assert.ok(md.includes("- Report changed files and why."));
+
+  // Backlog #7: operator line at end (outside ## Rules) telling operator to commit before ap run
+  const rulesSection = md.split("## Rules")[1].split("## Next (operator)")[0];
+  assert.ok(!rulesSection.toLowerCase().includes("commit"), "agent rules must not instruct agent to commit");
+  assert.ok(md.includes("## Next (operator)\nCommit the fixes, then run: ap run"));
 });
 
 // 2. Secrets redacted: JWT + TOKEN=... + env secrets + Authorization header

@@ -196,6 +196,34 @@ function tasksText(repo) {
   return fs.readFileSync(standalone.tasksPath(repo, MISSION), "utf8");
 }
 
+// A real external edit after the reviewer starts invalidates the saved
+// approval boundary in both workflows, before another role can launch.
+async function checkExternalResumeDrift(framework) {
+  const isSpec = framework === "speckit";
+  const {repo, binDir} = isSpec
+    ? setupSpeckitMission("speckit-external-drift", "speckit_reviewer_hang")
+    : setupMission("standalone-external-drift", "standalone_reviewer_hang", SINGLE_PHASE_TASKS);
+  try {
+    const request = isSpec ? SPECKIT_REQUEST : REQUEST;
+    const stopped = await runAutopilotUntilMarker(repo, binDir, {
+      request, markerFile: path.join(repo, NEVER_MARKER),
+      readyWhen: () => hangStarted(repo, "code_reviewer", 1),
+      timeoutMs: isSpec ? SPECKIT_KILL_TIMEOUT_MS : KILL_TIMEOUT_MS,
+    });
+    check(`${framework} external drift: reviewer interrupted`, stopped.readyObserved && stopped.terminationConfirmed, stopped);
+    const before = readState(repo)[CHECKPOINT_STATE_KEY];
+    check(`${framework} external drift: checkpoint at reviewer`, before?.nextStage === "code_reviewer", before);
+    const count = readObservedEvents(repo).length;
+    fs.writeFileSync(path.join(repo, "external-resume-edit.txt"), "external edit\n");
+    const result = runAutopilot(repo, binDir, {request, timeoutMs: isSpec ? SPECKIT_MISSION_TIMEOUT_MS : MISSION_TIMEOUT_MS});
+    const state = readState(repo);
+    check(`${framework} external drift: checkpoint rejects edit`, result.status !== 0 && state.phaseCheckpointError?.code === "PHASE_CHECKPOINT_DRIFT", state.phaseCheckpointError);
+    check(`${framework} external drift: no roles launched on resume`, readObservedEvents(repo).length === count, roleCounts(repo));
+  } finally { cleanup(repo, binDir); }
+}
+
+await checkExternalResumeDrift("standalone");
+
 // ── Case 1: implementer completes, stop before review → resume at Reviewer ──
 {
   const {repo, binDir} = setupMission("stage-resume-c1", "standalone_reviewer_hang", SINGLE_PHASE_TASKS);
@@ -514,6 +542,8 @@ function tasksText(repo) {
 if (process.platform === "win32") {
   console.log("test-phase-stage-resume (SpecKit cases S1-S9): SKIP — the speckit_* scenarios exist only in the POSIX fixture (fake-workflow-adapter.sh).");
 } else {
+
+await checkExternalResumeDrift("speckit");
 
 // ── S1 (SpecKit): implementer completes, stop before review → resume at Reviewer ──
 {

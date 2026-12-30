@@ -17,6 +17,131 @@ import {networkIsolationPrefix} from "./shell-guard.mjs";
 export const EXECUTION_ENVELOPE_SCHEMA = "autopilot-execution-envelope.v4";
 export const SANDBOX_HOME = "/workspace/scratch/.autopilot-home";
 
+const READ_ONLY_CACHE_TMPFS = "/tmp/autopilot-cache";
+const READ_ONLY_CACHE_ENV_DEFAULTS = Object.freeze({
+  GOCACHE: "/tmp/autopilot-cache/go",
+  PYTHONPYCACHEPREFIX: "/tmp/autopilot-cache/pycache",
+  RUFF_CACHE_DIR: "/tmp/autopilot-cache/ruff"
+});
+const VITE_CACHE_DIR_NAMES = Object.freeze([".vite-temp", ".vite"]);
+const SKIP_WORKSPACE_SCAN_DIRS = new Set([
+  ".git",
+  ".autopilot",
+  "node_modules",
+  "dist",
+  "build",
+  "coverage",
+  "out",
+  "target",
+  "vendor",
+  "__pycache__"
+]);
+
+function hasExplicitEnvSetting(key, extraEnv = {}, hostEnv = process.env) {
+  if (extraEnv && Object.prototype.hasOwnProperty.call(extraEnv, key)) {
+    const value = extraEnv[key];
+    if (value != null && String(value) !== "") return true;
+  }
+  const hostValue = hostEnv?.[key];
+  return typeof hostValue === "string" && hostValue.length > 0;
+}
+
+function listRealSubdirectories(dirPath) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, {withFileTypes: true});
+  } catch {
+    return [];
+  }
+  return entries
+    .filter(entry => !entry.isSymbolicLink() && entry.isDirectory() && !entry.name.startsWith(".") && !SKIP_WORKSPACE_SCAN_DIRS.has(entry.name))
+    .map(entry => entry.name)
+    .sort();
+}
+
+function validateRepoRelativeCacheDir(repoRealRoot, relComponents) {
+  if (!Array.isArray(relComponents) || relComponents.length === 0) return null;
+  let current = repoRealRoot;
+  for (const segment of relComponents) {
+    if (typeof segment !== "string" || !segment || segment === "." || segment === ".." || segment.includes("/") || segment.includes("\\")) {
+      return null;
+    }
+    current = path.join(current, segment);
+    let lst;
+    try {
+      lst = fs.lstatSync(current);
+    } catch {
+      return null;
+    }
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+  }
+  const expected = path.resolve(repoRealRoot, ...relComponents);
+  if (!isWithin(repoRealRoot, expected)) return null;
+  let real;
+  try {
+    real = fs.realpathSync(expected);
+  } catch {
+    return null;
+  }
+  if (real !== expected || !isWithin(repoRealRoot, real)) return null;
+  return {
+    relPosix: relComponents.join("/"),
+    hostRealPath: real,
+    sandboxPath: path.posix.join("/workspace/repository", ...relComponents)
+  };
+}
+
+function filterOutGitTrackedCacheDirs(repoRealRoot, validatedCandidates) {
+  if (!validatedCandidates.length) return [];
+  const cleanEnv = {...process.env, GIT_TERMINAL_PROMPT: "0"};
+  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR"]) {
+    delete cleanEnv[key];
+  }
+  let res;
+  try {
+    res = spawnSync("git", ["-C", repoRealRoot, "ls-files", "-z", "--", ...validatedCandidates.map(c => c.relPosix)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      shell: false,
+      timeout: 3000,
+      env: cleanEnv
+    });
+  } catch {
+    return validatedCandidates;
+  }
+  if (!res || res.error || res.status !== 0) return validatedCandidates;
+  const tracked = String(res.stdout || "").split("\0").filter(Boolean);
+  if (tracked.length === 0) return validatedCandidates;
+  return validatedCandidates.filter(cand => !tracked.some(file => file === cand.relPosix || file.startsWith(cand.relPosix + "/")));
+}
+
+function discoverReadOnlyViteCacheOverlays(repoRealRoot) {
+  const candidateComponents = [];
+  for (const cacheName of VITE_CACHE_DIR_NAMES) {
+    candidateComponents.push(["node_modules", cacheName]);
+  }
+  for (const topDir of listRealSubdirectories(repoRealRoot)) {
+    for (const cacheName of VITE_CACHE_DIR_NAMES) {
+      candidateComponents.push([topDir, "node_modules", cacheName]);
+    }
+    for (const subDir of listRealSubdirectories(path.join(repoRealRoot, topDir))) {
+      for (const cacheName of VITE_CACHE_DIR_NAMES) {
+        candidateComponents.push([topDir, subDir, "node_modules", cacheName]);
+      }
+    }
+  }
+  const seen = new Set();
+  const validated = [];
+  for (const components of candidateComponents) {
+    const valid = validateRepoRelativeCacheDir(repoRealRoot, components);
+    if (!valid || seen.has(valid.relPosix)) continue;
+    seen.add(valid.relPosix);
+    validated.push(valid);
+  }
+  validated.sort((a, b) => a.relPosix.localeCompare(b.relPosix));
+  return filterOutGitTrackedCacheDirs(repoRealRoot, validated);
+}
+
 export function normalizedExecutionSafetyPolicy(config = {}) {
   const configured = config?.capabilities?.execution_plane_safety || {};
   return {
@@ -235,7 +360,7 @@ export function buildExecutionEnvelope({repo, scratchDir = null, readOnly = fals
     if (fs.existsSync(userLibs)) extraLibraryDirs = [userLibs];
   }
   const resolvedBinary = resolveAgentBinary(binary);
-  const binaryIdentity = classifyBinary(resolvedBinary);
+  const binaryIdentity = classifyBinary(resolvedBinary, {includeDigest: false});
   const admission = binaryAdmission(binaryIdentity);
   if (!admission.admitted) {
     return {available: false, reason: admission.reason, detail: admission.detail, context, binary: null, args: [], cwd: repo, sandbox: null};
@@ -352,6 +477,16 @@ export function buildExecutionEnvelope({repo, scratchDir = null, readOnly = fals
   }
   bwrapArgs.push("--dir", "/workspace");
   bwrapArgs.push(readOnly ? "--ro-bind" : "--bind", repository, "/workspace/repository");
+  // Backlog #5 Layer A: for read-only envelopes, overlay narrowly scoped,
+  // pre-existing, non-symlink Vite/Vitest cache dirs (.vite-temp, .vite)
+  // with disposable --tmpfs mounts so Vitest/Vite writes do not hit EROFS on
+  // the read-only repo bind. Missing dirs are skipped silently (never
+  // creating mountpoints inside --ro-bind), symlinks and git-tracked paths
+  // are rejected, and node_modules/.cache is never blanket-overlaid.
+  const viteCacheOverlays = readOnly ? discoverReadOnlyViteCacheOverlays(repository) : [];
+  for (const overlay of viteCacheOverlays) {
+    bwrapArgs.push("--tmpfs", overlay.sandboxPath);
+  }
   if (scratch) {
     bwrapArgs.push("--dir", "/workspace/scratch", "--bind", scratch, "/workspace/scratch");
   } else {
@@ -488,6 +623,19 @@ export function buildExecutionEnvelope({repo, scratchDir = null, readOnly = fals
     for (const directory of parentDirectories(validatedRoMounts.map(m => m.sandbox))) bwrapArgs.push("--dir", directory);
     for (const mount of validatedRoMounts) bwrapArgs.push("--ro-bind", mount.host, mount.sandbox);
   }
+  const cacheEnvDefaults = {};
+  if (readOnly) {
+    bwrapArgs.push("--tmpfs", READ_ONLY_CACHE_TMPFS);
+    for (const cacheDir of Object.values(READ_ONLY_CACHE_ENV_DEFAULTS)) {
+      bwrapArgs.push("--dir", cacheDir);
+    }
+    for (const [key, defaultPath] of Object.entries(READ_ONLY_CACHE_ENV_DEFAULTS)) {
+      if (!hasExplicitEnvSetting(key, extraEnv, process.env)) {
+        cacheEnvDefaults[key] = defaultPath;
+        bwrapArgs.push("--setenv", key, defaultPath);
+      }
+    }
+  }
   bwrapArgs.push(
     "--setenv", "TMPDIR", "/workspace/scratch",
     "--remount-ro", "/",
@@ -505,7 +653,7 @@ export function buildExecutionEnvelope({repo, scratchDir = null, readOnly = fals
     binary: context.mechanism.binary,
     args: bwrapArgs,
     cwd: repository,
-    sandbox: {repository: "/workspace/repository", scratch: "/workspace/scratch", binary: sandboxBinary, providerEgress: null, browserCache: browserMounts, libraryMounts, playwrightModule, sharedCache, sharedCacheRg, sessionStores, credentialData, extraEnv: extraEnv && typeof extraEnv === "object" ? {...extraEnv} : {}, ...(allowDocker ? {allowDocker: true, dockerSocket, dockerBinDirs} : {})}
+    sandbox: {repository: "/workspace/repository", scratch: "/workspace/scratch", binary: sandboxBinary, readOnly: Boolean(readOnly), viteCacheOverlays: viteCacheOverlays.map(o => o.sandboxPath), cacheEnvDefaults, providerEgress: null, browserCache: browserMounts, libraryMounts, playwrightModule, sharedCache, sharedCacheRg, sessionStores, credentialData, extraEnv: extraEnv && typeof extraEnv === "object" ? {...extraEnv} : {}, ...(allowDocker ? {allowDocker: true, dockerSocket, dockerBinDirs} : {})}
   };
 }
 
@@ -589,6 +737,19 @@ export function mapEnvironmentIntoEnvelope(environment, envelope, repo, scratchD
       if (!existingEntries.includes(dir)) existingEntries.push(dir);
     }
     mapped[pathKey] = existingEntries.join(path.delimiter);
+  }
+  if (envelope.sandbox?.readOnly) {
+    for (const [key, defaultPath] of Object.entries(READ_ONLY_CACHE_ENV_DEFAULTS)) {
+      if (Object.prototype.hasOwnProperty.call(mapped, key) && mapped[key] !== "") continue;
+      if (hasExplicitEnvSetting(key, envelope.sandbox?.extraEnv, {})) continue;
+      if (typeof process.env[key] === "string" && process.env[key].length > 0) {
+        mapped[key] = [scratchDir ? path.resolve(scratchDir) : null, path.resolve(repo)]
+          .filter(Boolean)
+          .reduce((current, root) => replacePathPrefix(current, root, mapPathIntoEnvelope(root, envelope, repo, scratchDir)), process.env[key]);
+      } else {
+        mapped[key] = defaultPath;
+      }
+    }
   }
   if (envelope.sandbox?.extraEnv) {
     Object.assign(mapped, envelope.sandbox.extraEnv);
@@ -676,7 +837,7 @@ function parentDirectories(files) {
 }
 
 function binaryKind(binary) {
-  return classifyBinary(binary).kind;
+  return classifyBinary(binary, {includeDigest: false}).kind;
 }
 
 // Content-based classification. A file is only trusted as "native" when its
@@ -684,7 +845,7 @@ function binaryKind(binary) {
 // Every classification failure (missing target, unreadable file, broken
 // symlink, symlink cycle, truncated header) yields kind "unresolved" plus a
 // stable error code — callers MUST deny launch on any non-native result.
-export function classifyBinary(candidate) {
+export function classifyBinary(candidate, {includeDigest = true} = {}) {
   const requestedPath = path.resolve(String(candidate || ""));
   if (!requestedPath || requestedPath === ".") return unresolved("binary_target_missing", null);
   let linkStat = null;
@@ -747,7 +908,7 @@ export function classifyBinary(candidate) {
   function resolved(kind, linkPath, targetPath) {
     let contentDigest = null;
     try {
-      contentDigest = fileDigest(targetPath);
+      if (includeDigest !== false) contentDigest = fileDigest(targetPath);
     } catch {
       return {kind: BINARY_KINDS.unresolved, error: "binary_unreadable", symlinkPath: linkPath, resolvedTargetPath: null, contentDigest: null};
     }

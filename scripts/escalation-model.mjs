@@ -250,10 +250,36 @@ export function formatVerifierRepeatEscalationMessage({ finding, count, threshol
 // `minConsecutiveNotFixed` is `retries.escalate_after_not_fixed`: 1 keeps the
 // original behaviour (first not_fixed report escalates); 3 (the default) waits
 // for the same finding to be reported not fixed in three consecutive reviews.
+export function isEscalationUnavailableForScope(state, role = "implementer", scope = null) {
+  if (!isRecord(state)) return false;
+  if (scope && isRecord(state.budgetEscalations) && state.budgetEscalations[scope]?.unavailable) return true;
+  if (isRecord(state.escalationUnavailable)) {
+    if (scope && state.escalationUnavailable[scope]) return true;
+    const phaseIdx = state.phaseIndex != null ? Number(state.phaseIndex) : null;
+    const phaseNumber = phaseIdx != null && Number.isFinite(phaseIdx) ? phaseIdx + 1 : null;
+    const phaseName = state.currentPhase?.name || null;
+    const aliases = new Set([scope].filter(Boolean));
+    if (phaseIdx != null && Number.isFinite(phaseIdx)) {
+      aliases.add(`standalone:phase-${phaseIdx}`);
+      aliases.add(`standalone-phase:${phaseIdx}`);
+      aliases.add(`speckit-phase:${phaseIdx}`);
+    }
+    if (phaseName) aliases.add(`speckit:${phaseName}`);
+    for (const [key, entry] of Object.entries(state.escalationUnavailable)) {
+      if (!isRecord(entry)) continue;
+      if (role && entry.role && entry.role !== role) continue;
+      if (aliases.has(key)) return true;
+      if (phaseNumber != null && entry.phase != null && Number(entry.phase) === phaseNumber) return true;
+    }
+  }
+  return false;
+}
+
 export function scheduleEscalation(state, config, { role, scopeKey, source, previous, history = [], round = 2, effectiveFrom = null, minConsecutiveNotFixed = 1 } = {}) {
   // Round 1 has no earlier round to be stuck on.
   if (!(Number(round) >= 2)) return null;
   if (!isRecord(state) || !ESCALATION_ROLES.includes(role) || !scopeKey) return null;
+  if (isEscalationUnavailableForScope(state, role, scopeKey)) return null;
   const to = normalizeEscalationModel(config?.roles?.[role]?.escalation_model);
   if (!to) return null;
   const finding = stuckFinding(previous);
@@ -270,6 +296,7 @@ export function scheduleEscalation(state, config, { role, scopeKey, source, prev
 export function pendingEscalationModel(state, config, role) {
   const p = state?.escalationPending?.[role];
   if (!isRecord(p) || p.unavailable) return null;
+  if (isEscalationUnavailableForScope(state, role, p.scopeKey)) return null;
   // Removed from config mid-mission -> no escalation.
   return normalizeEscalationModel(config?.roles?.[role]?.escalation_model);
 }
@@ -302,6 +329,7 @@ export function endNoProgressRound(state) {
 // escalation_model, or when this scope already used its escalation.
 export function scheduleNoProgressEscalation(state, config, { role, scopeKey, taskId, consecutive, from } = {}) {
   if (!isRecord(state) || !role || !scopeKey) return null;
+  if (isEscalationUnavailableForScope(state, role, scopeKey)) return null;
   const to = normalizeEscalationModel(config?.roles?.[role]?.escalation_model);
   if (!to) return null;
   if (isRecord(state.noProgressEscalations) && state.noProgressEscalations[scopeKey]) return null;

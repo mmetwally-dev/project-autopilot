@@ -22,6 +22,13 @@
   blamed on the role. OAuth credential files (`claude` `.credentials.json`,
   `codex` `auth.json`) are mounted writable in the sandbox so token refreshes
   persist.
+- **Disposable tool caches.** Inside the read-only sandbox, Go, Python and Ruff caches go to a
+  temporary in-memory folder, and existing Vite/Vitest cache folders (`.vite`, `.vite-temp`) get a
+  throwaway overlay, so a reviewer's test run does not fail on a read-only filesystem. A reviewer
+  PASS that rests on a command that failed only for this reason is accepted once a later run of the
+  same command passed. Claude Code's own
+  scheduler lock (`.claude/scheduled_tasks.lock`) and files Autopilot itself wrote (for example a
+  project hook's CLI cache) are not blamed on a role or counted as mission drift.
 - **Scratch zone.** Read-only roles write temporary files (Playwright specs,
   screenshots, traces) in their own `scratch/` folder under `.autopilot/`;
   anything written elsewhere in the repository still counts as a violation.
@@ -34,6 +41,7 @@
   setup decides this from the runtime mode (no network inside WSL; with network
   in Windows Compatibility, which cannot isolate it) and prints its choice; on
   macOS it asks once whether gates may run without this isolation.
+- **Database hooks run on the host.** `tests.app_server.prepare_command` / `cleanup_command` are project-defined, run by the orchestrator on the host in the repo root with the project env (`env_file`/`env` plus `AP_MIGRATIONS_DIGEST`), outside the gate's network namespace; their output goes only to a redacted log in the mission folder.
 - **App server for the gate.** With `tests.app_server` set, the baseline check
   runs without starting it, and the gate starts the configured server (its own
   process group, free port) only for commands that need it (tests,

@@ -102,7 +102,7 @@ check("wiring: runFinalReviewSessions injects readRolloverDeadEnds for dead ends
   runFnSlice.includes("readRolloverDeadEnds(s,contScope)"));
 
 check("wiring: runFinalReviewSessions consumes continuation with role code_reviewer allowance",
-  runFnSlice.includes("consumeContinuation(s,c.policy,contScope,resolvePerRoleLimits(\"code_reviewer\",c.policy).continuationAllowance)"));
+  runFnSlice.includes("consumeContinuationLive(c,s,contScope,'code_reviewer')"));
 
 check("wiring: runFinalReviewSessions delegates next step to finalReviewNextStep",
   runFnSlice.includes("finalReviewNextStep({"));
@@ -128,7 +128,7 @@ check("wiring: runFinalReviewSessions clears continuation and note on PASS/FAIL 
   const speckitCallIdx = autopilotSrc.indexOf("runFinalReviewSessions(c,s,{site:\"speckit\"", speckitPromptIdx);
   check("wiring: SpecKit final review calls runFinalReviewSessions with site speckit", speckitCallIdx !== -1);
 
-  const speckitSlice = autopilotSrc.slice(speckitCallIdx, speckitCallIdx + 1500);
+  const speckitSlice = autopilotSrc.slice(speckitCallIdx, speckitCallIdx + 2600);
   check("wiring: SpecKit final review INCOMPLETE does not enter fix rounds (routes only on != PASS)",
     !speckitSlice.includes("INCOMPLETE treated as FAIL")
     && speckitSlice.includes("speckit mission-final review continuation chain")
@@ -140,7 +140,7 @@ check("wiring: runFinalReviewSessions clears continuation and note on PASS/FAIL 
   const earlyIdx = autopilotSrc.indexOf("site:\"standalone\",mission,requirements:missionRequirements,buildPrompt:()=>`${finalHandoff.text}${earlyFinalPassNotes");
   check("wiring: Standalone early final review calls runFinalReviewSessions with site standalone", earlyIdx !== -1);
 
-  const earlySlice = autopilotSrc.slice(earlyIdx, earlyIdx + 1500);
+  const earlySlice = autopilotSrc.slice(earlyIdx, earlyIdx + 2600);
   check("wiring: Standalone early final review INCOMPLETE does not enter fix rounds",
     !earlySlice.includes("INCOMPLETE treated as FAIL")
     && earlySlice.includes("standalone early final review continuation chain")
@@ -152,7 +152,7 @@ check("wiring: runFinalReviewSessions clears continuation and note on PASS/FAIL 
   const standaloneIdx = autopilotSrc.indexOf("site:\"standalone\",mission,requirements:missionRequirements,buildPrompt:()=>`${finalHandoff.text}${standaloneFinalPassNotes");
   check("wiring: Standalone mission-final review calls runFinalReviewSessions with site standalone", standaloneIdx !== -1);
 
-  const standaloneSlice = autopilotSrc.slice(standaloneIdx, standaloneIdx + 1500);
+  const standaloneSlice = autopilotSrc.slice(standaloneIdx, standaloneIdx + 2600);
   check("wiring: Standalone mission-final review INCOMPLETE does not enter fix rounds",
     !standaloneSlice.includes("INCOMPLETE treated as FAIL")
     && standaloneSlice.includes("standalone mission-final review continuation chain")

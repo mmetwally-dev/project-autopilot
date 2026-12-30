@@ -68,8 +68,8 @@ check("threading: review() accepts capEnabled and passes to relay",
 check("implementer: GSD loop relayAsync passes capEnabled:true",
   /relayAsync\("implementer"[\s\S]{0,800}?capEnabled:true\}\)/.test(src));
 
-check("implementer: Standalone + SpecKit loops and the final-review fix helper relay pass capEnabled:true (3 sites)",
-  count(/relay\("implementer",[^\n]*capEnabled:true/g) === 3);
+check("implementer: Standalone + SpecKit loops, final-review fix helper, and scoped gate repairs relay pass capEnabled:true (4 sites)",
+  count(/relay\("implementer",[^\n]*capEnabled:true/g) === 4);
 
 // ── Wrap-up path (Backlog #8): resume the same session for a note-writing
 // turn; the orchestrator fallback note is the failure/no-resume path ──
@@ -114,7 +114,7 @@ check("outcome: breach is observed to progress", /CAP_BREACH \| TYPE=/.test(src)
 
 // ── Continuation hooks (both per-task implement loops) ──
 check("loops: capped branch in both loops", count(/if\(taskImpl\.capped\)\{/g) === 2);
-check("loops: allowance consumed at all four continuation sites (2 capped + 2 attempted)", count(/consumeContinuation\(s,c\.policy,contScope\)/g) === 4);
+check("loops: allowance consumed at all four continuation sites (2 capped + 2 attempted)", count(/consumeContinuationLive\(c,s,contScope\)/g) === 4);
 check("loops: dead end recorded at all four continuation sites + standalone code_reviewer capped (031 P4.1) + standalone verifier capped (031 P4.2) + 2 voluntary (031 P4.3) + speckit code_reviewer capped (031 P5.1) + speckit verifier capped (031 P5.2) + 2 speckit voluntary (031 P5.3) + final review continuation (#13)", count(/recordRolloverDeadEnd\(s,contScope,/g) === 13);
 check("loops: exhaustion escalates not-converging (both frameworks)",
   src.includes('s.step="standalone_task_not_converging"') && src.includes('s.step="speckit_task_not_converging"'));
@@ -312,7 +312,7 @@ check("reset: completion clears the recorded continuation (no stale auto-target)
   // instead, so a stray or missing clear fails loudly:
   // - converge: after `checkpoint.roleProgress=committed.progress` (real run);
   // - carry: after `checkpoint.roleProgress=carryCommitted.progress` (replay).
-  const converge = [...src.matchAll(/checkpoint\.roleProgress=committed\.progress;[\s\S]{0,300}?clearTaskContinuation\(s,`task:(standalone|speckit):phase-/g)];
+  const converge = [...src.matchAll(/checkpoint\.roleProgress=committed\.progress;[\s\S]{0,800}?clearTaskContinuation\(s,`task:(standalone|speckit):phase-/g)];
   const carry = [...src.matchAll(/checkpoint\.roleProgress=carryCommitted\.progress;[\s\S]{0,200}?clearTaskContinuation\(s,`task:(standalone|speckit):phase-/g)];
   const pairs = [...src.matchAll(/clearTaskContinuation\(s,`task:([^`]+)`\);\s+clearRolloverDeadEnds\(s,`task:\1`\)/g)];
   const frameworks = (list) => JSON.stringify([...new Set(list.map((m) => m[1]))].sort());
@@ -364,7 +364,7 @@ check("incomplete: planning review paths now consume continuation instead of INC
 check("031 P4.1: standalone code_reviewer review() passes capEnabled (positional true, 1 site)",
   count(/reviewBudget\.timeoutMs,true[,)]/g) === 2);
 check("031 P4.1: code_reviewer capped branch consumes explicit continuationAllowance (4 sites: standalone capped + voluntary P4.3 + speckit capped P5.1 + speckit voluntary P5.3)",
-  count(/consumeContinuation\(s,c\.policy,contScope,resolvePerRoleLimits\('code_reviewer',c\.policy\)\.continuationAllowance\)/g) === 4);
+  count(/consumeContinuationLive\(c,s,contScope,'code_reviewer'\)/g) === 5);  // the 5th is the quote-style variant formerly matched separately
 check("031 P4.1: code_reviewer continuation scope is per-phase (standalone:phase code_reviewer)",
   src.includes("task:standalone:phase-${s.phaseIndex}:code_reviewer"));
 check("031 P4.1: standalone code_reviewer capped branch exists (1 site standalone, 2 total with P5.1)",
@@ -390,7 +390,7 @@ check("031 P4.1: standalone code_reviewer capped branch exists (1 site standalon
   check("031 P5.1: code_reviewer continuation scope is per-phase (speckit:phase code_reviewer)",
     src.includes("task:speckit:phase-${s.phaseIndex}:code_reviewer"));
   check("031 P5.1: speckit code_reviewer capped branch consumes explicit continuationAllowance",
-    /const contScope=`task:speckit:phase-\$\{s\.phaseIndex\}:code_reviewer`[\s\S]{0,500}?consumeContinuation\(s,c\.policy,contScope,resolvePerRoleLimits\('code_reviewer',c\.policy\)\.continuationAllowance\)/.test(speckitPart));
+    /const contScope=`task:speckit:phase-\$\{s\.phaseIndex\}:code_reviewer`[\s\S]{0,500}?consumeContinuationLive\(c,s,contScope,'code_reviewer'\)/.test(speckitPart));
   check("031 P5.1: speckit code_reviewer capped branch escalates as not-converging",
     /SpecKit code review did not converge after/.test(speckitPart)
     && speckitPart.includes('s.step="speckit_task_not_converging"'));
@@ -400,13 +400,13 @@ check("031 P4.1: standalone code_reviewer capped branch exists (1 site standalon
 {
   const standalonePart = src.split("async function runImplementation(c){")[0];
   const speckitPart = src.split("async function runImplementation(c){")[1] ?? "";
-  check("031 P5.2: speckit verifier relay passes capEnabled:true (1 site, speckit only)",
-    (speckitPart.match(/relayVerifierWithApp\([\s\S]{0,4000}?capEnabled:true/g) ?? []).length === 1
-    && (standalonePart.match(/relayVerifierWithApp\([\s\S]{0,4000}?capEnabled:true/g) ?? []).length === 1);
+  check("031 P5.2: speckit verifier relay passes capEnabled:true (1 site, speckit only; standalone + fast-gate sites = 3)",
+    (speckitPart.match(/relayVerifierWithApp\([\s\S]{0,4000}?capEnabled:\s*true/g) ?? []).length === 1
+    && (standalonePart.match(/relayVerifierWithApp\([\s\S]{0,4000}?capEnabled:\s*true/g) ?? []).length === 3);
   check("031 P5.2: verifier continuation scope is per-phase (speckit:phase verifier)",
     src.includes("task:speckit:phase-${s.phaseIndex}:verifier"));
   check("031 P5.2: speckit verifier capped branch consumes explicit continuationAllowance",
-    /const contScope=`task:speckit:phase-\$\{s\.phaseIndex\}:verifier`[\s\S]{0,500}?consumeContinuation\(s,c\.policy,contScope,resolvePerRoleLimits\('verifier',c\.policy\)\.continuationAllowance\)/.test(speckitPart));
+    /const contScope=`task:speckit:phase-\$\{s\.phaseIndex\}:verifier`[\s\S]{0,500}?consumeContinuationLive\(c,s,contScope,'verifier'\)/.test(speckitPart));
   check("031 P5.2: speckit verifier capped branch escalates as not-converging",
     /SpecKit verification did not converge after/.test(speckitPart)
     && speckitPart.includes('s.step="speckit_task_not_converging"'));
@@ -424,8 +424,8 @@ check("031 P4.1: standalone code_reviewer capped branch exists (1 site standalon
   check("031 P5.3: speckit voluntary stops record a dead end with reason incomplete (reviewer + verifier sites)",
     (speckitPart.match(/reason:"incomplete",used:null,limit:null,tail:deadEndTail\(\{summary:`(Code review|Verification) incomplete/g) ?? []).length === 2);
   check("031 P5.3: speckit review roles consume explicit continuationAllowance at capped + voluntary sites (2 each)",
-    (speckitPart.match(/consumeContinuation\(s,c\.policy,contScope,resolvePerRoleLimits\('code_reviewer',c\.policy\)\.continuationAllowance\)/g) ?? []).length === 2
-    && (speckitPart.match(/consumeContinuation\(s,c\.policy,contScope,resolvePerRoleLimits\('verifier',c\.policy\)\.continuationAllowance\)/g) ?? []).length === 2);
+    (speckitPart.match(/consumeContinuationLive\(c,s,contScope,'code_reviewer'\)/g) ?? []).length === 2
+    && (speckitPart.match(/consumeContinuationLive\(c,s,contScope,'verifier'\)/g) ?? []).length === 2);
   {
     const parts = speckitPart.split(/parseIncompleteSignal\((rv\.review \?\? rv|vv\.review \?\? vv)\)/).slice(1);
     check("031 P5.3: no failure-budget call inside either speckit voluntary stop block",
@@ -499,13 +499,13 @@ check("031 P4.1: standalone code_reviewer capped branch exists (1 site standalon
   // the SpecKit loop's function boundary.
   const standalonePart = src.split("async function runImplementation(c){")[0];
   const speckitPart = src.split("async function runImplementation(c){")[1] ?? "";
-  check("031 P4.2: verifier relay passes capEnabled:true (2 sites: standalone + speckit P5.2)",
-    count(/relayVerifierWithApp\([\s\S]{0,4000}?capEnabled:true/g) === 2
-    && /relayVerifierWithApp\([\s\S]{0,4000}?capEnabled:true/.test(standalonePart)
-    && /relayVerifierWithApp\([\s\S]{0,4000}?capEnabled:true/.test(speckitPart));
+  check("031 P4.2: verifier relay passes capEnabled:true (4 sites: standalone + speckit P5.2 + 2 fast-gate late-fix sites)",
+    count(/relayVerifierWithApp\([\s\S]{0,4000}?capEnabled:\s*true/g) === 4
+    && /relayVerifierWithApp\([\s\S]{0,4000}?capEnabled:\s*true/.test(standalonePart)
+    && /relayVerifierWithApp\([\s\S]{0,4000}?capEnabled:\s*true/.test(speckitPart));
 }
 check("031 P4.2: verifier capped branch consumes explicit continuationAllowance (4 sites: capped + voluntary P4.3 + speckit P5.2 + speckit voluntary P5.3)",
-  count(/consumeContinuation\(s,c\.policy,contScope,resolvePerRoleLimits\('verifier',c\.policy\)\.continuationAllowance\)/g) === 4);
+  count(/consumeContinuationLive\(c,s,contScope,'verifier'\)/g) === 4);
 check("031 P4.2: verifier continuation scope is per-phase (standalone:phase verifier)",
   src.includes("task:standalone:phase-${s.phaseIndex}:verifier"));
 check("031 P4.2: verifier capped branch exists (2 sites: standalone + speckit P5.2)",
@@ -592,7 +592,7 @@ check("031 P4.5: wrap-up note path stays the shared mission handoff path",
     callsWithOptions(standalonePlanningPart, 'relayAsync("planner",', PLANNER_OPTS).length >= 1);
   check("031 P6.2: planner capped branch calls the planning-continuation helper (capped trigger)",
     /if\(planner\.capped\)\{/.test(standalonePlanningPart)
-    && standalonePlanningPart.includes("handlePlanningContinuation(s,'planner',planner,'task:standalone:planning:planner',c.policy,'capped')"));
+    && standalonePlanningPart.includes("planningContinuationLive(c,s,'planner',planner,'task:standalone:planning:planner','capped')"));
   check("031 P6.2: planning-continuation helper imported (dead end recorded via the helper)",
     /from "\.\/planning-continuation\.mjs"/.test(src) && src.includes("handlePlanningContinuation"));
   check("031 P6.2: planner continuation scope uses the fixed planning taskRef (note path non-null via taskRef)",
@@ -606,7 +606,7 @@ check("031 P4.5: wrap-up note path stays the shared mission handoff path",
   check("031 P6b.1: planner voluntary stop checks parsePlanningIncompleteSignal on finalMessage",
     /parsePlanningIncompleteSignal\(planner\.finalMessage \?\? planner\)/.test(standalonePlanningPart));
   check("031 P6b.1: planner voluntary stop continuation uses the planning-continuation helper (incomplete trigger)",
-    standalonePlanningPart.includes("handlePlanningContinuation(s,'planner',planner,'task:standalone:planning:planner',c.policy,'incomplete')"));
+    standalonePlanningPart.includes("planningContinuationLive(c,s,'planner',planner,'task:standalone:planning:planner','incomplete')"));
   check("031 P6b.1: planner voluntary stop escalation records the continuation with the fixed planning taskRef",
     /stopped voluntarily as incomplete/.test(standalonePlanningPart)
     && /recordLastContinuation\(s,\{contScope,taskId:null,missionName:mission,taskRef:'standalone-planning-planner'\}\)/.test(standalonePlanningPart));
@@ -622,9 +622,9 @@ check("031 P4.5: wrap-up note path stays the shared mission handoff path",
     && !/stopOnNoProgress\(s,c,\{framework:"standalone",contScope,taskId:null,missionName:mission,taskRef:'standalone-planning-planner',touchedFiles(?!:planningNoProgressTouchedFiles)/.test(standalonePlanningPart));
   check("031 P6b.2: planner no-progress escalates with step standalone_planning_no_progress",
     (standalonePlanningPart.match(/step:"standalone_planning_no_progress"/g) ?? []).length >= 2);
-  const capIdx = standalonePlanningPart.indexOf("handlePlanningContinuation(s,'planner',planner,'task:standalone:planning:planner',c.policy,'capped')");
+  const capIdx = standalonePlanningPart.indexOf("planningContinuationLive(c,s,'planner',planner,'task:standalone:planning:planner','capped')");
   const capNoProg = standalonePlanningPart.indexOf("planningNoProgressTouchedFiles(file,tasksFile,contScope,s)");
-  const incIdx = standalonePlanningPart.indexOf("handlePlanningContinuation(s,'planner',planner,'task:standalone:planning:planner',c.policy,'incomplete')");
+  const incIdx = standalonePlanningPart.indexOf("planningContinuationLive(c,s,'planner',planner,'task:standalone:planning:planner','incomplete')");
   const incNoProg = standalonePlanningPart.lastIndexOf("planningNoProgressTouchedFiles(file,tasksFile,contScope,s)");
   check("031 P6b.2: planner no-progress checks run after the continuation check",
     capIdx !== -1 && incIdx !== -1 && capNoProg > capIdx && incNoProg > incIdx);
@@ -691,10 +691,10 @@ check("031 P4.5: wrap-up note path stays the shared mission handoff path",
     && callsWithOptions(src, 'relayAsync("plan_reviewer",', ["capEnabled:true"]).length === 4
     && count(/relay\("plan_reviewer",[^\n]*capEnabled:true/g) === 1);
   check("031 P7.1: plan_reviewer capped branch calls the planning-continuation helper (capped trigger, pre- and post-retry)",
-    (standalonePlanningPart.match(/handlePlanningContinuation\(s,'plan_reviewer',reviewResult,'task:standalone:planning:plan_reviewer',c\.policy,'capped'\)/g) ?? []).length === 2);
+    (standalonePlanningPart.match(/planningContinuationLive\(c,s,'plan_reviewer',reviewResult,'task:standalone:planning:plan_reviewer','capped'\)/g) ?? []).length === 2);
   check("031 P7.1: pre-helper capped check runs before the retry helper (capped marker never reaches the failure budget)",
-    standalonePlanningPart.indexOf("if(reviewResult.capped){") !== -1
-    && standalonePlanningPart.indexOf("if(reviewResult.capped){") < standalonePlanningPart.indexOf("resolvePlanningReviewAttempt(c,s,\"standalone-plan-review\""));
+    standalonePlanningPart.indexOf("if(isCappedPlanningOutcome(reviewResult)){") !== -1
+    && standalonePlanningPart.indexOf("if(isCappedPlanningOutcome(reviewResult)){") < standalonePlanningPart.indexOf("resolvePlanningReviewAttempt(c,s,\"standalone-plan-review\""));
   check("031 P7.1: plan_reviewer continuation scope uses the fixed planning taskRef (note path non-null via taskRef)",
     standalonePlanningPart.includes("task:standalone:planning:plan_reviewer")
     && (standalonePlanningPart.match(/recordLastContinuation\(s,\{contScope,taskId:null,missionName:mission,taskRef:'standalone-planning-plan_reviewer'\}\)/g) ?? []).length === 3);
@@ -717,8 +717,8 @@ check("031 P4.5: wrap-up note path stays the shared mission handoff path",
     && speckitPart.includes("cr=await runCappedReview(activeConfirmationPrompt,confirmationRelayOpts)")
     && speckitPart.includes("retry=deterministicRetry||await runCappedReview(reReviewPrompt,fullRoundRelayOpts())"));
   check("backlog#1: SpecKit gate reviewer handles capped + incomplete continuations",
-    /if\(result\.capped\)\{[\s\S]{0,300}?handleCappedPlanningResult\(\{c,s,framework:"speckit",role:"plan_reviewer"/.test(speckitPart)
-    && /parseIncompleteSignal\(result\.review \?\? result\)[\s\S]{0,300}?handleIncompletePlanningResult\(\{c,s,framework:"speckit",role:"plan_reviewer"/.test(speckitPart));
+    /if\(isCappedPlanningOutcome\(result\)\)\{[\s\S]{0,300}?handleCappedPlanningResult\(\{c,s,framework:"speckit",role:"plan_reviewer"/.test(speckitPart)
+    && /isIncompletePlanningOutcome\(result\)[\s\S]{0,300}?handleIncompletePlanningResult\(\{c,s,framework:"speckit",role:"plan_reviewer"/.test(speckitPart));
   check("backlog#1: SpecKit gate reviewer prompt carries continuation context and clears its note",
     speckitPart.includes('planningContinuationText(s,"speckit","plan_reviewer")')
     && speckitPart.includes('planningBudgetReminderFor(s,c,"plan_reviewer")')
@@ -752,18 +752,18 @@ check("031 P4.5: wrap-up note path stays the shared mission handoff path",
 // ── Mission 031 phase 7 task 7b.1: plan_reviewer voluntary early-stop continuation ──
 {
   const standalonePlanningPart = (src.split("async function runStandalonePlanning")[1] ?? "").split("async function runSpecKitPlanning")[0] ?? "";
-  check("031 P7b.1: plan_reviewer voluntary stop checks parseIncompleteSignal on the review result",
-    /parseIncompleteSignal\(reviewResult\.review \?\? reviewResult\)/.test(standalonePlanningPart));
+  check("031 P7b.1: plan_reviewer voluntary stop checks isIncompletePlanningOutcome on the review result",
+    /isIncompletePlanningOutcome\(reviewResult\)/.test(standalonePlanningPart));
   check("031 P7b.1: plan_reviewer voluntary stop continuation uses the planning-continuation helper (incomplete trigger)",
-    standalonePlanningPart.includes("handlePlanningContinuation(s,'plan_reviewer',reviewResult,'task:standalone:planning:plan_reviewer',c.policy,'incomplete')"));
+    standalonePlanningPart.includes("planningContinuationLive(c,s,'plan_reviewer',reviewResult,'task:standalone:planning:plan_reviewer','incomplete')"));
   check("031 P7b.1: plan_reviewer voluntary stop escalation records the continuation with the fixed planning taskRef",
     /stopped early \(incomplete\)/.test(standalonePlanningPart)
     && /recordLastContinuation\(s,\{contScope,taskId:null,missionName:mission,taskRef:'standalone-planning-plan_reviewer'\}\)/.test(standalonePlanningPart));
   {
-    const parts = standalonePlanningPart.split("parseIncompleteSignal(reviewResult.review ?? reviewResult)").slice(1);
+    const parts = standalonePlanningPart.split("isIncompletePlanningOutcome(reviewResult)").slice(1);
     check("031 P7b.1: no failure-budget call inside the plan_reviewer voluntary stop block",
       parts.length >= 1 && parts.every((p) => !p.slice(0, 2500).includes("failureBudget") && !p.slice(0, 2500).includes("recordFailureBudget(") && !p.slice(0, 2500).includes("enforceAttemptFailure")), parts.length);
-    const volIdx = standalonePlanningPart.indexOf("parseIncompleteSignal(reviewResult.review ?? reviewResult)");
+    const volIdx = standalonePlanningPart.indexOf("isIncompletePlanningOutcome(reviewResult)");
     const retryIdx = standalonePlanningPart.indexOf('resolvePlanningReviewAttempt(c,s,"standalone-plan-review"');
     const passIdx = standalonePlanningPart.indexOf('reviewResult.review?.decision==="PASS"', volIdx);
     check("031 P7b.1: plan_reviewer voluntary stop precedes retry helper and PASS/FAIL handling (INCOMPLETE skips FAIL routing)",
@@ -835,21 +835,21 @@ check("031 P4.5: wrap-up note path stays the shared mission handoff path",
 // says "4 planning sites (capped + incomplete per role)"; the 5th is the
 // plan_reviewer pre-retry capped site already pinned in P7.1.
 check("031 P10.3: 13 consumeContinuation call sites total (4 implementer + 5 code_reviewer + 4 verifier)",
-  count(/consumeContinuation\(s,c\.policy,contScope/g) === 13);
+  count(/(?<!function )consumeContinuationLive\(c,s,contScope/g) === 13);
 check("031 P10.3: 4 implementer sites use the bare allowance form",
-  count(/consumeContinuation\(s,c\.policy,contScope\)/g) === 4);
+  count(/consumeContinuationLive\(c,s,contScope\)/g) === 4);
 check("031 P10.3: 5 code_reviewer sites pass explicit continuationAllowance",
-  count(/consumeContinuation\(s,c\.policy,contScope,resolvePerRoleLimits\(["']code_reviewer["'],c\.policy\)\.continuationAllowance\)/g) === 5);
+  count(/consumeContinuationLive\(c,s,contScope,'code_reviewer'\)/g) === 5);
 check("031 P10.3: 4 verifier sites pass explicit continuationAllowance",
-  count(/consumeContinuation\(s,c\.policy,contScope,resolvePerRoleLimits\('verifier',c\.policy\)\.continuationAllowance\)/g) === 4);
+  count(/consumeContinuationLive\(c,s,contScope,'verifier'\)/g) === 4);
 check("031 P10.3: 12 handlePlanningContinuation call sites total (planner 2 + plan_reviewer 3 + 2 shared helpers + 5 standalone spec-stage sites (#7))",
-  count(/handlePlanningContinuation\(s,/g) === 12);
+  count(/(?<!function )planningContinuationLive\(c,s,/g) === 12);
 check("031 P10.3: planner capped + incomplete planning sites (1 each)",
-  count(/handlePlanningContinuation\(s,'planner',planner,'task:standalone:planning:planner',c\.policy,'capped'\)/g) === 1
-  && count(/handlePlanningContinuation\(s,'planner',planner,'task:standalone:planning:planner',c\.policy,'incomplete'\)/g) === 1);
+  count(/planningContinuationLive\(c,s,'planner',planner,'task:standalone:planning:planner','capped'\)/g) === 1
+  && count(/planningContinuationLive\(c,s,'planner',planner,'task:standalone:planning:planner','incomplete'\)/g) === 1);
 check("031 P10.3: plan_reviewer capped x2 (pre/post-retry) + incomplete x1 planning sites",
-  count(/handlePlanningContinuation\(s,'plan_reviewer',reviewResult,'task:standalone:planning:plan_reviewer',c\.policy,'capped'\)/g) === 2
-  && count(/handlePlanningContinuation\(s,'plan_reviewer',reviewResult,'task:standalone:planning:plan_reviewer',c\.policy,'incomplete'\)/g) === 1);
+  count(/planningContinuationLive\(c,s,'plan_reviewer',reviewResult,'task:standalone:planning:plan_reviewer','capped'\)/g) === 2
+  && count(/planningContinuationLive\(c,s,'plan_reviewer',reviewResult,'task:standalone:planning:plan_reviewer','incomplete'\)/g) === 1);
 
 // ── Mission 039 task 1.1: standalone review roles inject dead-ends + handoff note ──
 {

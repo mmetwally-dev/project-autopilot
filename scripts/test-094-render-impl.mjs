@@ -87,7 +87,8 @@ const bar = (p, m) => "+".repeat(p) + "-".repeat(m);
   has("implementer row", "06-implementer       muse-spark-1.3  T1.1                COMPLETED       6      22.6K    41.5K   00:02:42  09-29 00:02");
   has("phase review row", "08-code_reviewer     opus-5.5        T1.1 > T1.2         APPROVED        3      21.9K    28.7K   00:02:30  00:13        phase review");
   has("gate row", "GATE (orchestrator)  -               T1.1 > T1.2         PASS            -      -        -       00:02:15  00:16        full test suite (node scripts/test-all.mjs --skip-live) · 204/204 runs passed");
-  has("verifier row", "09-verifier          nemotron-3      T1.1 > T1.2         APPROVED        24     58.7K    373.4K  00:12:09  00:18        phase verify · ⚠ high usage (373.4K of 500K cap)");
+  has("verifier row", "09-verifier          nemotron-3      T1.1 > T1.2         APPROVED        24     58.7K    373.4K  00:12:09  00:18        phase verify");
+  check("example: weighted over cap but context low -> no cap warning", !report.includes("373.4K of 500K cap") && !report.split("\n").find((l) => l.includes("09-verifier"))?.includes("⚠"), report);
 
   has("capped status", "CAPPED (23/22)");
   has("capped session note", "session 1 of 6");
@@ -99,7 +100,7 @@ const bar = (p, m) => "+".repeat(p) + "-".repeat(m);
   has("verifier findings + note", "phase verify · 2 findings · ⚠ read refused /tmp/opencode/…");
 
   check("no PENDING rows", !report.includes("PENDING"));
-  has("running note", "finding 1 · session 1 of 6");
+  has("running note (no session text on first session)", "finding 1"); check("running note has no session 1 of 6", !report.includes("finding 1 · session 1 of 6"));
 
   // running marker `›` in the left margin, no `<- CURRENT` anywhere (rule 9)
   const runningLine = report.split("\n").find((l) => l.includes("› 17-implementer"));

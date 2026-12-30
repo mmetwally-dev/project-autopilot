@@ -382,7 +382,7 @@ async function main() {
       evalFn.includes("baselineKey:phaseBaselineKey") &&
       !evalFn.includes("baselineKey:missionBaselineKey") &&
       !evalFn.includes("allowBaselineEscalation") &&
-      evalFn.includes("scopedDeltaChunks(repo,missionBaselineKey,") &&
+      evalFn.includes("scopedDeltaChunksForState(repo,missionBaselineKey,s,") &&
       evalFn.includes("filterMissionDeltaFromBaselineSplit({baselineSplit,missionDeltaFiles})") &&
       evalFn.includes("classifyFailuresByMissionKnownList(") &&
       evalFn.includes("formatMissionKnownFailuresNotice(") &&
@@ -405,7 +405,7 @@ async function main() {
     const standaloneExonerated = auto.indexOf('if(redGate?.classification==="BASELINE_EXONERATED"){\n          clearFailedGate(s,phaseKey);', standaloneEval);
     const speckitExonerated = auto.indexOf('if(redGate?.classification==="BASELINE_EXONERATED"){\n          clearFailedGate(s,speckitPhaseFeedbackKey(s.phaseIndex));', speckitEval);
     check("e: both standalone and SpecKit (plus shared handleFailedGateBeforeImplementer) handle BASELINE_EXONERATED",
-      exoneratedCount === 4 && sharedExonerated > 0 && sharedRecordedExonerated > sharedExonerated && standaloneExonerated > standaloneEval && speckitExonerated > speckitEval,
+      exoneratedCount === 5 && sharedExonerated > 0 && sharedRecordedExonerated > sharedExonerated && standaloneExonerated > standaloneEval && speckitExonerated > speckitEval,
       { exoneratedCount, sharedExonerated, sharedRecordedExonerated, standaloneExonerated, speckitExonerated });
   }
 

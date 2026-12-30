@@ -1,4 +1,5 @@
 import {spawn, spawnSync} from 'node:child_process';
+import os from 'node:os';
 import {spawnAgent, spawnAgentSync} from './agent-process.mjs';
 import {adapterDriver} from './adapter-drivers.mjs';
 import {resolveAdapterTransport} from './adapter-transport.mjs';
@@ -453,11 +454,12 @@ function normalizeCodexModels(result){
   return data.map(m=>({
     id: m.slug || m.id || m.model || m.name,
     label: m.displayName || m.name || m.slug || m.id || m.model,
-    reasoning: normalizeReasoning(m.supportedReasoningEfforts || m.supported_reasoning_efforts)
+    reasoning: normalizeReasoning(m.supportedReasoningEfforts || m.supported_reasoning_efforts),
+    ...(m.hidden === true ? {hidden: true} : {})
   })).filter(m=>m.id);
 }
 
-function discoverFromCodexAppServer(binary, deadline){
+function discoverFromCodexAppServer(binary, deadline, {includeHidden = false} = {}){
   if(!deadline) deadline = newDeadline(modelDiscoveryTimeoutMs());
   return new Promise(resolve => {
     const child = spawnAgent(binary,['app-server','--stdio'],{encoding:'utf8',stdio:['pipe','pipe','ignore']});
@@ -476,28 +478,138 @@ function discoverFromCodexAppServer(binary, deadline){
       resolve(result);
     };
     child.stdin.on('error',()=>{});
-    let buffer=''; const replies=[];
+    let buffer='';
+    let expectedId = 2;
+    let settledCount = 0;
+    const items = [];
+    const seenCursors = new Set();
+    const sendList = (id, cursor = null) => {
+      const params = {includeHidden: Boolean(includeHidden)};
+      if(cursor) params.cursor = cursor;
+      child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method:'model/list',params})+'\n');
+    };
     child.stdout.on('data',chunk=>{
       buffer+=chunk.toString();
       let idx;
       while((idx=buffer.indexOf('\n'))>=0){
         const line=buffer.slice(0,idx); buffer=buffer.slice(idx+1);
-        try{ const msg=JSON.parse(line); replies.push(msg); }catch{}
-      }
-      const modelReply=replies.find(x=>x?.id===2 && x?.result);
-      if(modelReply){
-        const items=normalizeCodexModels(modelReply);
+        let msg;
+        try{ msg=JSON.parse(line); }catch{ continue; }
+        if(msg?.id !== expectedId) continue;
+        settledCount += 1;
+        if(msg.error || !msg.result){
+          finish({items:[], status: settledCount > 1 ? 'error' : 'unsupported'});
+          return;
+        }
+        items.push(...normalizeCodexModels(msg));
+        const nextCursor = msg.result?.nextCursor ?? msg.nextCursor ?? null;
+        if(typeof nextCursor === 'string' && nextCursor.length > 0 && !seenCursors.has(nextCursor)){
+          seenCursors.add(nextCursor);
+          expectedId += 1;
+          try{ sendList(expectedId, nextCursor); }
+          catch{ finish({items:[], status:'error'}); }
+          return;
+        }
         finish({items, status:items.length ? 'reported' : 'unsupported'});
+        return;
       }
     });
     child.on('error',()=>finish({items:[], status:'error'}));
-    child.on('exit',()=>{ if(!replies.find(x=>x?.id===2)) finish({items:[], status:'unsupported'}); });
+    child.on('exit',()=>{
+      if(!done) finish({items:[], status: settledCount > 0 ? 'error' : 'unsupported'});
+    });
     try{
       child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{clientInfo:{name:'project-autopilot',version:'10.2.0'}}})+'\n');
       child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'initialized',params:{}})+'\n');
-      child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'model/list',params:{includeHidden:false}})+'\n');
+      sendList(expectedId);
     }catch{ finish({items:[], status:'unsupported'}); }
   });
+}
+
+const CODEX_PROBE_MODEL_NOT_FOUND_RE = /\bmodel_not_found\b|model.{0,30}(?:not found|does not exist|not available|unavailable|not supported|unsupported|unknown|invalid)|invalid.{0,20}model|unknown model|unsupported model|\b404\b/i;
+const CODEX_PROBE_QUOTA_RE = /usage limit|rate limit|too many requests|quota|\b429\b/i;
+const CODEX_PROBE_AUTH_RE = /\b401\b|unauthoriz|not.{0,15}(?:logged in|authenticated)|auth.{0,15}(?:required|failed|missing)|api key|\blogin\b/i;
+const CODEX_PROBE_NETWORK_RE = /network|econnrefused|enotfound|etimedout|eai_again|ehostunreach|enetunreach|socket|tls|ssl|reconnecting|stream disconnected|connection (?:failed|reset|closed|refused)|\b502\b|\b503\b|\b504\b/i;
+
+export async function probeCodexModel(adapter, model, {timeoutMs} = {}){
+  const rawTimeout = Number(process.env.AP_CODEX_MODEL_PROBE_TIMEOUT_MS);
+  const ms = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.floor(timeoutMs)
+    : (Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.floor(rawTimeout) : modelDiscoveryTimeoutMs());
+  const transport = resolveAdapterTransport({
+    driver: adapterDriver('codex'),
+    request: {
+      binary: adapter?.binary || 'codex',
+      cwd: os.tmpdir(),
+      mode: 'read_only',
+      model,
+      stdin: 'Reply with OK\n'
+    }
+  });
+  if(!transport.available){
+    return {status:'inconclusive', reason:transport.reason || 'transport_unavailable'};
+  }
+  const deadline = newDeadline(ms);
+  const r = await new Promise(resolve => {
+    const child = spawnAgent(transport.invocation.binary, transport.invocation.args, {
+      cwd: os.tmpdir(),
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    let done = false;
+    const timer = setTimeout(() => {
+      if(done) return;
+      done = true;
+      killTree(child);
+      resolve({status:null, stdout:'', stderr:'', timedOut:true});
+    }, remaining(deadline));
+    let stdout = '';
+    let stderr = '';
+    if(child.stdout) child.stdout.on('data', d => { stdout += String(d); });
+    if(child.stderr) child.stderr.on('data', d => { stderr += String(d); });
+    const finish = (code, err = null) => {
+      if(done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({status:code, stdout, stderr, timedOut:false, error:err});
+    };
+    child.on('error', err => finish(null, err));
+    child.on('exit', code => finish(code, null));
+    try{
+      if(child.stdin){
+        child.stdin.on('error', () => {});
+        child.stdin.write(transport.stdin || 'Reply with OK\n');
+        child.stdin.end();
+      }
+    }catch{}
+  });
+  if(r.timedOut) return {status:'inconclusive', reason:'timeout'};
+  if(r.error) return {status:'inconclusive', reason:r.error.message || 'spawn_error'};
+
+  const eventMessages = [];
+  let sawTurnFailed = false;
+  for(const ev of jsonLines(r.stdout)){
+    if(!ev || typeof ev !== 'object') continue;
+    if(ev.type === 'turn.failed'){
+      sawTurnFailed = true;
+      const msg = typeof ev.error?.message === 'string' ? ev.error.message : (typeof ev.message === 'string' ? ev.message : '');
+      if(msg) eventMessages.push(msg);
+    } else if(ev.type === 'error' && typeof ev.message === 'string'){
+      eventMessages.push(ev.message);
+    }
+  }
+  const combined = [...eventMessages, r.stderr || '', r.stdout || ''].filter(Boolean).join('\n');
+  if(r.status === 0 && !sawTurnFailed && !CODEX_PROBE_MODEL_NOT_FOUND_RE.test(combined)){
+    return {status:'ok', reason:null};
+  }
+  const firstReason = eventMessages[0] || String(r.stderr || '').trim().split(/\r?\n/)[0] || `exit ${r.status}`;
+  if(CODEX_PROBE_MODEL_NOT_FOUND_RE.test(combined)){
+    return {status:'not_found', reason:firstReason};
+  }
+  if(CODEX_PROBE_QUOTA_RE.test(combined)) return {status:'inconclusive', reason:'quota'};
+  if(CODEX_PROBE_AUTH_RE.test(combined)) return {status:'inconclusive', reason:'auth'};
+  if(CODEX_PROBE_NETWORK_RE.test(combined)) return {status:'inconclusive', reason:'network'};
+  return {status:'not_found', reason:firstReason};
 }
 
 /**
@@ -514,7 +626,7 @@ function catalogStatus(items, status){
   return items;
 }
 
-export async function discoverModelCatalog(meta, {timeoutMs = modelDiscoveryTimeoutMs()} = {}){
+export async function discoverModelCatalog(meta, {timeoutMs = modelDiscoveryTimeoutMs(), includeHidden = false} = {}){
   const binary=meta.binary; const kind=meta.model_discovery;
   const deadline = newDeadline(timeoutMs);
   try{
@@ -524,7 +636,7 @@ export async function discoverModelCatalog(meta, {timeoutMs = modelDiscoveryTime
       const cursor=await discoverFromCursor(binary, deadline);
       result={items:cursor.items.map(id=>({id,label:id,reasoning:[],variants:[]})), status:cursor.status};
     }
-    else if(kind==='codex_app_server') result=await discoverFromCodexAppServer(binary, deadline);
+    else if(kind==='codex_app_server') result=await discoverFromCodexAppServer(binary, deadline, {includeHidden});
     else if(kind==='antigravity_models') result=await discoverAntigravityModels(binary, deadline);
     else result={items:[], status:'unsupported'};
     return catalogStatus(result.items, result.status);

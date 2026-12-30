@@ -222,7 +222,7 @@ await test("classifyBaselineRun labels infra failures (app server, shell blocked
   // Even if acceptAvailable were true (Part 4), infra failures must NEVER offer option 2 or "Choose one:"
   const msg = formatBaselineStopMessage(classified, { acceptAvailable: true });
   assert.ok(msg.includes("BASELINE CHECK: 3 checks already fail before the mission starts (list below)."));
-  assert.ok(msg.includes("  Fix them first, then run: ap run   (Recommended)"));
+  assert.ok(msg.includes("  Fix them, commit the fixes, then run: ap run   (Recommended)"));
   assert.ok(!msg.includes("Choose one:"), "one-choice infra message must not include Choose one:");
   assert.ok(!msg.includes("--accept-baseline"), "infra failure must never offer --accept-baseline");
   assert.ok(msg.includes("[infrastructure] app server did not start"));
@@ -247,14 +247,14 @@ await test("formatBaselineStopMessage omits Choose one in Part 1, keeps two choi
     results: [{ command: "npx tsc --noEmit -p tsconfig.e2e.json", ok: false, exitCode: 2, tail: tsLog }],
   });
   const msgPart1 = formatBaselineStopMessage(classified, { acceptAvailable: false });
-  assert.ok(msgPart1.includes("BASELINE CHECK: 1 checks already fail before the mission starts (list below).\n  Fix them first, then run: ap run   (Recommended)"));
+  assert.ok(msgPart1.includes("BASELINE CHECK: 1 checks already fail before the mission starts (list below).\n  Fix them, commit the fixes, then run: ap run   (Recommended)"));
   assert.ok(!msgPart1.includes("Choose one:"), "Part 1 one-choice message must not include Choose one:");
   assert.ok(!msgPart1.includes("--accept-baseline"), "Part 1 must not list option 2");
   assert.ok(msgPart1.includes("tests/e2e/expiry-popup-multitab.spec.ts:12 TS2339"));
   assert.ok(msgPart1.includes("+1 more"));
 
   const msgPart4 = formatBaselineStopMessage(classified, { acceptAvailable: true });
-  assert.ok(msgPart4.includes("Choose one:\n  1) Fix them first, then run: ap run   (Recommended)\n  2) Continue with the old failures: ap run --accept-baseline"));
+  assert.ok(msgPart4.includes("Choose one:\n  1) Fix them, commit the fixes, then run: ap run   (Recommended)\n  2) Continue with the old failures: ap run --accept-baseline"));
 });
 
 // 7. parseRunArgs recognizes --accept-baseline
@@ -393,7 +393,7 @@ await test("red baseline stops before planning with ESCALATED/baseline_red + REP
       assert.equal(s.step, "baseline_red");
       assert.equal(s.baselineCheck.status, "failed");
       assert.ok(stopMsg.includes("BASELINE CHECK: 1 checks already fail before the mission starts (list below)."));
-      assert.ok(stopMsg.includes("1) Fix them first, then run: ap run   (Recommended)"));
+      assert.ok(stopMsg.includes("1) Fix them, commit the fixes, then run: ap run   (Recommended)"));
       assert.ok(stopMsg.includes("2) Continue with the old failures: ap run --accept-baseline"));
 
       const reportMd = fs.readFileSync(path.join(missionDir, "REPORT.md"), "utf8");
@@ -715,7 +715,7 @@ await test("WATCH-REPORT renders BASELINE CHECK STAGE for running, passed, faile
   assert.ok(failedReport.includes("Failing before the mission starts:"));
   assert.ok(failedReport.includes("npm run build → src/a.ts:12 TS2339, src/a.ts:15 TS2339, src/a.ts:20 TS2339, +1 more"));
   assert.ok(failedReport.includes("BASELINE CHECK: 1 checks already fail before the mission starts (list below)."));
-  assert.ok(failedReport.includes("1) Fix them first, then run: ap run   (Recommended)"));
+  assert.ok(failedReport.includes("1) Fix them, commit the fixes, then run: ap run   (Recommended)"));
   assert.ok(failedReport.includes("2) Continue with the old failures: ap run --accept-baseline"));
 
   // 9d. SKIPPED
@@ -863,7 +863,59 @@ await test("completed failed check is never reused: ap run on same tree re-runs 
   }
 });
 
-// 11. Structural verification: both loops (standalone + SpecKit) are wired in autopilot.mjs
+// 11. Backlog #7: baseline_red resume with a committed fix (HEAD moved) still reuses passed checks
+await test("baseline_red resume after committing a fix (HEAD moved) reuses passed checks", () => {
+  const dir = makeTempDir();
+  try {
+    initGitRepo(dir);
+    fs.writeFileSync(path.join(dir, "src-pass.mjs"), "export const ok = true;\n");
+    fs.writeFileSync(path.join(dir, "src-fix.mjs"), "export const fixed = false;\n");
+    fs.writeFileSync(path.join(dir, "check-pass.mjs"), "import fs from 'node:fs'; fs.mkdirSync('.autopilot', { recursive: true }); fs.appendFileSync('.autopilot/runs.log', 'pass\\n'); process.exit(0);\n");
+    fs.writeFileSync(path.join(dir, "check-fix.mjs"), "import fs from 'node:fs'; import { fixed } from './src-fix.mjs'; fs.mkdirSync('.autopilot', { recursive: true }); fs.appendFileSync('.autopilot/runs.log', 'fix\\n'); if (!fixed) { console.error('src-fix.mjs(1,1): error TS2322: bad'); process.exit(2); } process.exit(0);\n");
+    execFileSync("git", ["add", "-A"], { cwd: dir });
+    execFileSync("git", ["commit", "-q", "-m", "add checks"], { cwd: dir });
+
+    runInTempRepo(dir, `
+      const missionDir = path.join(repo, ".autopilot", "missions", "009-committed-fix");
+      fs.mkdirSync(missionDir, { recursive: true });
+
+      const c = { gates: { network_isolation: false, commands: ["node check-pass.mjs", "node check-fix.mjs"] } };
+      const s = { mission: "009-committed-fix", missionDir, phase: "planning", command: { name: "run", stopAfter: null }, baselineCheck: { status: "pending" } };
+
+      const r1 = await runMissionBaselineCheck(c, s, {
+        resumePhase: "planning",
+        stage: null,
+        saveStateFn: () => {},
+        refreshFn: () => {},
+        failFn: () => {},
+      });
+      assert.equal(r1.ok, false);
+      assert.equal(s.step, "baseline_red");
+
+      // Operator fixes src-fix.mjs and commits BEFORE running ap run (HEAD advances)
+      const { execFileSync: gitExec } = await import("node:child_process");
+      fs.writeFileSync(path.join(repo, "src-fix.mjs"), "export const fixed = true;\\n");
+      gitExec("git", ["add", "src-fix.mjs"], { cwd: repo });
+      gitExec("git", ["commit", "-q", "-m", "fix baseline"], { cwd: repo });
+
+      const r2 = await runMissionBaselineCheck(c, s, {
+        resumePhase: "planning",
+        stage: null,
+        saveStateFn: () => {},
+        refreshFn: () => {},
+        failFn: (m) => { throw new Error("unexpected fail: " + m); },
+      });
+      assert.equal(r2.ok, true);
+      assert.equal(s.baselineCheck.status, "passed");
+      const log = fs.readFileSync(path.join(repo, ".autopilot", "runs.log"), "utf8").trim().split(/\\r?\\n/);
+      assert.deepEqual(log, ["pass", "fix", "fix"], "committed fix moved HEAD but passed check was reused");
+    `);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// 12. Structural verification: both loops (standalone + SpecKit) are wired in autopilot.mjs
 await test("both loops (standalone and SpecKit) have pre-planning and pre-implementation baseline check wiring", () => {
   const src = fs.readFileSync(new URL("./autopilot.mjs", import.meta.url), "utf8");
   const calls = src.match(/await runMissionBaselineCheck\(/g) || [];

@@ -60,7 +60,7 @@ try {
       run({ dir: dir73, id: "73-implementer-36ac7026", dirName: "73-implementer-36ac7026", role: "implementer", phase: "4", attempt: "1", taskRef: "T4.1", status: "capped", sessionNumber: 1, resolvedModel: "nemotron-3-ultra-free", started_at: "2026-10-19T20:42:00+03:00" }),
     ]);
     const report = renderImplementationStage(model);
-    check("f2a: failed row keeps session first then the reason", report.includes("session 1 of 6 · rate limited → nemotron-3-ultra-free"), report);
+    check("f2a: failed row keeps session first then the reason", report.includes("rate limited → nemotron-3-ultra-free") && !report.includes("session 1 of 6 · rate limited"), report);
     check("f2a: helper returns the arrow reason", failureReasonText(model.runs[0], model.runs) === "rate limited → nemotron-3-ultra-free", failureReasonText(model.runs[0], model.runs));
     check("f2a: capped next row has no failure reason", failureReasonText(model.runs[1], model.runs) === null, failureReasonText(model.runs[1], model.runs));
   }
@@ -80,7 +80,7 @@ try {
       run({ dir: dirB, id: "b-implementer-bbbb2222", dirName: "b-implementer-bbbb2222", role: "implementer", phase: "1", attempt: "1", taskRef: "T1.1", status: "capped", sessionNumber: 1, resolvedModel: "muse", started_at: "2026-10-19T20:42:00+03:00" }),
     ]);
     const report = renderImplementationStage(model);
-    check("f2a: same-model next shows the class without an arrow", report.includes("session 1 of 6 · rate limited") && !report.includes("session 1 of 6 · rate limited →"), report);
+    check("f2a: same-model next shows the class without an arrow", report.includes("rate limited") && !report.includes("rate limited →"), report);
     check("f2a: helper has no arrow for a same-model next", failureReasonText(model.runs[0], model.runs) === "rate limited", failureReasonText(model.runs[0], model.runs));
   }
 

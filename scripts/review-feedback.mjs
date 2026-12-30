@@ -35,14 +35,16 @@ export const MAX_FINDINGS = 20;
 export const MAX_FINDING_CHARS = 1000;
 export const MAX_CORRECTION_CHARS = 700;
 export const MAX_TOTAL_CHARS = 10000;
+export const MAX_COMPLETE_GATE_FINDINGS = 500;
+export const MAX_COMPLETE_GATE_TOTAL_CHARS = 250000;
 
 // Backlog #9 / #8: defect pattern instruction for reviewer/verifier and implementer
 export const REVIEW_DEFECT_PATTERN_INSTRUCTION =
-  "When you find a defect, search the phase's changed files for the same pattern and list EVERY location as its own finding in this verdict; if the defect is a weak rule in a check (such as an arbitrary size, length, or file-type limit that lets bad input through), report the root flaw and every boundary of it in ONE finding with the correction for the whole rule rather than one edge case per round";
+  "When you find a defect, search the phase's changed files for the same pattern and list EVERY location as its own finding in this verdict; if the defect is a weak rule in a check (such as an arbitrary size, length, or file-type limit that lets bad input through), report the root flaw and every boundary of it in ONE finding with the correction for the whole rule rather than one edge case per round. When a finding says a list, inventory or set of files, tests or usages is incomplete or missed occurrences, run the search yourself (grep the changed symbol, route, column or contract across tests/ and source) and put EVERY hit in that one finding, not examples.";
 export const DEFECT_PATTERN_REVIEW_INSTRUCTION = REVIEW_DEFECT_PATTERN_INSTRUCTION;
 
 export const DEFECT_PATTERN_FIX_INSTRUCTION =
-  "fix this pattern everywhere it occurs in the phase's files, not only at the cited line, and fix the underlying rule rather than adding another limit that only covers the named case";
+  "fix this pattern everywhere it occurs in the phase's files, not only at the cited line, and fix the underlying rule rather than adding another limit that only covers the named case; when a finding says a list, inventory or set of files or usages is incomplete, re-derive the whole inventory by search (grep the changed contracts across the repo) and fix every hit, not only the files the finding names";
 export const IMPLEMENTER_DEFECT_PATTERN_INSTRUCTION = DEFECT_PATTERN_FIX_INSTRUCTION;
 
 // Backlog #11: root-flaw rule and matching fix rule for plan/spec reviews
@@ -107,16 +109,23 @@ export function renderFinding(finding, {clamped = true} = {}) {
 //
 // Non-arrays yield [], unusable entries are dropped, and both the per-finding
 // and whole-list budgets are enforced here so no caller can bypass them.
-export function normalizeFindingsWithSource(raw) {
+export function normalizeFindingsWithSource(raw, options = {}) {
   if (!Array.isArray(raw)) return [];
+  const completeInventory = options?.completeInventory === true;
+  const maxFindings = Number.isInteger(options?.maxFindings) && options.maxFindings > 0
+    ? options.maxFindings
+    : (completeInventory ? MAX_COMPLETE_GATE_FINDINGS : MAX_FINDINGS);
+  const maxTotalChars = Number.isInteger(options?.maxTotalChars) && options.maxTotalChars > 0
+    ? options.maxTotalChars
+    : (completeInventory ? MAX_COMPLETE_GATE_TOTAL_CHARS : MAX_TOTAL_CHARS);
   const {implementationFindings} = splitManualCheckFindings(raw);
   const out = [];
   let total = 0;
   for (const entry of implementationFindings) {
-    if (out.length >= MAX_FINDINGS) break;
+    if (out.length >= maxFindings) break;
     const rendered = renderFinding(entry);
     if (!rendered) continue;
-    if (total + rendered.length > MAX_TOTAL_CHARS) break;
+    if (total + rendered.length > maxTotalChars) break;
     total += rendered.length;
     out.push({text: rendered, raw: entry});
   }
@@ -125,8 +134,8 @@ export function normalizeFindingsWithSource(raw) {
 
 // Bounded, fail-closed normalization. Byte-identical output to the original
 // hand-rolled loop — the rules above are unchanged, only hoisted.
-export function normalizeFindings(raw) {
-  return normalizeFindingsWithSource(raw).map(entry => entry.text);
+export function normalizeFindings(raw, options = {}) {
+  return normalizeFindingsWithSource(raw, options).map(entry => entry.text);
 }
 
 function isAutomaticEntry(entry) {
@@ -149,7 +158,8 @@ function tagAutomaticText(text) {
 // `source: "automatic"` to produce a mixed reviewer+automatic set.
 export function saveReviewFeedback(state, key, findings, options = {}) {
   if (!state || typeof state !== "object" || !key) return [];
-  const entries = normalizeFindingsWithSource(findings);
+  const completeInventory = options?.completeInventory === true;
+  const entries = normalizeFindingsWithSource(findings, completeInventory ? {completeInventory: true} : undefined);
   if (!entries.length) { clearReviewFeedback(state, key); return []; }
   const reviewerFlag = options?.reviewer !== false;
   const autoFlags = entries.map(e => isAutomaticEntry(e.raw));
@@ -164,6 +174,7 @@ export function saveReviewFeedback(state, key, findings, options = {}) {
     findings: normalized,
     at: new Date().toISOString(),
     ...(source !== "reviewer" ? { source } : {}),
+    ...(completeInventory ? { completeInventory: true } : {}),
   };
   return normalized;
 }
@@ -173,7 +184,7 @@ export function saveReviewFeedback(state, key, findings, options = {}) {
 export function loadReviewFeedback(state, key) {
   const slot = state?.[STATE_KEY]?.[key];
   if (!slot || typeof slot !== "object") return [];
-  return normalizeFindings(slot.findings);
+  return normalizeFindings(slot.findings, slot.completeInventory === true ? {completeInventory: true} : undefined);
 }
 
 // Source of the persisted findings: "automatic" (only automatic check ran),
@@ -197,8 +208,8 @@ export function clearReviewFeedbackByPrefix(state, prefix) {
 
 // Prompt-ready text. Empty string when there is nothing to say, so call
 // sites can keep using `feedback ? ... : ""` unchanged.
-export function feedbackText(findings) {
-  const normalized = normalizeFindings(findings);
+export function feedbackText(findings, options = {}) {
+  const normalized = normalizeFindings(findings, options);
   if (!normalized.length) return "";
   return normalized.map((f, i) => `${i + 1}. ${f}`).join("\n");
 }

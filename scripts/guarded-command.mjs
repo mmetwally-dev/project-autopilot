@@ -101,18 +101,24 @@ async function runGuardedCommandCaptured(cwd, command, env, shellGuard, opts) {
   const collectOutput = opts.collectOutput === true;
   const maxOutputBytes = Number.isFinite(opts.maxOutputBytes) && opts.maxOutputBytes > 0 ? opts.maxOutputBytes : 2 * 1024 * 1024;
   return new Promise((resolve, reject) => {
-    const child = spawn(plan.bin, plan.args, { cwd, env, shell: false, stdio: ["inherit", "pipe", "pipe"], ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
+    // opts.killTree: run the child as its own process-group leader so the
+    // timeout kills the whole tree (the default kills only the immediate
+    // child). opts.silent: do not echo the child's output to the console.
+    const killTree = opts.killTree === true && process.platform !== "win32";
+    const silent = opts.silent === true;
+    const child = spawn(plan.bin, plan.args, { cwd, env, shell: false, stdio: [killTree ? "ignore" : "inherit", "pipe", "pipe"], ...(killTree ? { detached: true } : {}), ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
     raiseChildOomScore(child.pid);
     let timedOut = false;
     const timer = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? setTimeout(() => {
         timedOut = true;
+        if (killTree) { try { process.kill(-child.pid, "SIGKILL"); } catch { /* group already gone */ } }
         try { child.kill("SIGKILL"); } catch { /* already gone */ }
       }, opts.timeoutMs)
       : null;
     const clearTimer = () => { if (timer) clearTimeout(timer); };
     child.stdout.on("data", (chunk) => {
-      process.stdout.write(chunk);
+      if (!silent) process.stdout.write(chunk);
       writeLog(chunk);
       tailBuffer += chunk;
       if (tailBuffer.length > 262144) tailBuffer = tailBuffer.slice(-262144);
@@ -122,7 +128,7 @@ async function runGuardedCommandCaptured(cwd, command, env, shellGuard, opts) {
       }
     });
     child.stderr.on("data", (chunk) => {
-      process.stderr.write(chunk);
+      if (!silent) process.stderr.write(chunk);
       writeLog(chunk);
       tailBuffer += chunk;
       if (tailBuffer.length > 262144) tailBuffer = tailBuffer.slice(-262144);
@@ -134,6 +140,7 @@ async function runGuardedCommandCaptured(cwd, command, env, shellGuard, opts) {
     child.on("error", (err) => { clearTimer(); reject(err); });
     child.on("close", (code, signal) => {
       clearTimer();
+      if (killTree && timedOut) { try { process.kill(-child.pid, "SIGKILL"); } catch { /* group already gone */ } }
       const tail = tailBuffer.split("\n").filter((l) => l.length > 0).slice(-80).join("\n");
       const result = { status: code, signal, stdout: null, stderr: null, durationMs: Date.now() - t0, logFile, tail, timedOut };
       if (collectOutput) result.output = fullBuffer;

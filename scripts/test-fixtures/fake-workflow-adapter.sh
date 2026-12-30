@@ -874,6 +874,25 @@ case "$ROLE" in
       else
         review_output PASS ""
       fi
+    elif [ "${SCENARIO#spec_counts_}" != "$SCENARIO" ]; then
+      # Backlog #5: scripted open-finding count per plan_reviewer call. The
+      # scenario name carries the counts (spec_counts_6_4_3_2_0): call N emits
+      # the N-th count (the last one repeats); 0 means PASS. Findings are
+      # unique per call so the per-round count is exactly the scripted number.
+      _SC_LIST="${SCENARIO#spec_counts_}"
+      _SC_IDX=$(role_result_count plan_reviewer)
+      _SC_N=$(printf '%s\n' "$_SC_LIST" | tr '_' '\n' | awk -v i="$((_SC_IDX + 1))" '{ a[NR]=$1 } END { print (i <= NR) ? a[i] : a[NR] }')
+      if [ "$_SC_N" -le 0 ]; then
+        review_output PASS ""
+      else
+        _SC_JSON=""
+        _SC_K=1
+        while [ "$_SC_K" -le "$_SC_N" ]; do
+          _SC_JSON="${_SC_JSON}${_SC_JSON:+,}\"SPEC.md round $((_SC_IDX + 1)) gap $_SC_K: scripted spec finding\""
+          _SC_K=$((_SC_K + 1))
+        done
+        printf 'AUTOPILOT_REVIEW={"decision":"FAIL","findings":[%s]}\n' "$_SC_JSON"
+      fi
     elif [ "$SCENARIO" = "plan_review_fail" ] && ! has_feedback && ! is_confirmation_review; then
       review_output FAIL "needs more detail"
     elif [ "$SCENARIO" = "speckit_spec_review_fail" ]; then

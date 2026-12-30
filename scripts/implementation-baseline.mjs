@@ -23,6 +23,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {spawnSync} from "node:child_process";
+import {matchOrchestratorWrittenPath} from "./orchestrator-written.mjs";
 
 const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
 // The NUL byte git status --porcelain -z uses as its field separator.
@@ -556,6 +557,40 @@ function currentDiffSide(currentAbs) {
   throw new Error(`implementation-baseline: unsupported filesystem entry type while computing delta: '${currentAbs}' (${c.kind})`);
 }
 
+// Only bypass Git when both sides are known to have identical bytes and mode.
+// Any uncertainty leaves the existing Git comparison responsible for the result.
+function identicalRegularFiles(left, right) {
+  if (!left || !right) return false;
+  let leftFd, rightFd;
+  try {
+    const a = fs.lstatSync(left, {bigint: true}), b = fs.lstatSync(right, {bigint: true});
+    const sameIdentity = (x, y) => x.dev === y.dev && x.ino === y.ino;
+    const sameState = (x, y) => x.isFile() && y.isFile() && sameIdentity(x, y) && x.size === y.size && Boolean(Number(x.mode) & 0o100) === Boolean(Number(y.mode) & 0o100) && x.mtimeNs === y.mtimeNs && x.ctimeNs === y.ctimeNs;
+    if (!a.isFile() || !b.isFile() || a.size !== b.size || Boolean(Number(a.mode) & 0o100) !== Boolean(Number(b.mode) & 0o100)) return false;
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    leftFd = fs.openSync(left, flags);
+    rightFd = fs.openSync(right, flags);
+    const openedLeft = fs.fstatSync(leftFd, {bigint: true}), openedRight = fs.fstatSync(rightFd, {bigint: true});
+    if (!sameState(a, openedLeft) || !sameState(b, openedRight) || openedLeft.size !== openedRight.size || Boolean(Number(openedLeft.mode) & 0o100) !== Boolean(Number(openedRight.mode) & 0o100)) return false;
+    const x = Buffer.alloc(65536), y = Buffer.alloc(65536);
+    for (let pos = 0; pos < Number(a.size);) {
+      const length = Math.min(x.length, Number(a.size) - pos);
+      const nx = fs.readSync(leftFd, x, 0, length, pos);
+      const ny = fs.readSync(rightFd, y, 0, length, pos);
+      if (nx !== length || ny !== length || !x.subarray(0, nx).equals(y.subarray(0, ny))) return false;
+      pos += length;
+    }
+    const probe = Buffer.alloc(1);
+    if (fs.readSync(leftFd, probe, 0, 1, Number(a.size)) !== 0 || fs.readSync(rightFd, probe, 0, 1, Number(a.size)) !== 0) return false;
+    return sameState(openedLeft, fs.fstatSync(leftFd, {bigint: true})) && sameState(openedRight, fs.fstatSync(rightFd, {bigint: true})) &&
+      sameState(openedLeft, fs.lstatSync(left, {bigint: true})) && sameState(openedRight, fs.lstatSync(right, {bigint: true}));
+  } catch { return false; }
+  finally {
+    if (leftFd !== undefined) try { fs.closeSync(leftFd); } catch {}
+    if (rightFd !== undefined) try { fs.closeSync(rightFd); } catch {}
+  }
+}
+
 // Returns only the diff created SINCE the baseline for `key` was captured.
 // Iterates the UNION of every path recorded in the baseline manifest and
 // every path the CURRENT `git status` reports — never current status
@@ -603,7 +638,26 @@ export function scopedDeltaChunks(repo, key, opts={}) {
   const entries = statusEntries(repo);
   const statusByPath = new Map(entries.map(e => [e.path, e]));
   const allPaths = new Set([...Object.keys(manifestEntries), ...entries.map(e => e.path), ...declaredPaths]);
+  const orchestratorWritten = opts.orchestratorWrittenFiles && typeof opts.orchestratorWrittenFiles === "object"
+    ? opts.orchestratorWrittenFiles
+    : null;
+  const onIgnoreOrchestratorFile = typeof opts.onIgnoreOrchestratorFile === "function"
+    ? opts.onIgnoreOrchestratorFile
+    : null;
   const chunks = [];
+  const pushChunk = (rel, text) => {
+    if (!text) return;
+    if (orchestratorWritten) {
+      const matched = matchOrchestratorWrittenPath(repo, rel, orchestratorWritten);
+      if (matched) {
+        if (onIgnoreOrchestratorFile) {
+          try { onIgnoreOrchestratorFile({path: rel, source: matched.source, entry: matched}); } catch {}
+        }
+        return;
+      }
+    }
+    chunks.push({path: rel, text});
+  };
   for (const rel of allPaths) {
     // A path under a working-tree symlink is represented by that symlink
     // alone (see recordBaselineEntry). Git status still lists the tracked
@@ -619,8 +673,9 @@ export function scopedDeltaChunks(repo, key, opts={}) {
       const baseAbs = baselineDiffSide(dir, rel, baseEntry);
       const rightAbs = currentDiffSide(currentAbs);
       if (!baseAbs && !rightAbs) continue;
+      if (identicalRegularFiles(baseAbs, rightAbs)) continue;
       const d = diffNoIndex(repo, baseAbs, rightAbs);
-      if (d) chunks.push({path: rel, text: d});
+      if (d) pushChunk(rel, d);
       continue;
     }
     // Not in the manifest: clean at baseline time.
@@ -631,7 +686,7 @@ export function scopedDeltaChunks(repo, key, opts={}) {
         const rightAbs = currentDiffSide(currentAbs);
         if (!rightAbs) continue;
         const d = diffNoIndex(repo, null, rightAbs);
-        if (d) chunks.push({path: rel, text: d});
+        if (d) pushChunk(rel, d);
         continue;
       }
       // Tracked and clean at baseline: ordinary HEAD-relative diff is already
@@ -639,7 +694,7 @@ export function scopedDeltaChunks(repo, key, opts={}) {
       // dirty at baseline time). EOL-tolerant (mission 024): CRLF-only
       // rewrites must stay invisible here exactly as in gitSnapshot.
       const headDiff = (git(repo, ["-c", "core.autocrlf=input", "diff", "--ignore-cr-at-eol", "--no-ext-diff", "--", rel]) + git(repo, ["-c", "core.autocrlf=input", "diff", "--ignore-cr-at-eol", "--no-ext-diff", "--cached", "--", rel])).trim();
-      if (headDiff) chunks.push({path: rel, text: headDiff});
+      if (headDiff) pushChunk(rel, headDiff);
       continue;
     }
     // Declared path with no manifest entry and no git status entry: check filesystem directly
@@ -648,7 +703,7 @@ export function scopedDeltaChunks(repo, key, opts={}) {
     if(curKind.kind==="absent") continue;
     if(curKind.kind==="file" || curKind.kind==="symlink"){
       const d = diffNoIndex(repo, null, currentAbs);
-      if(d) chunks.push({path: rel, text: d});
+      if(d) pushChunk(rel, d);
     }
   }
   return chunks;

@@ -26,7 +26,7 @@ check("watches refresh interval declared at module level", /let\s+watchRefreshIn
 // Verify interval is set in main() context by looking for it near the runImplementation call
 // and in the try/finally that surrounds the command dispatch, not in other functions
 check("watches refresh interval is set in main with setInterval",
-  /watchRefreshInterval\s*=\s*setInterval\s*\(\s*\(\s*\)\s*=>\s*\{\s*try\s*\{\s*watchRefreshTrace\s*\(\s*"tick"\s*\)\s*;\s*refreshWatchReport\s*\(\s*activeRelayState\s*\?\?\s*loadState\s*\(\s*\)\s*\)/.test(src));
+  /watchRefreshInterval\s*=\s*setInterval\s*\(\s*\(\s*\)\s*=>\s*\{\s*try\s*\{\s*watchRefreshTrace\s*\(\s*"tick"\s*\)\s*;\s*(?:refreshWatchReport|scheduledWatchRefresh)\s*\(\s*activeRelayState\s*\?\?\s*loadState\s*\(\s*\)\s*\)/.test(src));
 
 check("watches refresh interval uses unref() to not block exit",
   /watchRefreshInterval\s*=\s*setInterval.*\.unref\s*\(\s*\)/.test(src));
@@ -47,7 +47,7 @@ check("exit hook matches test-interrupt-flush contract",
 
 // ── Additional source code checks ────────────────────────────────────────
 check("interval resolves live state with activeRelayState??loadState()",
-  /refreshWatchReport\s*\(\s*activeRelayState\s*\?\?\s*loadState\s*\(\s*\)\s*\)/.test(src));
+  /(?:refreshWatchReport|scheduledWatchRefresh)\s*\(\s*activeRelayState\s*\?\?\s*loadState\s*\(\s*\)\s*\)/.test(src));
 
 // ── Behavioral checks ──────────────────────────────────────────────────────
 // A silent fake run (implementer sleeps 7 s with no events). The test-only

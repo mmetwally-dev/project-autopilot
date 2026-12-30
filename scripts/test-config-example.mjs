@@ -307,7 +307,7 @@ for (const role of ["planner", "plan_reviewer", "implementer", "code_reviewer", 
 // ---------------------------------------------------------------------------
 // 10. Other section structures
 // ---------------------------------------------------------------------------
-const retriesKeys = ["plan_revisions", "implementation", "verification", "final_review_fix_rounds", "cli_errors", "infrastructure", "no_progress_sessions", "extra_sessions_per_task", "escalate_after_not_fixed"];
+const retriesKeys = ["plan_revisions", "implementation", "verification", "final_review_fix_rounds", "cli_errors", "infrastructure", "no_progress_sessions", "escalate_after_not_fixed"];
 for (const key of retriesKeys) {
   assert(key in example.retries, `config.example.json retries must have '${key}'`);
 }

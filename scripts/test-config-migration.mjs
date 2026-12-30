@@ -63,19 +63,19 @@ if('config_metadata' in reread || 'model_source' in reread.roles.planner) throw 
 // handoff chars move under `advanced`.
 const impl = reread.caps?.implementer;
 if(!impl) throw new Error('caps.implementer missing');
-if(impl.max_turns!==40 || impl.max_tokens!==200000 || impl.extra_sessions!==5 || impl.wrap_up_at_tokens!==180000) throw new Error(`implementer caps not backfilled from code defaults: ${JSON.stringify(impl)}`);
+if(impl.max_turns!==40 || impl.max_tokens!==200000 || impl.extra_sessions!==4 || impl.wrap_up_at_tokens!==180000) throw new Error(`implementer caps not backfilled from code defaults: ${JSON.stringify(impl)}`);
 if(reread.advanced.handoff_max_chars!==2000 || reread.advanced.handoff_note_max_chars!==4000) throw new Error(`handoff chars not mapped: ${JSON.stringify(reread.advanced)}`);
-if(reread.retries.no_progress_sessions!==2 || reread.retries.final_review_fix_rounds!==3) throw new Error(`retries not mapped: ${JSON.stringify(reread.retries)}`);
+if(reread.retries.no_progress_sessions!==2 || reread.retries.final_review_fix_rounds!==5) throw new Error(`retries not mapped: ${JSON.stringify(reread.retries)}`);
 
 // Per-role caps backfilled for review roles with defaults from per-task-budget.mjs.
 const caps = reread.caps;
 const expectedRoles = ['planner', 'plan_reviewer', 'code_reviewer', 'verifier'];
 for (const role of expectedRoles) {
   if (!caps[role]) throw new Error(`Missing caps for role ${role}`);
-  const expTokens = (role === 'planner' || role === 'verifier') ? 200000 : 250000;
-  const expWrapup = (role === 'planner' || role === 'verifier') ? 180000 : 225000;
-  const expTurns = (role === "verifier" || role === "planner" || role === "plan_reviewer") ? 30 : 22; // backlog #59(b), #111
-  const expSessions = role === "plan_reviewer" ? 4 : 2;
+  const expTokens = (role === 'planner') ? 200000 : 250000;
+  const expWrapup = (role === 'planner') ? 180000 : 225000;
+  const expTurns = 40; // backlog #11: every role defaults to 40 turns
+  const expSessions = 4;
   if (caps[role].max_turns !== expTurns) throw new Error(`${role}.max_turns !== ${expTurns}: ${caps[role].max_turns}`);
   if (caps[role].max_tokens !== expTokens) throw new Error(`${role}.max_tokens !== ${expTokens}: ${caps[role].max_tokens}`);
   if (caps[role].extra_sessions !== expSessions) throw new Error(`${role}.extra_sessions !== ${expSessions}: ${caps[role].extra_sessions}`);
@@ -180,14 +180,24 @@ const exCapsInput = {schema_version:'3.0',project:{planning_framework:'gsd'},rol
 const exCaps = layoutOf(exCapsInput);
 validateMigrated(exCapsInput, '750K cap + 600K verifier cap');
 if (exCaps.caps.implementer.max_tokens !== 200000) throw new Error(`750K per_task_max_tokens not rewritten: ${exCaps.caps.implementer.max_tokens}`);
-if (exCaps.caps.verifier.max_tokens !== 200000) throw new Error(`600K verifier cap not rewritten: ${exCaps.caps.verifier.max_tokens}`);
+if (exCaps.caps.verifier.max_tokens !== 250000) throw new Error(`600K verifier cap not rewritten: ${exCaps.caps.verifier.max_tokens}`);
 
 // THIS project's real config migrates and validates (read-only — never write
 // config.json).
-const projectConfigPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '.autopilot', 'config.json');
-const projectRaw = fs.readFileSync(projectConfigPath, 'utf8');
-validateMigrated(JSON.parse(projectRaw), 'project config');
-if (fs.readFileSync(projectConfigPath, 'utf8') !== projectRaw) throw new Error('project config.json was modified');
+const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const projectConfigPath = path.join(repoRoot, '.autopilot', 'config.json');
+if (fs.existsSync(projectConfigPath)) {
+  const projectRaw = fs.readFileSync(projectConfigPath, 'utf8');
+  validateMigrated(JSON.parse(projectRaw), 'project config');
+  if (fs.readFileSync(projectConfigPath, 'utf8') !== projectRaw) throw new Error('project config.json was modified');
+} else {
+  console.log('SKIP: no local .autopilot/config.json (clean checkout) — project-config check skipped');
+}
+
+const exampleConfigPath = path.join(repoRoot, 'config.example.json');
+const exampleRaw = fs.readFileSync(exampleConfigPath, 'utf8');
+validateMigrated(JSON.parse(exampleRaw), 'config.example.json');
+if (fs.readFileSync(exampleConfigPath, 'utf8') !== exampleRaw) throw new Error('config.example.json was modified');
 
 // Genuine per-turn operator values (at/below the cumulative threshold) are
 // kept unchanged.
@@ -196,12 +206,12 @@ if (genuine.policy.per_task_max_tokens !== 120000) throw new Error(`genuine per_
 if (genuine.policy.handoff_wrapup_tokens !== 100000) throw new Error(`genuine handoff_wrapup_tokens overwritten: ${genuine.policy.handoff_wrapup_tokens}`);
 
 // Backlog #59(b): the shipped 22 turns is the old default — rewritten to 40 for
-// the implementer (caps.implementer.max_turns) and 30 for the verifier; other
-// values and roles whose default stays 22 are kept.
+// every role (40 since backlog #11); other values are kept.
 const turns = layoutOf({schema_version:'1.4',project:{planning_framework:'gsd'},roles:{},policy:{per_task_max_turns:22, caps:{verifier:{max_turns:22}, code_reviewer:{max_turns:22}}}});
 if (turns.caps.implementer.max_turns !== 40) throw new Error(`legacy per_task_max_turns 22 not rewritten: ${turns.caps.implementer.max_turns}`);
-if (turns.caps.verifier.max_turns !== 30) throw new Error(`legacy verifier max_turns 22 not rewritten: ${turns.caps.verifier.max_turns}`);
-if (turns.caps.code_reviewer.max_turns !== 22) throw new Error(`code_reviewer max_turns changed: ${turns.caps.code_reviewer.max_turns}`);
+if (turns.caps.verifier.max_turns !== 40) throw new Error(`legacy verifier max_turns 22 not rewritten: ${turns.caps.verifier.max_turns}`);
+// Backlog #11: every role's default is now 40, so the shipped 22 is rewritten for code_reviewer too.
+if (turns.caps.code_reviewer.max_turns !== 40) throw new Error(`legacy code_reviewer max_turns 22 not rewritten: ${turns.caps.code_reviewer.max_turns}`);
 const turnsKept = layoutOf({schema_version:'1.4',project:{planning_framework:'gsd'},roles:{},policy:{per_task_max_turns:25, caps:{verifier:{max_turns:18}}}});
 if (turnsKept.caps.implementer.max_turns !== 25) throw new Error(`operator per_task_max_turns overwritten: ${turnsKept.caps.implementer.max_turns}`);
 if (turnsKept.caps.verifier.max_turns !== 18) throw new Error(`operator verifier max_turns overwritten: ${turnsKept.caps.verifier.max_turns}`);
@@ -209,16 +219,16 @@ if (turnsKept.caps.verifier.max_turns !== 18) throw new Error(`operator verifier
 // Mission 051 Phase 1 task 1.1: final_review_fix_rounds backfilled when
 // absent, operator values never overwritten, migrated configs validate, and
 // the resolver maps unset to the default.
-if (FINAL_REVIEW_FIX_ROUNDS_DEFAULT !== 3) throw new Error(`FINAL_REVIEW_FIX_ROUNDS_DEFAULT !== 3: ${FINAL_REVIEW_FIX_ROUNDS_DEFAULT}`);
+if (FINAL_REVIEW_FIX_ROUNDS_DEFAULT !== 5) throw new Error(`FINAL_REVIEW_FIX_ROUNDS_DEFAULT !== 5: ${FINAL_REVIEW_FIX_ROUNDS_DEFAULT}`);
 const fixBackfill = runtimeOf({schema_version:'1.4',project:{planning_framework:'gsd'},roles:{},policy:{}});
-if (fixBackfill.policy.final_review_fix_rounds !== 3) throw new Error(`final_review_fix_rounds not backfilled to 3: ${fixBackfill.policy.final_review_fix_rounds}`);
+if (fixBackfill.policy.final_review_fix_rounds !== 5) throw new Error(`final_review_fix_rounds not backfilled to 3: ${fixBackfill.policy.final_review_fix_rounds}`);
 const fixKept = runtimeOf({schema_version:'1.4',project:{planning_framework:'gsd'},roles:{},policy:{final_review_fix_rounds:4}});
 if (fixKept.policy.final_review_fix_rounds !== 4) throw new Error(`operator final_review_fix_rounds overwritten: ${fixKept.policy.final_review_fix_rounds}`);
 const fixInvalid = validatePolicyConfig({final_review_fix_rounds: 0});
 if (fixInvalid.valid) throw new Error('invalid final_review_fix_rounds 0 accepted');
-if (resolveFinalReviewFixRounds({}) !== 3) throw new Error('unset config must resolve to 3');
+if (resolveFinalReviewFixRounds({}) !== 5) throw new Error('unset config must resolve to 3');
 if (resolveFinalReviewFixRounds({final_review_fix_rounds: 4}) !== 4) throw new Error('operator value 4 not preserved by resolver');
-if (resolveFinalReviewFixRounds({final_review_fix_rounds: 0}) !== 3) throw new Error('invalid value must degrade to 3');
+if (resolveFinalReviewFixRounds({final_review_fix_rounds: 0}) !== 5) throw new Error('invalid value must degrade to 3');
 validateMigrated({schema_version:'1.4',project:{planning_framework:'gsd'},roles:{},policy:{}}, 'fix-rounds backfill');
 
 // Operator policy.per_task_timeout_ms and policy.fallback_retry_primary_minutes

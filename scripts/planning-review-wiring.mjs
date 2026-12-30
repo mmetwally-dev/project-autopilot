@@ -19,6 +19,7 @@ import {decidePlanningReview, PLANNING_REVIEW_PASSTHROUGH_CLASSES} from "./plann
 import {decideEscalationName, formatProviderErrorCause} from "./escalation-naming.mjs";
 import {failure, selectAttemptFailure, recordFailureBudget} from "./failure-contract.mjs";
 import {waitForNetworkRecovery, applyNetworkWaitExhaustedEvidence} from "./network-wait.mjs";
+import {parseIncompleteSignal} from "./standalone-handoff.mjs";
 
 // Re-derived from the already-imported task 1 decision set — never a
 // duplicated list, so the pre-record skip below cannot drift from it.
@@ -165,7 +166,7 @@ export function deniedCommandOf(failure){
 export function escalateIfRateLimited(config,state,taskScope,result,{fatal,saveState,escalatePrefix,writeRole=false}={}){
   const failureClass=result?.failure?.class;
   const denied=writeRole&&failureClass==="PERMISSION_DENIED"&&result.failure.domain==="adapter";
-  if(failureClass!=="RATE_LIMITED"&&failureClass!=="AUTH_REQUIRED"&&failureClass!=="NETWORK_UNAVAILABLE"&&!denied) return false;
+  if(failureClass!=="RATE_LIMITED"&&failureClass!=="AUTH_REQUIRED"&&failureClass!=="ACCOUNT_ACCESS_REFUSED"&&failureClass!=="NETWORK_UNAVAILABLE"&&!denied) return false;
   const deniedCommand=denied?deniedCommandOf(result.failure):null;
   const failureRecord={...result.failure,class:failureClass,retryable:false};
   const scope=failureBudgetScope(failureRecord,taskScope,result);
@@ -196,6 +197,28 @@ export function escalateIfProviderError(config,state,taskScope,result,{fatal,sav
     {state,saveState:typeof saveState==="function"?saveState:()=>{},fatal:typeof fatal==="function"?fatal:(m)=>{throw new Error(String(m));},escalatePrefix:label,cause:`${label}: ${cause}`}
   );
   return true;
+}
+
+// Explicit cap-only continuation outcome predicate shared by the resolver
+// and every planning-review caller in scripts/autopilot.mjs. A capped marker
+// only routes through continuation handling when it carries a valid metadata
+// object (not status-only) and has no real non-cap failure or policy violation.
+export function isCappedPlanningOutcome(result){
+  const cap=result?.capped;
+  return Boolean(
+    result && !result.failure && !result.policyViolation
+    && cap && typeof cap==="object" && !Array.isArray(cap)
+    && typeof cap.type==="string" && cap.type.trim()!==""
+    && Number.isFinite(cap.used) && Number.isFinite(cap.limit)
+  );
+}
+
+// Explicit incomplete-continuation predicate shared by the resolver and every
+// planning-review caller in scripts/autopilot.mjs. Malformed cap outcomes
+// (status === "capped" with missing/invalid capped metadata) must never be
+// treated as incomplete continuations.
+export function isIncompletePlanningOutcome(result){
+  return Boolean(result && !result.failure && !result.policyViolation && result.status!=="capped" && parseIncompleteSignal(result.review??result));
 }
 
 // TASK-14 (planning-review infra/functional split), call sites 1-2:
@@ -244,6 +267,11 @@ export async function resolvePlanningReviewAttempt(config,state,taskScope,review
   let current=reviewResult;
   let networkWaitState=null;
   for(;;){
+    // Explicit interruption (e.g. cancelled/stopped quota or network wait
+    // retaining the original RATE_LIMITED/NETWORK_UNAVAILABLE failure) MUST
+    // short-circuit at the top of the loop before network-wait re-entry,
+    // rate-limit/provider escalation, or policy checks.
+    if(current?.status==="interrupted"||current?.interrupted===true) return current;
     if(current?.failure?.class==="NETWORK_UNAVAILABLE"&&!current.networkWaitExhausted){
       const nw=await waitForNetworkRecovery({
         result:current,
@@ -267,7 +295,7 @@ export async function resolvePlanningReviewAttempt(config,state,taskScope,review
       if(nw.action==="interrupted"){
         return {...current,status:"interrupted",interrupted:true};
       }
-      current=applyNetworkWaitExhaustedEvidence(current,nw.maxWaitMin,nw.evidence);
+      current=applyNetworkWaitExhaustedEvidence(current,nw.maxWaitMin,nw.evidence,nw.downHours??null);
     }
     // RATE_LIMITED short-circuits before every other check (policy, PASS,
     // passthrough set) and before any recording: it escalates at once with
@@ -277,6 +305,12 @@ export async function resolvePlanningReviewAttempt(config,state,taskScope,review
     if(escalateIfProviderError(config,state,taskScope,current,{fatal,saveState:io.saveState,escalatePrefix,roleName:current?.role||"plan_reviewer"})) return current;
     if(current.policyViolation) fatal(policyMessage);
     if(current.status==="completed" && current.review?.decision==="PASS") return current;
+    // Capped (with cap metadata object and no failure) and incomplete
+    // continuation outcomes are never failure-budget events. Return untouched
+    // after policy/rate-limit/provider checks so the caller's continuation
+    // handling runs instead of fabricating INTERNAL_CONTRACT_ERROR.
+    if(isCappedPlanningOutcome(current)) return current;
+    if(isIncompletePlanningOutcome(current)) return current;
     // Recovered-path-error passthrough: a reviewer relay whose adapter
     // process exited cleanly (exit 0) but whose sentinel is missing or
     // malformed is a plan-revision outcome, not an adapter retry. The clean

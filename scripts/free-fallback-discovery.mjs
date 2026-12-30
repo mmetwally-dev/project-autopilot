@@ -8,7 +8,7 @@
 // - tried models live in `s.triedFreeModels[role]` (array of "adapter/model"),
 //   mission-scoped like s.activeRoleModels.
 import {isFreeModel} from "./free-model.mjs";
-import {resolveEffectiveRoleModel, isExhausted, canonicalModelId, RATE_LIMITED_FAILURE_CLASS, IDLE_HANG_FAILURE_CLASS, PROVIDER_ERROR_FAILURE_CLASS} from "./role-fallback.mjs";
+import {resolveEffectiveRoleModel, isExhausted, canonicalModelId, RATE_LIMITED_FAILURE_CLASS, IDLE_HANG_FAILURE_CLASS, PROVIDER_ERROR_FAILURE_CLASS, ACCOUNT_ACCESS_REFUSED_FAILURE_CLASS} from "./role-fallback.mjs";
 
 const isRecord = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const key = (e) => `${e?.adapter}/${e?.model}`;
@@ -60,7 +60,8 @@ function isConfigured(roleConfig, entry) {
 // exhausted escalate (or exhausted silent-hang "none") on a free model.
 export async function extendFallbackWithFree({decision, role, roleConfig, activeModel = null, failureClass, noOutput = false, tried = [], discover = null, enabled = true, adapters = null, exhausted = null, policy = null, exclude = [], nowMs = Date.now()} = {}) {
   const silentHang = failureClass === IDLE_HANG_FAILURE_CLASS && noOutput === true;
-  const eligible = failureClass === RATE_LIMITED_FAILURE_CLASS || failureClass === PROVIDER_ERROR_FAILURE_CLASS || silentHang;
+  const accountRefused = failureClass === ACCOUNT_ACCESS_REFUSED_FAILURE_CLASS;
+  const eligible = failureClass === RATE_LIMITED_FAILURE_CLASS || failureClass === PROVIDER_ERROR_FAILURE_CLASS || silentHang || accountRefused;
   const effective = resolveEffectiveRoleModel(roleConfig, activeModel);
   // An auto-discovered active model is not in the configured chain; the base
   // decision would restart it from fallback #1, so ignore it and keep extending.
@@ -69,34 +70,40 @@ export async function extendFallbackWithFree({decision, role, roleConfig, active
   if (base && base.action !== "escalate" && !(silentHang && base.action === "none" && /exhausted/.test(base.reason || ""))) return base;
   const fail = base ?? {action: "escalate", reason: `${role}: ${failureClass} on auto-discovered ${key(effective)}; no more untried free models`};
   if (!eligible || enabled === false || typeof discover !== "function" || !effective) return fail;
-  // adapters = agents.json adapter map; omitted -> legacy opencode `-free$` default.
+  // On ACCOUNT_ACCESS_REFUSED, never auto-discover on the SAME adapter/account;
+  // only search OTHER adapters that declare a free_model_pattern.
   const metaOf = (a) => (adapters ? adapters[a] : (a === "opencode" ? OPENCODE_FREE : null));
-  const meta = metaOf(effective.adapter);
-  if (!isFreeModel(meta, effective.model)) return fail;
-  try {
-    const items = await discover(effective.adapter);
-    const skip = new Set([
-      ...(Array.isArray(tried) ? tried : []),
-      key(effective),
-      key(roleConfig),
-      ...(Array.isArray(roleConfig?.fallbacks) ? roleConfig.fallbacks.map(key) : []),
-    ]);
-    for (const item of Array.isArray(items) ? items : []) {
-      const id = typeof item === "string" ? item : item?.id;
-      if (!isFreeModel(meta, id) || skip.has(`${effective.adapter}/${id}`)) continue;
-      const next = {adapter: effective.adapter, model: id};
-      // Backlog #5: skip free models excluded by roles.free_models.exclude.
-      if (matchesFreeModelExclude(next, exclude)) continue;
-      // Backlog #18: another role already found this free model exhausted.
-      if (isExhausted(exhausted, next, policy, nowMs)) continue;
-      return {
-        action: "switch",
-        next,
-        autoDiscovered: true,
-        reason: `${role}: ${failureClass} on ${key(effective)}; configured fallbacks exhausted; auto-discovered free model ${key(next)}`,
-      };
-    }
-  } catch {}
+  const candidateAdapters = accountRefused
+    ? (isRecord(adapters) ? Object.keys(adapters).filter((a) => a !== effective.adapter && Boolean(adapters[a]?.free_model_pattern)) : [])
+    : [effective.adapter];
+  const skip = new Set([
+    ...(Array.isArray(tried) ? tried : []),
+    key(effective),
+    key(roleConfig),
+    ...(Array.isArray(roleConfig?.fallbacks) ? roleConfig.fallbacks.map(key) : []),
+  ]);
+  for (const candidateAdapter of candidateAdapters) {
+    const meta = metaOf(candidateAdapter);
+    if (!isFreeModel(meta, effective.model) && !accountRefused) continue;
+    try {
+      const items = await discover(candidateAdapter);
+      for (const item of Array.isArray(items) ? items : []) {
+        const id = typeof item === "string" ? item : item?.id;
+        if (!isFreeModel(meta, id) || skip.has(`${candidateAdapter}/${id}`)) continue;
+        const next = {adapter: candidateAdapter, model: id};
+        // Backlog #5: skip free models excluded by roles.free_models.exclude.
+        if (matchesFreeModelExclude(next, exclude)) continue;
+        // Backlog #18: another role already found this free model exhausted.
+        if (isExhausted(exhausted, next, policy, nowMs)) continue;
+        return {
+          action: "switch",
+          next,
+          autoDiscovered: true,
+          reason: `${role}: ${failureClass} on ${key(effective)}; configured fallbacks exhausted; auto-discovered free model ${key(next)}`,
+        };
+      }
+    } catch {}
+  }
   return fail;
 }
 

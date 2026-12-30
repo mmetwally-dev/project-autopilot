@@ -113,6 +113,19 @@ function claudeAliasMatches(configured, resolved) {
   return id === family || id.startsWith(`${family}-`);
 }
 
+// Backlog #12: a full configured id (`claude-sonnet-5-5[1m]`) and the id the
+// stream reports (`claude-sonnet-5.5`) are the same model: ignore the
+// `claude-` prefix, the `[1m]` context suffix, case and `-`/`.` version spelling.
+function normalizeClaudeModel(value) {
+  return String(value).trim().toLowerCase().replace(/\[1m\]$/, "").replace(/^claude-/, "").replace(/\./g, "-");
+}
+
+function claudeFullIdMatches(configured, resolved) {
+  const a = normalizeClaudeModel(configured);
+  const b = normalizeClaudeModel(resolved);
+  return a !== "" && (a === b || b.startsWith(`${a}-`));
+}
+
 // Resolve the actual model reported by one adapter's decoded stream events.
 // configuredModel is the model requested at launch (null/"" when the CLI
 // chose its default). Returns {resolvedModel, modelMismatch}: modelMismatch
@@ -126,6 +139,6 @@ export function resolveRunModel(adapterId, events, configuredModel = null) {
   // claude aliases resolve to full ids (backlog #5).
   const same = configured != null && (resolvedModel === configured
     || (adapterId === "opencode" && configured.endsWith(`/${resolvedModel}`))
-    || (adapterId === "claude" && claudeAliasMatches(configured, resolvedModel)));
+    || (adapterId === "claude" && (claudeAliasMatches(configured, resolvedModel) || claudeFullIdMatches(configured, resolvedModel))));
   return {resolvedModel, modelMismatch: configured == null ? false : !same};
 }

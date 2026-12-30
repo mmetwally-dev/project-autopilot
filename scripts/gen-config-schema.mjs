@@ -92,19 +92,20 @@ const DESCRIPTIONS = {
   "caps.*.wrap_up_at_tokens": "Token count at which this role must wrap up: at the limit the session is stopped and resumed for one short turn that writes the hand-off note (skipped when the note is fresh; Autopilot writes a fallback note if the session cannot be resumed or the turn fails).",
   "caps.plan_reviewer.first_round_reasoning": "Optional reasoning/effort level for the plan_reviewer on the first full review round of a gate (e.g. \"high\"); null or unset uses the role's normal reasoning.",
   "caps.mission_token_backstop": "Cumulative raw tokens (input, cached input and output) allowed across one task; when exceeded the role wraps up and continues in a new backstop session, and two firings in a row stop the task with BACKSTOP_CONSECUTIVE_FIRINGS.",
-  "caps.final_review_max_turns": "Most model turns the final (whole-mission) code review may use in one session; null (default) uses 2x caps.code_reviewer.max_turns.",
+  "caps.final_review_max_turns": "Most model turns the final (whole-mission) code review may use in one session; defaults to 50; null also uses 50.",
 
   retries: "How many times each stage may retry or revise before it stops and asks you.",
-  "retries.plan_revisions": "Plan-review escalation point, not a revision count. In standalone, 0 escalates at the first plan-review FAIL without a Planner revision and it runs one fewer revision than the number (the number is one higher than the revisions run), so 1 behaves like 0; SpecKit runs at most one revision per gate for any value above 0; GSD planning still treats 0 or an absent value as 8; an absent value uses the built-in default of 8.",
-  "retries.spec_revisions": "Standalone with workflow.standalone_spec set to true: the most spec-stage planner revisions after a SPEC.md review FAIL. When they run out, the open findings are handed to the plan stage instead of stopping the mission. 0 = review once, never revise.",
+  "retries.plan_revisions": "Plan-review escalation point, not a revision count. In standalone, 0 escalates at the first plan-review FAIL without a Planner revision and it runs one fewer revision than the number (the number is one higher than the revisions run), so 1 behaves like 0; SpecKit runs at most one revision per gate for any value above 0; GSD planning still treats 0 or an absent value as 8; an absent value uses the built-in default of 10.",
+  "retries.spec_revisions": "Standalone with workflow.standalone_spec set to true: the most spec-stage planner revisions after a SPEC.md review FAIL. When they run out, the open findings are handed to the plan stage only if there are at most 2 of them and the count fell over the review rounds (the SpecKit carry-forward rule); otherwise the mission escalates. 0 = review once, never revise (then it escalates).",
   "retries.implementation": "Implementer fix rounds per phase before the phase stops; 0 stops the phase on the first fix-requiring review with no fix round, at the limit the mission stops and asks you, and an absent value uses the built-in default of 5.",
+  "retries.precheck": "Precheck failures per phase before it stops; 0 stops on the first failure, the limit stops the mission, and an absent value defaults to 3.",
   "retries.verification": "Verifier FAIL rounds per phase before the phase stops; 0 stops the phase on the first verifier FAIL with no retry, at the limit the mission stops and asks you, and an absent value uses the built-in default of 5.",
   "retries.final_review_fix_rounds": "Final-review fix rounds per mission before it stops; 1 allows one round, and at the limit the mission stops.",
   "retries.cli_errors": "Same-model retries after a CLI error before the run gives up; 0 skips same-model retries and fails over or stops on the first CLI error, at the limit the run fails over or stops, and an absent value uses the built-in default of 3.",
   "retries.infrastructure": "Retries after an infrastructure error such as a snapshot, sandbox or gate failure; 0 stops on the first infrastructure error, at the limit the mission stops, and an absent value uses the built-in default of 3.",
   "retries.no_progress_sessions": "Sessions in a row that change no file before the task stops; 1 stops on the first session that changes nothing.",
   "retries.max_findings_per_fix_run": "Maximum review or verification findings given to one implementer fix run. Remaining findings stay queued for later fix runs before review resumes.",
-  "retries.extra_sessions_per_task": "Extra sessions the implementer may start per task after a cap; 0 starts no extra session and an absent value uses the built-in default of 5. The caps.implementer.extra_sessions value wins when both are set.",
+  "retries.extra_sessions_per_task": "Deprecated; use caps.implementer.extra_sessions. Extra sessions the implementer may start per task after a cap; 0 starts no extra session.",
   "retries.escalate_after_not_fixed": "Reviews in a row that must report the same finding not fixed before the stronger escalation model is used; 1 escalates on the first not-fixed report.",
   "retries.verifier_widening_rounds": "Verification rounds in a row that report a finding at the same file/lines or task before the mission stops for the operator; min 2, default 3.",
 
@@ -123,7 +124,7 @@ const DESCRIPTIONS = {
   "workflow.plan_review": "Run the GSD plan-review stage before implementation (true) or skip it (false); only GSD reads this setting. (GSD is not yet reviewed in this version).",
   "workflow.plan_review_rounds_converge": "Make the first plan-review round review the whole plan and later rounds check only the requested fixes (true), or re-review the whole plan every round (false); default true. When true, a PASS from a fix-only round gets one fresh full confirmation review; if that fails, later rounds run as full reviews that also re-check previous findings, so their PASS is accepted without another confirmation. Applies to standalone and SpecKit planning; GSD uses its own plan-review settings. The legacy name plan_review_convergence is still read and migrated.",
   "workflow.standalone_spec": "Standalone only, off by default: set true to add a spec stage for big features — the planner first reads the related code and writes SPEC.md (user stories, numbered FR-### requirements, success criteria) and CODEMAP.md (code map), reviewed until they pass; then PLAN.md and TASKS.md, where every task cites the FRs it covers and the plan fails review while any FR has no task; the mission-final code review checks every FR. Costs more planning tokens; set false for small requests to keep the cheaper plan-only path. Default false.",
-  "workflow.gsd_planning_review": "Use the GSD planning-review stages (true) or skip them (false). (GSD is not yet reviewed in this version).",
+  "workflow.gsd_planning_review": "Deprecated; use frameworks.gsd.planning_review.enabled.",
   "workflow.spec_review": "Intended to run a spec review stage before planning. Controlled by your SpecKit workflow.yml — add or remove the step there; this setting has no effect.",
   "workflow.code_review_per_phase": "Run a code review after each implementation phase (true), or skip the per-phase review and rely on the end-of-mission review (false); default true. The legacy name implementationReview is still read and migrated.",
   "workflow.final_review": "Run a final review over the whole mission at the end, including its fix rounds (true), or skip it and complete the mission after implementation (false); default true. The legacy name finalReview is still read and migrated.",
@@ -142,10 +143,18 @@ const DESCRIPTIONS = {
   "tests.baseline_reuse_on_resume": "On `ap run` resume after `baseline_red`, reuse checks that passed previously and run targeted tests for failed vitest/jest checks (true, default) when no package/lockfile/config files changed; false always re-runs the whole baseline.",
   "tests.baseline_extra_commands": "Extra project-wide checks run during the mission-start baseline check in addition to gate_commands and final_gate_commands (any language).",
   "tests.baseline_skip": "Repository-relative tsconfig paths or globs excluded from auto-detected baseline type-check commands.",
+  "tests.full_confirmation_cadence": "FULL confirmation cadence: per_phase preserves the existing behavior; risk_or_final confirms risk paths and the final phase.",
+  "tests.fast_gate_risk_paths": "Repository-relative POSIX globs that trigger FULL confirmation; required and non-empty for risk_or_final.",
+  "tests.fast_gate_full_every_n_phases": "Periodic FULL safety net measured since the last green FULL; 0 disables it.",
+  "tests.fast_gate_final_fix_rounds": "Maximum late FULL fix rounds; separate from retries.final_review_fix_rounds.",
   "tests.retry_gate": "Gate scope on phase retry attempts after a full-gate anchor: \"full\" (default, always runs the full gate) or \"related\" (opt-in, runs non-test checks plus tests related to changed code files and unresolved failures).",
   "tests.retry_test_command": "Optional command template containing {files} used for related retry gates; null derives `vitest related --run` from a direct vitest gate command (keeping `--exclude` flags).",
   "tests.retry_max_files": "Maximum number of changed/unresolved files allowed before a related retry gate falls back to a full gate.",
-  "tests.retry_full_gate_paths": "Repository-relative paths or globs (shared config, setup, mocks, fixtures, i18n, migrations) that force a full gate even when tests.retry_gate is \"related\".",
+  "tests.retry_max_reader_tests": "Separate cap on reader TEST files (test files that read a changed data file such as i18n JSON) selected for a related retry gate; null (default) counts them inside tests.retry_max_files. When set, tests.retry_max_files counts only changed/unresolved files and reader source files, and exceeding either limit falls back to a full gate.",
+  "tests.retry_full_selected_ratio": "Opt-in early FULL promotion (null = off, default; otherwise a number in (0, 1], e.g. 0.5): when a related retry gate has >= 20 effective inputs or a data file with readers, one bounded vitest listing child counts the test files the related run would select vs. the files a full run would run; if selected/eligible >= this ratio (e.g. 0.5) the attempt runs the FULL gate instead, which can then be reused as the final result with no separate full confirmation. Needs a direct vitest gate command and >= 2 GiB free memory; any probe failure keeps the related gate.",
+  "tests.retry_related_since_green": "On a related retry gate after an earlier related gate whose test commands all ran and passed, select tests from changes since that tests-green checkpoint instead of cumulatively from the phase's full-gate anchor (true, default); false always selects from the full-gate anchor.",
+  "tests.retry_selected_ratio_paths": "Repository-relative globs of widely imported paths (e.g. \"packages/core/src/**\"). Only with tests.retry_full_selected_ratio set: a related retry gate whose inputs touch one of these paths runs the selected-ratio probe even with fewer than 20 inputs (even 1 file); the probe is always run afresh and never reuses an earlier ratio. Empty (default) = probe only for >= 20 inputs or a data file with readers.",
+  "tests.retry_full_gate_paths": "Repository-relative paths or globs (shared config, setup, mocks, fixtures, migrations) that force a full gate even when tests.retry_gate is \"related\".",
   "tests.precheck_commands": "Optional fast commands run once per phase after implementation and before code review (supports {changed_tests}, which expands to phase-changed test files plus test files matching a changed source file's basename; empty skips that command). Empty = disabled.",
   "tests.timeout_rerun_command": "Optional command containing {files} used to rerun timeout-only failing test files once after the gate; null derives it for plain `vitest run`, and \"\" disables it.",
   "tests.docs_only_skip": "Skip the full gate suite when only docs (`*.md`, `docs/**`, `CHANGELOG*`, the phase's doc tests) changed since the last green full-suite run, and run just the changed doc tests and the phase's `verify:` commands (true); false always runs the full suite.",
@@ -159,6 +168,7 @@ const DESCRIPTIONS = {
   "tests.not_run_in_missions_original_command": "The full test command setup ran before excluding not_run_in_missions files; empty when no files were excluded.",
   "tests.app_server": "Optional app/dev server the gate starts before the gate commands and always stops afterwards; off while start_command is empty. Gate commands then see APP_BASE_URL (and PORT). The server, the gate commands and the verifier's browser command share one isolated network namespace (loopback only); the server is kept for the verifier run of the same phase and stopped afterwards.",
   "tests.app_server.start_command": "Command that starts the server, run through sh in its own process group; {port} is replaced by the chosen port, for example npx next dev --webpack -p {port} -H 127.0.0.1. Empty = no server.",
+  "tests.app_server.start_for": "Which stages start the app server: both (default — gate starts it for commands that need it and verifier uses it for browser checks), gate (only the gate starts it; stopped before the verifier), or verifier (gate runs without starting it; only the verifier starts it for browser checks).",
   "tests.app_server.cwd": "Repository-relative folder the start command runs in; empty = the repository root.",
   "tests.app_server.port": "auto picks a free port for every gate run; or a fixed port number.",
   "tests.app_server.ready_url": "Path requested until the server answers with an HTTP status below 500, for example /login.",
@@ -168,6 +178,11 @@ const DESCRIPTIONS = {
   "tests.app_server.env_file": "Repository-relative env file (for example apps/web/.env.local) whose values go to the server process and the verifier's ap-browser-check wrapper only (the verifier brief lists only variable names); its values never reach briefs, logs, state or reports.",
   "tests.app_server.allow_hosts": "Host names the server and the verifier's browser need on the outside network (for example the project's Supabase and PowerSync domains). Empty = no outside network at all. When set, the server runs on the host network (per-host filtering is not possible without root) while gate commands and the verifier's browser stay in the closed namespace: they reach the server through a unix-socket bridge, and the browser reaches only allow_hosts on port 443 through an allowlisting HTTP CONNECT proxy on the host (every other host or port is refused with 403 and logged).",
   "tests.app_server.credential_vars": "Environment variable names from env_file/env exposed to the verifier's ap-browser-check script and listed in the verifier brief. Empty = names starting with E2E_ or TEST_ and ending with EMAIL, USER, USERNAME or PASSWORD. Only these credential values are injected into the browser script env; other secrets remain server-only and are never exposed (all secrets are still masked in output).",
+  "tests.app_server.prepare_command": "Optional project hook the ORCHESTRATOR runs (repo root, with the env_file/env values and AP_MIGRATIONS_DIGEST) before every app-server start for a verifier check, when the mission's changes touched migration_paths. The project decides what it does (for example start a verifier-only database stack and reset + bootstrap it only when the digest changed); the skill never resets or deletes anything. Empty = none: a mission with database changes then shows a WATCH-REPORT warning and the verifier continues as a manual check. A failed or timed-out hook also only warns (never blocks); its output goes to a log file in the mission folder, never to briefs or reports.",
+  "tests.app_server.health_command": "Optional project hook run before reusing a retained verifier stack across continuation sessions (repo root, with env_file/env, AP_MIGRATIONS_DIGEST, and AP_EXPECTED_MIGRATIONS_DIGEST) to confirm the verifier database/fixture identity and readiness. Uses prepare_timeout_ms capped at 30 seconds (30000 ms). Non-zero exit or timeout tears down the retained stack cleanly and triggers one fresh prepare/start. Empty = skip the extra DB health command.",
+  "tests.app_server.cleanup_command": "Optional project hook run after the verifier's app-server stops (also when the verifier failed or timed out), only when prepare_command ran. Best-effort; failures are ignored. Empty = none.",
+  "tests.app_server.migration_paths": "Repository-relative glob patterns that count as database migrations (for example **/migrations/**). Empty = **/migrations/**. Drives the database warning and prepare_command; AP_MIGRATIONS_DIGEST is a sha256 over these files' paths and contents.",
+  "tests.app_server.prepare_timeout_ms": "Time limit for prepare_command and cleanup_command in milliseconds (health_command uses this value capped at 30 seconds / 30000 ms); on timeout the hook is killed and the verifier continues as a manual check.",
   "tests.app_server.env": "Extra fixed environment variables for the server process only (name: value); use test values, never production secrets.",
   "tests.require_reviewer": "Intended to require a reviewer verdict before a phase passes. Fixed in this version; changing it has no effect.",
   "tests.browser": "Browser capability used for verification: native (the agent's own browser), playwright or both.",
@@ -221,10 +236,12 @@ const DESCRIPTIONS = {
   "advanced.runs_dir": "Intended directory holding run records. Fixed in this version; changing it has no effect.",
   "advanced.handoff_max_chars": "Maximum characters in a role hand-off document; longer text is cut, and values below 500 are rejected.",
   "advanced.handoff_note_max_chars": "Maximum characters in a hand-off note; longer text is cut, and values below 1000 are rejected.",
-  "advanced.handoff_wrapup_tokens": "Token count at which a role is told to wrap up its hand-off; it must be below the implementer token cap.",
+  "advanced.handoff_wrapup_tokens": "Deprecated; use caps.<role>.wrap_up_at_tokens.",
   "advanced.fallback_retry_primary_minutes": "Minutes to wait before retrying the primary model after a fallback took over; 0 uses the built-in 60-minute wait.",
   "advanced.rate_limit_wait_max_minutes": "Maximum minutes to wait for a provider rate-limit reset before escalating; 0 disables waiting and escalates immediately; defaults to 60.",
+  "advanced.max_quota_wait_minutes": "Optional maximum minutes to wait for the earliest quota reset across primary and fallback models when all candidates are rate-limited; 0 (default) waits without a cap, and a positive number escalates immediately when the earliest reset exceeds it.",
   "advanced.network_wait_minutes": "Maximum minutes to wait with backoff when the network is unavailable before escalating; 0 disables waiting and escalates immediately; defaults to 60.",
+  "advanced.network_down_max_hours": "Safety cap in hours for waiting while the internet itself is down (cheap checks only, no fallback, no budget spent) before escalating; defaults to 12.",
   "advanced.daily_reset_time": "Local time of day (HH:MM) when providers reset daily free quota limits; defaults to '03:00'.",
   "advanced.checkpoint_after_task": "Intended to write a checkpoint after each task. Fixed in this version; changing it has no effect.",
   "advanced.checkpoint_after_phase": "Intended to write a checkpoint after each phase. Fixed in this version; changing it has no effect.",
@@ -271,7 +288,9 @@ export const REASONING_VALUES = ["", ...documentedReasoningLevels()];
 export const ENUMS = {
   "project.planning_framework": ["auto", "standalone", "speckit", "gsd"],
   "runtime.mode": ["auto", "linux-strong", "wsl2-strong", "windows-compatibility"],
+  "tests.full_confirmation_cadence": ["per_phase", "risk_or_final"],
   "tests.retry_gate": ["full", "related"],
+  "tests.app_server.start_for": ["gate", "verifier", "both"],
   "tests.browser": ["native", "playwright", "both"],
   "tests.require_browser": ["always", "when-task-requires", "never"],
   "tests.e2e": ["playwright", "cypress", "none"],
@@ -287,9 +306,13 @@ export const ENUMS = {
 // Numeric lower bounds documented in the shipped schema and enforced by
 // config-validation.mjs.
 export const MINIMUMS = {
+  "tests.fast_gate_full_every_n_phases": 0,
+  "tests.fast_gate_final_fix_rounds": 1,
   "tests.retry_max_files": 1,
+  "tests.retry_max_reader_tests": 1,
   "tests.app_server.port": 1,
   "tests.app_server.ready_timeout_ms": 1000,
+  "tests.app_server.prepare_timeout_ms": 1000,
   "roles.free_models.max_turns": 0,
   "caps.task_size_target_turns": 1,
   "caps.max_phase_tasks": 1,
@@ -303,6 +326,7 @@ export const MINIMUMS = {
   "retries.plan_revisions": 0,
   "retries.spec_revisions": 0,
   "retries.implementation": 0,
+  "retries.precheck": 0,
   "retries.verification": 0,
   "retries.final_review_fix_rounds": 1,
   "retries.cli_errors": 0,
@@ -329,12 +353,16 @@ export const MINIMUMS = {
   "advanced.handoff_wrapup_tokens": 1,
   "advanced.fallback_retry_primary_minutes": 0,
   "advanced.rate_limit_wait_max_minutes": 0,
+  "advanced.max_quota_wait_minutes": 0,
   "advanced.network_wait_minutes": 0,
+  "advanced.network_down_max_hours": 1,
 };
 
 const NULLABLE_TYPES = {
   "workflow.mission_record_dir": ["string", "boolean"],
   "tests.retry_test_command": ["string", "null"],
+  "tests.retry_max_reader_tests": ["number", "null"],
+  "tests.retry_full_selected_ratio": ["number", "null"],
   "tests.timeout_rerun_command": ["string", "null"],
   "tests.app_server.port": ["string", "integer"],
   "caps.plan_reviewer.first_round_reasoning": ["string", "null"],
@@ -485,6 +513,10 @@ function buildSchema(value, path) {
   if (values) schema.enum = values;
   const minimum = minimumFor(path);
   if (minimum !== undefined) schema.minimum = minimum;
+  if (path === "tests.retry_full_selected_ratio") {
+    schema.exclusiveMinimum = 0;
+    schema.maximum = 1;
+  }
   return schema;
 }
 
@@ -508,6 +540,10 @@ export function buildConfigSchema() {
   for (const role of ESCALATION_MODEL_ROLES) {
     properties.roles.properties[role].properties.escalation_model = escalationModelSchema();
   }
+  for (const [section, key, type, minimum] of [["retries", "extra_sessions_per_task", "integer", 0], ["advanced", "handoff_wrapup_tokens", "integer", 1], ["workflow", "gsd_planning_review", "boolean", null]]) {
+    properties[section].properties[key] = {type, description: descriptionFor(`${section}.${key}`), deprecated: true, ...(minimum === null ? {} : {minimum})};
+  }
+  properties.retries.properties.precheck.type = "integer";
   // Schema-only keys: not in DEFAULTS, so setup/fill omit unset optional keys.
   // Unset (null) means never asked; setup/config asks the operator once.
   properties.caps.properties.plan_reviewer.properties.first_round_reasoning = {
@@ -515,6 +551,9 @@ export function buildConfigSchema() {
     description: descriptionFor("caps.plan_reviewer.first_round_reasoning"),
     default: null,
   };
+  properties.tests.properties.fast_gate_risk_paths.items = {type: "string", minLength: 1, pattern: "^(?![A-Za-z]:|/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$))(?!\\s*$).+"};
+  properties.tests.allOf = [{if: {properties: {full_confirmation_cadence: {const: "risk_or_final"}}, required: ["full_confirmation_cadence"]}, then: {required: ["fast_gate_risk_paths"], properties: {fast_gate_risk_paths: {minItems: 1}}}}];
+  for (const key of ["fast_gate_full_every_n_phases", "fast_gate_final_fix_rounds"]) properties.tests.properties[key].type = "integer";
   properties.tests.properties.e2e = {type: ["string", "null"], description: descriptionFor("tests.e2e"), default: null, enum: [...enumFor("tests.e2e"), null]};
   properties.tests.properties.e2e_setup_pending = {type: "boolean", description: descriptionFor("tests.e2e_setup_pending"), default: false};
   return {

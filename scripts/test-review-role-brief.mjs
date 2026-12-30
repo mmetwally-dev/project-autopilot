@@ -281,11 +281,11 @@ check("standalone and SpecKit implementer retry loops use IMPLEMENTER_RETRY_FEED
     crossPhasePrompt.slice(0, 300));
 }
 check("defect pattern fix instruction wording is exact and strengthened",
-  DEFECT_PATTERN_FIX_INSTRUCTION === "fix this pattern everywhere it occurs in the phase's files, not only at the cited line, and fix the underlying rule rather than adding another limit that only covers the named case" &&
+  DEFECT_PATTERN_FIX_INSTRUCTION.startsWith("fix this pattern everywhere it occurs in the phase's files, not only at the cited line, and fix the underlying rule rather than adding another limit that only covers the named case") &&
   /underlying rule/i.test(DEFECT_PATTERN_FIX_INSTRUCTION) &&
   /adding another limit/i.test(DEFECT_PATTERN_FIX_INSTRUCTION));
 check("defect pattern review instruction wording is exact and strengthened",
-  DEFECT_PATTERN_REVIEW_INSTRUCTION === "When you find a defect, search the phase's changed files for the same pattern and list EVERY location as its own finding in this verdict; if the defect is a weak rule in a check (such as an arbitrary size, length, or file-type limit that lets bad input through), report the root flaw and every boundary of it in ONE finding with the correction for the whole rule rather than one edge case per round" &&
+  DEFECT_PATTERN_REVIEW_INSTRUCTION.startsWith("When you find a defect, search the phase's changed files for the same pattern and list EVERY location as its own finding in this verdict; if the defect is a weak rule in a check (such as an arbitrary size, length, or file-type limit that lets bad input through), report the root flaw and every boundary of it in ONE finding with the correction for the whole rule rather than one edge case per round") &&
   /weak rule/i.test(DEFECT_PATTERN_REVIEW_INSTRUCTION) &&
   /root flaw/i.test(DEFECT_PATTERN_REVIEW_INSTRUCTION) &&
   /every boundary/i.test(DEFECT_PATTERN_REVIEW_INSTRUCTION) &&

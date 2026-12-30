@@ -1,6 +1,7 @@
 import { loadReviewFeedback } from "./review-feedback.mjs";
 import { loadFindingTasks } from "./finding-task-locality.mjs";
 import { hasBaseline, headMovedSinceBaseline, scopedDelta } from "./implementation-baseline.mjs";
+import { ORCHESTRATOR_WRITTEN_STATE_KEY } from "./orchestrator-written.mjs";
 
 /**
  * Backlog #9: on resume after a budget stop (or crash/interruption), check if
@@ -52,6 +53,9 @@ export function canReuseFailedReviewOnResume({
   try {
     const opts = { mission };
     if (Array.isArray(declaredPaths)) opts.declaredPaths = declaredPaths;
+    if (state?.[ORCHESTRATOR_WRITTEN_STATE_KEY]) {
+      opts.orchestratorWrittenFiles = state[ORCHESTRATOR_WRITTEN_STATE_KEY];
+    }
     const delta = scopedDelta(repo, reviewKey, opts);
     if (typeof delta === "string" && delta.trim() !== "") {
       return { canReuse: false, reason: "tree-changed" };

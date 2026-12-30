@@ -189,7 +189,7 @@ check("autopilot.mjs wires runUnlinkedReviewImplementerPass in BOTH standalone a
   assert.ok(standaloneCall > 0, "standalone loop must call runUnlinkedReviewImplementerPass");
   assert.ok(speckitCall > standaloneCall, "SpecKit loop must call runUnlinkedReviewImplementerPass");
 
-  const loopGuards = auto.match(/for\(;!unlinkedPass\.handled&&!unlinkedReviewHandled;\)/g) || [];
+  const loopGuards = auto.match(/for\(;!unlinkedPass\.handled&&!unlinkedReviewHandled(?:&&![^;)]+)*;\)/g) || [];
   assert.equal(loopGuards.length, 2, "both standalone and SpecKit per-task loops must skip when unlinkedReviewHandled is true");
 });
 

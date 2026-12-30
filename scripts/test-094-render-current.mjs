@@ -2,8 +2,8 @@
 // Mission 094 Phase 1 task 1.5 — CURRENT RUN + LIVE PROGRESS renderers
 // (`scripts/watch-report.mjs`). The standalone fixture mirrors the watcher.md
 // "## Example" mission 021 so the golden fragments can be asserted verbatim;
-// a second fixture proves the orchestrator-gate variant (`GATE (orchestrator
-// full suite, no agent)`, `command:`, `N/M runs · N passed · F failed`).
+// a second fixture proves the orchestrator-gate variant (`GATE (orchestrator,
+// no agent)`, `command:`, `N/M runs · N passed · F failed`).
 // Asserts the live-only contract (no CURRENT RUN once the mission is finished),
 // the PREP/START/WARN decoded feed, that raw JSON / streaming noise never reach
 // the report, and the helper formatting.
@@ -202,7 +202,7 @@ const POLICY = {
 
   has("current header", "=== CURRENT RUN ===");
   has("stage line", "stage:          IMPLEMENTATION · Phase 2/3 · attempt 2");
-  has("run line", "run:            GATE (orchestrator full suite, no agent)");
+  has("run line", "run:            GATE (orchestrator, no agent)");
   has("command line", "command:        node scripts/test-all.mjs --skip-live");
   has("status line", "status:         RUNNING · pid 82011 (alive)");
   has("started line", "started:        2026-09-29 02:01:10 · elapsed 00:07:42");

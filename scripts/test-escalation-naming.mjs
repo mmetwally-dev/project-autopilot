@@ -63,7 +63,7 @@ const naming = input => decideEscalationName(input);
   const autopilot = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "autopilot.mjs"), "utf8");
   const wiring = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "planning-review-wiring.mjs"), "utf8");
   check("autopilot.mjs no longer hand-builds a budget-exhausted name",
-    !autopilot.includes("_exhausted"), "found '_exhausted' in autopilot.mjs");
+    !autopilot.replaceAll("fast_gate_final_fix_exhausted", "").includes("_exhausted"), "found '_exhausted' in autopilot.mjs");
   check("autopilot.mjs no longer claims 'exhausted its own failure domain'",
     !autopilot.includes("exhausted its own failure domain"));
   // Two escalation sites live in autopilot.mjs (the shared enforceAttemptFailure()

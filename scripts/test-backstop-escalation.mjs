@@ -53,7 +53,7 @@ check("wiring: escalation evidence carries total, turns, largest turn, both firi
     && /evidence:\{role,totalRawTokens:last\.totalRawTokens\?\?result\.capped\.used,turns:last\.turns\?\?null,maxSingleTurnContext:last\.maxSingleTurnContext\?\?null,firings:\[\.\.\.backstop\.firings\]\}/.test(planningBackstop), planningBackstop.slice(0, 600));
   const esc = planningBackstop.indexOf("runaway_session_escalation");
   const die = esc === -1 ? -1 : planningBackstop.indexOf("die(", esc);
-  const cont = esc === -1 ? -1 : planningBackstop.indexOf("handlePlanningContinuation(", esc);
+  const cont = esc === -1 ? -1 : (() => { const i = planningBackstop.slice(esc).search(/(?:handlePlanningContinuation|planningContinuationLive)\(/); return i === -1 ? -1 : esc + i; })();
   check("planning: escalation dies before any continuation allowance is consumed",
     esc !== -1 && die !== -1 && (cont === -1 || die < cont), {esc, die, cont});
   check("planning: first firing still continues the planning loop",
@@ -82,7 +82,7 @@ check("wiring: escalation evidence carries total, turns, largest turn, both firi
   check("loops: first firing still continues the cursor loop",
     blocks.every((b) => b.includes("continue;")));
   check("loops: escalation path never touches the continuation allowance",
-    blocks.every((b) => !b.includes("consumeContinuation(")));
+    blocks.every((b) => !/consumeContinuation(?:Live)?\(/.test(b)));
   check("loops: escalation path never touches failure budgets",
     blocks.every((b) => !/failureBudget|recordFailureBudget|enforceAttemptFailure/.test(b)));
 }

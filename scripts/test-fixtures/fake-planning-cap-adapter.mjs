@@ -51,9 +51,9 @@ function writeArtifacts() {
 if (reviewer) {
   emit({type: "step_start", part: {type: "step-start"}});
   if (!continuation) {
-    // Plan/tasks reviews use the configured 30-turn cap (no stage multiplier),
-    // so the first generation must spin PAST 30 to still trigger the cap.
-    for (let i = 0; i < 60; i += 1) { step(); await sleep(80); }
+    // Plan/tasks reviews use the configured 40-turn cap (no stage multiplier),
+    // so the first generation must spin PAST 40 to still trigger the cap.
+    for (let i = 0; i < 80; i += 1) { step(); await sleep(80); }
     process.exit(0);
   }
   for (let i = 0; i < 2; i += 1) { step(); await sleep(10); }
@@ -72,7 +72,7 @@ if (stage) {
         fs.writeFileSync(notePath, "1. Done — generation 1.\n2. Found — CAP-PLANNER-NOTE.\n3. Next — write the stage artifact.\n4. Dead ends — none.\n");
       } catch { /* scratch may be absent outside the sandbox */ }
     }
-    for (let i = 0; i < 45; i += 1) { step(); await sleep(80); }
+    for (let i = 0; i < 70; i += 1) { step(); await sleep(80); }
     process.exit(0);
   }
   writeArtifacts();

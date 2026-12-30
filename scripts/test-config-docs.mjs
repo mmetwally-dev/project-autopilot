@@ -97,7 +97,7 @@ for (const role of ["planner", "plan_reviewer", "implementer", "code_reviewer", 
 // retries sub-keys
 const retries = example.retries;
 assert(retries && typeof retries === "object", "config.example.json has retries object");
-for (const key of ["plan_revisions", "implementation", "verification", "final_review_fix_rounds", "cli_errors", "infrastructure", "no_progress_sessions", "extra_sessions_per_task"]) {
+for (const key of ["plan_revisions", "implementation", "verification", "final_review_fix_rounds", "cli_errors", "infrastructure", "no_progress_sessions"]) {
   assert(key in retries, `config.example.json retries has '${key}'`);
 }
 
@@ -125,7 +125,7 @@ assert("state_file" in advanced, "config.example.json advanced has state_file");
 assert("runs_dir" in advanced, "config.example.json advanced has runs_dir");
 assert("handoff_max_chars" in advanced, "config.example.json advanced has handoff_max_chars");
 assert("handoff_note_max_chars" in advanced, "config.example.json advanced has handoff_note_max_chars");
-assert("handoff_wrapup_tokens" in advanced, "config.example.json advanced has handoff_wrapup_tokens");
+assert(!("handoff_wrapup_tokens" in advanced), "legacy handoff key omitted");
 assert("fallback_retry_primary_minutes" in advanced, "config.example.json advanced has fallback_retry_primary_minutes");
 assert("checkpoint_after_task" in advanced, "config.example.json advanced has checkpoint_after_task");
 assert("checkpoint_after_phase" in advanced, "config.example.json advanced has checkpoint_after_phase");

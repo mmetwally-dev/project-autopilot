@@ -50,12 +50,11 @@ for (const role of ["planner", "plan_reviewer", "implementer", "code_reviewer", 
 // Backlog #100: every retries budget must explain an explicit 0 and what an
 // absent value does (it keeps the built-in default).
 const retryDescriptions = {
-  "retries.plan_revisions": "an absent value uses the built-in default of 8.",
+  "retries.plan_revisions": "an absent value uses the built-in default of 10.",
   "retries.implementation": "an absent value uses the built-in default of 5.",
   "retries.verification": "an absent value uses the built-in default of 5.",
   "retries.cli_errors": "an absent value uses the built-in default of 3.",
   "retries.infrastructure": "an absent value uses the built-in default of 3.",
-  "retries.extra_sessions_per_task": "an absent value uses the built-in default of 5.",
 };
 for (const [path, defaultSentence] of Object.entries(retryDescriptions)) {
   const description = leaf(schema, path);

@@ -281,18 +281,18 @@ console.log("PASS 3. without escalation_model nothing changes");
     "ap reset clears budgetEscalations in clearAllSpentCounters (global reset)"
   );
 
-  // ap reset clears budgetEscalations in live scoped reset
+  // ap reset clears budgetEscalations in live scoped reset (via budget-matched helper)
   assert.match(
     autoSrc,
-    /delete s\.failureBudgets\[key\];\s*clearBudgetEscalation\(s,\s*scope\);/,
-    "applyPendingBudgetReset clears budgetEscalations for scope"
+    /delete s\.failureBudgets\[key\];\s*clearResetBudgetEscalation\(s,\s*scope,\s*key\);/,
+    "applyPendingBudgetReset clears budgetEscalations for scope via clearResetBudgetEscalation"
   );
 
-  // ap reset clears budgetEscalations in offline scoped reset
+  // ap reset clears budgetEscalations in offline scoped reset (via budget-matched helper)
   assert.match(
     autoSrc,
-    /delete budgets\[key\];\s*clearBudgetEscalation\(s,\s*scope\);/,
-    "resetFailureCommand clears budgetEscalations for scope"
+    /delete budgets\[key\];\s*clearResetBudgetEscalation\(s,\s*scope,\s*key\);/,
+    "resetFailureCommand clears budgetEscalations for scope via clearResetBudgetEscalation"
   );
 
   // Model selection honours budgetEscalations

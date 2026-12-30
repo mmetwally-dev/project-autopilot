@@ -80,17 +80,17 @@ try {
   check("fallback dirs contribute no final-review samples to phase deadlines",
     fb.length === 9 && fb.every((ms) => ms <= 4 * MIN), fb);
 
-  // 6. Wiring: the final-review call site opts in; per-phase sites do not.
+  // 6. Wiring: the final-review call site opts in; per-phase & fast-gate late-fix sites do not.
   const src = fs.readFileSync(new URL("./autopilot.mjs", import.meta.url), "utf8");
   const finalSites = src.match(/roleDeadline\(c,s,"code_reviewer",\{final:true\}\)/g) || [];
-  const phaseSites = src.match(/roleDeadline\(c,s,"code_reviewer"\)/g) || [];
-  check("runFinalReviewSessions (both loops) is the only final site; phase sites unchanged",
-    finalSites.length === 1 && phaseSites.length === 2
+  const phaseSites = src.match(/roleDeadline\(c,\s*s,\s*"code_reviewer"\)/g) || [];
+  check("runFinalReviewSessions (both loops) is the only final site; phase + fast-gate late-fix sites = 4",
+    finalSites.length === 1 && phaseSites.length === 4
     && /async function runFinalReviewSessions[\s\S]{0,400}roleDeadline\(c,s,"code_reviewer",\{final:true\}\)/.test(src),
     {finalSites: finalSites.length, phaseSites: phaseSites.length});
-  check("no roleDeadline verifier call exists outside the per-phase loops (no final verifier site)",
-    (src.match(/roleDeadline\(c,s,"verifier"\)/g) || []).length === 2
-    && !/roleDeadline\(c,s,"verifier",\{final/.test(src));
+  check("no final-review roleDeadline verifier call exists (phase + fast-gate late-fix sites = 4)",
+    (src.match(/roleDeadline\(c,\s*s,\s*"verifier"\)/g) || []).length === 4
+    && !/roleDeadline\(c,\s*s,\s*"verifier",\{final/.test(src));
 } finally {
   fs.rmSync(root, {recursive: true, force: true});
 }

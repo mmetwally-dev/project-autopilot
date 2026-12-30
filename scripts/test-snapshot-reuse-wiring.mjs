@@ -87,11 +87,11 @@ check(
 // The after-site lives after makeRelayResult: store the fresh
 // after-snapshot only on clean relays; on policy violation / read-only
 // breach clear the cache with a logged reason and store nothing.
-const resultIdx = autopilotSource.indexOf("const result=makeRelayResult(");
+const resultIdx = autopilotSource.indexOf("let result=makeRelayResult(");
 // Rest of the enclosing runRelay body after the makeRelayResult site.
 const runRelayBody = functionBody(autopilotSource, "function runRelay(");
-const afterWindow = resultIdx !== -1 && runRelayBody.includes("const result=makeRelayResult(")
-  ? runRelayBody.slice(runRelayBody.indexOf("const result=makeRelayResult(")) : "";
+const afterWindow = resultIdx !== -1 && runRelayBody.includes("let result=makeRelayResult(")
+  ? runRelayBody.slice(runRelayBody.indexOf("let result=makeRelayResult(")) : "";
 check("after-site: makeRelayResult site exists", resultIdx !== -1);
 check(
   "after-site: autopilot.mjs imports the cache store helpers",
@@ -451,7 +451,7 @@ if (process.exitCode) {
 
   // Relay call site passes the before/after objects through (shorthand, not
   // fingerprints or narrowed projections).
-  const callIdx = autopilotSource.indexOf("const result=makeRelayResult({");
+  const callIdx = autopilotSource.indexOf("let result=makeRelayResult({");
   const callWindow = callIdx !== -1 ? autopilotSource.slice(callIdx, callIdx + 600) : "";
   check("verdict-shape: makeRelayResult call site exists", callIdx !== -1);
   check(
@@ -460,7 +460,7 @@ if (process.exitCode) {
   );
 
   // The after-site verdict input is always a fresh snapshot, never reused.
-  const afterDecl = callIdx !== -1 ? autopilotSource.slice(Math.max(0, callIdx - 800), callIdx) : "";
+  const afterDecl = callIdx !== -1 ? autopilotSource.slice(Math.max(0, callIdx - 1500), callIdx) : "";
   check(
     "verdict-shape: after verdict input is a fresh gitSnapshot(cwd), never cached.snapshot",
     afterDecl.includes("const after=gitSnapshot(cwd);") && !/cached\?\.snapshot/.test(afterDecl)

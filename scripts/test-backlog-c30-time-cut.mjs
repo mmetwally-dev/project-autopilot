@@ -40,6 +40,35 @@ assert.match(continuationBrief,/cut by the time limit while running npx playwrig
 assert.match(continuationBrief,/Do not re-run that command whole/);
 assert.doesNotMatch(JSON.stringify(cutResult),/STRUCTURED_OUTPUT_MISSING/);
 
+// Antigravity near-deadline (!timedOut) with a real classified failure must NOT
+// be converted to a time-cut or have result.failure erased.
+for (const failureClass of ['RATE_LIMITED', 'AUTH_REQUIRED', 'ACCOUNT_ACCESS_REFUSED', 'PERMISSION_DENIED', 'PROVIDER_ERROR', 'NETWORK_UNAVAILABLE', 'CONFIG_ERROR', 'INVOCATION_MISMATCH']) {
+  const realFailureResult = {status: 'failed', failure: {class: failureClass, domain: 'infrastructure', retryable: false}};
+  const nearDeadline = classifyTimeCutContinuation(realFailureResult, {
+    timedOut: false,
+    adapter: 'antigravity',
+    elapsedMs: 2699500,
+    limitMs: 2700000,
+    failed: true,
+    failureClass,
+  });
+  assert.equal(nearDeadline, null, `${failureClass} near deadline without timedOut must not become a time-cut`);
+  assert.equal(realFailureResult.failure?.class, failureClass, `${failureClass} must remain intact`);
+}
+// Generic non-timedOut failures (PROCESS_EXIT_NONZERO / TIMEOUT / STRUCTURED_OUTPUT_MISSING / null) near deadline still time-cut for antigravity.
+for (const genericClass of [null, 'TIMEOUT', 'PROCESS_EXIT_NONZERO', 'STRUCTURED_OUTPUT_MISSING']) {
+  const genericResult = {status: 'failed', failure: genericClass ? {class: genericClass} : null};
+  const cut = classifyTimeCutContinuation(genericResult, {
+    timedOut: false,
+    adapter: 'antigravity',
+    elapsedMs: 2699500,
+    limitMs: 2700000,
+    failed: true,
+  });
+  assert.equal(cut?.type, 'time', `${genericClass ?? 'null'} near deadline on antigravity must still time-cut`);
+  assert.equal(genericResult.failure, null);
+}
+
 // The same batching authority drives standalone and SpecKit: six findings
 // for one owner produce two implementer runs (4 + 2), then review may resume.
 for (const framework of ['standalone','speckit']) {

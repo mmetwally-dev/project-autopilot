@@ -29,6 +29,7 @@
 // them and none re-derives the offset inline.
 import fs from "node:fs";
 import path from "node:path";
+import { gateFailureImpactPaths, groupScopedGateRepairs } from "./gate-failure-routing.mjs";
 import {
   normalizeFindingsWithSource,
   loadReviewFeedback,
@@ -104,7 +105,7 @@ export function labelToIndex(label) {
 // and guessing one would attribute the finding to the wrong task.
 function findingLocation(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
-  const value = raw.location ?? raw.file ?? raw.path ?? "";
+  const value = raw.location ?? raw.file ?? raw.path ?? raw.gateFailure?.file ?? "";
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 }
 
@@ -479,7 +480,7 @@ export function findExactFileOwner(location, taskOwnership, currentTaskIds = [])
 // in missionTaskOwnership, it resolves as "cross-phase" rather than falling
 // through to "phase" or "none", so a cross-phase defect gets one targeted repair
 // instead of re-launching every open task in the current phase.
-function resolveFinding(raw, taskIds, factsByTask, taskOwnership) {
+function resolveFinding(raw, taskIds, factsByTask, taskOwnership, { origin = null } = {}) {
   const declared = declaredTaskIds(raw, taskIds);
   if (declared.length) return {taskIds: declared, source: "declared"};
   const byFile = fileTaskIds(raw, taskIds, factsByTask, taskOwnership);
@@ -500,7 +501,7 @@ function resolveFinding(raw, taskIds, factsByTask, taskOwnership) {
     }
   }
   const isExplicitPhase = raw && typeof raw === "object" && !Array.isArray(raw) && Array.isArray(raw.tasks) && raw.tasks.length === 0;
-  const isUnownedFile = Boolean(loc);
+  const isUnownedFile = origin !== "gate" && Boolean(loc);
   if (isExplicitPhase || isUnownedFile) {
     const preferredId = (loc ? taskThatChangedFile(comparablePath(loc), taskIds, factsByTask, taskOwnership) : null)
       ?? (taskIds.length ? taskIds[0] : null);
@@ -525,11 +526,12 @@ function resolveFinding(raw, taskIds, factsByTask, taskOwnership) {
 // `factsByTask` must be the PRE-WIPE
 // `checkpoint.roleProgress.implementer.factsByTask`: by the time
 // applyCheckpointTransition() runs on a FAIL, that map is empty.
-export function mapFindingsToTasks({findings, taskIds, factsByTask, taskOwnership} = {}) {
+export function mapFindingsToTasks({findings, taskIds, factsByTask, taskOwnership, origin = null, inventoryComplete = false} = {}) {
   const ids = (Array.isArray(taskIds) ? taskIds : []).filter(id => typeof id === "string" && id);
   const facts = factsByTask && typeof factsByTask === "object" ? factsByTask : {};
   const {implementationFindings} = splitManualCheckFindings(findings);
-  return normalizeFindingsWithSource(implementationFindings).map(({raw}) => resolveFinding(raw, ids, facts, taskOwnership));
+  const normOpts = origin === "gate" && inventoryComplete === true ? {completeInventory: true} : undefined;
+  return normalizeFindingsWithSource(implementationFindings, normOpts).map(({raw}) => resolveFinding(raw, ids, facts, taskOwnership, {origin}));
 }
 
 // The union of every mapped task, in `taskIds` order (never in finding order,
@@ -599,18 +601,65 @@ export function affectedTaskIds(entries, taskIds) {
 // `factsByTask[id]` of every task in `taskIds` NOT in `affected`, filled
 // only when `allMapped === true`, `carryAllowed === true`, and the task has
 // a facts entry; otherwise `{}` (redo everything, today's behaviour).
-export function recordFindingTasks(state, key, {phaseTaskDigest, findings, taskIds, factsByTask, revision, carryAllowed, taskOwnership, origin = null} = {}) {
+export function recordFindingTasks(state, key, {phaseTaskDigest, findings, taskIds, factsByTask, revision, carryAllowed, taskOwnership, origin = null, repoRoot, inventoryComplete, allGateFailures = null, mixedGateFindings = false} = {}) {
   if (!state || typeof state !== "object" || !key) return null;
   const ids = (Array.isArray(taskIds) ? taskIds : []).filter(id => typeof id === "string" && id);
   const ownership = taskOwnership ?? loadTaskOwnership(state);
   const {implementationFindings, manualChecks} = splitManualCheckFindings(findings);
-  const entries = mapFindingsToTasks({findings: implementationFindings, taskIds: ids, factsByTask, taskOwnership: ownership});
+  const normOpts = origin === "gate" && inventoryComplete === true ? {completeInventory: true} : undefined;
+  const normalized = normalizeFindingsWithSource(implementationFindings, normOpts);
+  const facts = factsByTask && typeof factsByTask === "object" && !Array.isArray(factsByTask) ? factsByTask : {};
+  const entries = normalized.map(({raw}) => ({...resolveFinding(raw, ids, facts, ownership, {origin: origin === "gate" && mixedGateFindings && !raw?.gateFailure ? "verifier" : origin}), ...(origin === "gate" && mixedGateFindings ? {gateFinding: Boolean(raw?.gateFailure)} : {})}));
+  const filesByTask = origin === "gate"
+    ? new Map(ids.map(id => [id, taskFilesForId(id, facts, ownership)]))
+    : null;
+  const changedFiles = filesByTask
+    ? [...new Set([...filesByTask.values()].flatMap(files => [...files]))]
+    : [];
+  if (origin === "gate" && repoRoot) {
+    for (let i = 0; i < normalized.length; i++) {
+      const failure = normalized[i].raw?.gateFailure;
+      if (!failure || entries[i]?.source === "declared") continue;
+      const paths = gateFailureImpactPaths({failure, repoRoot, changedFiles});
+      const candidates = ids.filter(id => paths.some(file => filesByTask.get(id).has(file)));
+      if (candidates.length) entries[i] = {...entries[i], taskIds: candidates, source: "file"};
+    }
+  }
   const {taskIds: affected, allMapped, crossPhase} = affectedTaskIds(entries, ids);
+  // Defense-in-depth for complete gate inventories: detect cap truncation and
+  // also block carry for any task owning or impacted by a failure in the full
+  // redGate.failures list (even if a failure exceeded a feedback cap).
+  let truncatedByCap = false;
+  if (origin === "gate" && inventoryComplete === true && implementationFindings.length > normalized.length) {
+    const unbounded = normalizeFindingsWithSource(implementationFindings, {
+      maxFindings: implementationFindings.length + 1,
+      maxTotalChars: Number.MAX_SAFE_INTEGER,
+    });
+    truncatedByCap = unbounded.length > normalized.length;
+  }
+  const extraBlockedCarryTasks = new Set();
+  if (origin === "gate" && inventoryComplete === true && Array.isArray(allGateFailures) && allGateFailures.length && filesByTask) {
+    for (const failure of allGateFailures) {
+      const fPath = comparablePath(failure?.file);
+      if (fPath) {
+        for (const id of ids) {
+          if (filesByTask.get(id).has(fPath)) extraBlockedCarryTasks.add(id);
+        }
+      }
+      if (repoRoot) {
+        const paths = gateFailureImpactPaths({failure, repoRoot, changedFiles});
+        for (const id of ids) {
+          if (paths.some(file => filesByTask.get(id).has(file))) extraBlockedCarryTasks.add(id);
+        }
+      }
+    }
+  }
+  const effectiveCarryAllowed = carryAllowed === true && !truncatedByCap;
   const rev = Number.isInteger(revision) && revision >= 1 ? revision : null;
   const carry = {};
-  if (allMapped && carryAllowed === true && rev !== null) {
-    const facts = factsByTask && typeof factsByTask === "object" && !Array.isArray(factsByTask) ? factsByTask : {};
-    const affectedSet = new Set(affected);
+  const independentUnmapped = origin === "gate" && mixedGateFindings && normalized.some(({raw}, i) => !raw?.gateFailure && !MAPPED_SOURCES.includes(entries[i]?.source));
+  if (entries.length > 0 && !independentUnmapped && (allMapped || (origin === "gate" && inventoryComplete === true)) && effectiveCarryAllowed && rev !== null) {
+    const affectedSet = new Set([...affected, ...extraBlockedCarryTasks]);
     for (const id of ids) {
       if (affectedSet.has(id)) continue;
       const entry = facts[id];
@@ -618,18 +667,24 @@ export function recordFindingTasks(state, key, {phaseTaskDigest, findings, taskI
       carry[id] = JSON.parse(JSON.stringify(entry));
     }
   }
+  const normalizedRaws = normalized.map(item => item.raw);
+  const blockedList = [...extraBlockedCarryTasks].filter(id => !affected.includes(id));
   const record = {
     phaseTaskDigest: typeof phaseTaskDigest === "string" ? phaseTaskDigest : null,
     taskIds: ids,
     entries,
     affected,
     crossPhase: crossPhase ?? [],
+    ...(origin === "gate" && typeof inventoryComplete === "boolean" ? {inventoryComplete} : {}),
+    ...(typeof carryAllowed === "boolean" || truncatedByCap ? {carryAllowed: effectiveCarryAllowed} : {}),
+    ...(origin === "gate" && inventoryComplete === true ? {scopedGateRepairs: groupScopedGateRepairs(entries.map((entry, i) => !mixedGateFindings || normalizedRaws[i]?.gateFailure || entry.source === "cross-phase" ? entry : null), normalizedRaws)} : {}),
+    ...(blockedList.length ? {blockedCarryTaskIds: blockedList} : {}),
     manualChecks: manualChecks ?? [],
     allMapped,
     revision: rev,
     carry,
-    factsByTask: factsByTask && typeof factsByTask === "object" && !Array.isArray(factsByTask)
-      ? JSON.parse(JSON.stringify(factsByTask))
+    factsByTask: facts && typeof facts === "object" && !Array.isArray(facts)
+      ? JSON.parse(JSON.stringify(facts))
       : {},
     ...(typeof origin === "string" && origin.trim() ? {origin: origin.trim()} : {}),
     at: new Date().toISOString(),
@@ -724,6 +779,7 @@ export function loadFindingTasks(state, key, {phaseTaskDigest} = {}) {
     entries: slot.entries.map(entry => ({
       taskIds: [...entry.taskIds],
       source: entry.source,
+      ...(typeof entry.gateFinding === "boolean" ? {gateFinding: entry.gateFinding} : {}),
       ...(entry.ownerTaskId ? {ownerTaskId: entry.ownerTaskId} : {}),
       ...(entry.ownerPhaseIndex != null ? {ownerPhaseIndex: entry.ownerPhaseIndex} : {}),
       ...(entry.ownerPhaseName ? {ownerPhaseName: entry.ownerPhaseName} : {}),
@@ -732,6 +788,10 @@ export function loadFindingTasks(state, key, {phaseTaskDigest} = {}) {
     })),
     affected: [...slot.affected],
     crossPhase: Array.isArray(slot.crossPhase) ? JSON.parse(JSON.stringify(slot.crossPhase)) : [],
+    ...(slot.origin === "gate" && typeof slot.inventoryComplete === "boolean" ? {inventoryComplete: slot.inventoryComplete} : {}),
+    ...(typeof slot.carryAllowed === "boolean" ? {carryAllowed: slot.carryAllowed} : {}),
+    ...(slot.origin === "gate" && slot.inventoryComplete === true ? {scopedGateRepairs: Array.isArray(slot.scopedGateRepairs) ? structuredClone(slot.scopedGateRepairs) : []} : {}),
+    ...(Array.isArray(slot.blockedCarryTaskIds) && slot.blockedCarryTaskIds.length ? {blockedCarryTaskIds: [...slot.blockedCarryTaskIds]} : {}),
     manualChecks: Array.isArray(slot.manualChecks) ? [...slot.manualChecks] : [],
     completedCrossPhaseRepairs: slot.completedCrossPhaseRepairs && typeof slot.completedCrossPhaseRepairs === "object"
       ? JSON.parse(JSON.stringify(slot.completedCrossPhaseRepairs))
@@ -880,6 +940,7 @@ export function findingsForTask({findings, record, taskId, revision, phaseTasks}
     const entry = record.entries[i];
     const source = entry && typeof entry === "object" ? entry.source : undefined;
     const taskIds = entry && typeof entry === "object" && Array.isArray(entry.taskIds) ? entry.taskIds : [];
+    if (record.origin === "gate" && record.inventoryComplete === true && ["cross-phase", "none"].includes(source) && (entry.gateFinding !== false || source === "cross-phase")) continue;
     if (MAPPED_SOURCES.includes(source) && taskIds.length > 0) {
       if (typeof taskId === "string" && taskId && taskIds.includes(taskId)) own.push(list[i]);
       // Backlog #3 (b): a task re-run because its own local check failed

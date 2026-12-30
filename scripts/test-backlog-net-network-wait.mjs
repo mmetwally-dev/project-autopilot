@@ -183,6 +183,7 @@ function check(label, condition, detail) {
 // ── 4. Wait/backoff schedule, limit, DNS early retry, watch event & report ──
 {
   const savedHooks = { ...__networkWaitHooks };
+  __networkWaitHooks.internetCheck = async () => true; // provider-only outage path: no real network in tests
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ap-net-wait-"));
   const missionDir = path.join(tmpDir, ".autopilot", "missions", "009-net-test");
   fs.mkdirSync(missionDir, { recursive: true });
@@ -338,6 +339,7 @@ function check(label, condition, detail) {
 // ── 5. Escalation message & resolvePlanningReviewAttempt wiring ─────────────
 {
   const savedHooks = { ...__networkWaitHooks };
+  __networkWaitHooks.internetCheck = async () => true; // provider-only outage path: no real network in tests
   try {
     let fakeNow = 1_795_000_000_000;
     __networkWaitHooks.now = () => fakeNow;

@@ -50,6 +50,37 @@ export function resultOf(event) {
   return event?.result && typeof event.result === "object" ? event.result : null;
 }
 
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+}
+
+// Extract AGY's conversation_id strictly from AGY protocol events
+// (preferring init, falling back to step_update, then terminal result),
+// never from assistant prose, tool output, stderr, or unparsed stdout.
+export function agySessionIdFromEvents(events) {
+  if (!Array.isArray(events)) return null;
+  let initId = null;
+  let stepId = null;
+  let resultId = null;
+  for (const event of events) {
+    if (!event || typeof event !== "object") continue;
+    if (event.type === "stderr" || event.type === "unparsed_stdout") continue;
+    if (event.event === "init") {
+      const cid = nonEmptyString(event.conversation_id) ?? nonEmptyString(event.init?.conversation_id);
+      if (cid) initId = cid;
+    } else if (event.event === "step_update") {
+      const step = stepOf(event);
+      const cid = nonEmptyString(event.conversation_id) ?? nonEmptyString(step?.conversation_id);
+      if (cid) stepId = cid;
+    } else if (event.event === "result") {
+      const res = resultOf(event);
+      const cid = nonEmptyString(event.conversation_id) ?? nonEmptyString(res?.conversation_id);
+      if (cid) resultId = cid;
+    }
+  }
+  return initId ?? stepId ?? resultId ?? null;
+}
+
 // Tool-name classification over agy's tool namespace (seen live in init.tools).
 export const AGY_WRITE_TOOLS = new Set([
   "write_to_file", "write_file", "replace_file_content", "multi_replace_file_content",
@@ -773,19 +804,23 @@ function readGlobalPermissions(homeDir) {
   }
 }
 
-// Per-run permissions allow-rule writer: emits a scratch-dir settings file at
+// Per-run permissions allow-rule writer: emits a settings file at
 // <scratchDir>/.gemini/antigravity-cli/settings.json (the documented settings
 // path joined without hardcoding $HOME, via AGY_SETTINGS_RELATIVE_PATH), so a
-// run can point at it (e.g. by redirecting HOME) without ever touching the
-// user's global settings. Merges the user's global permissions (allow rules
-// appended and deduplicated; deny rules and other permission lists copied
-// unchanged) so user grants/denials are preserved. Returns the written file path.
+// run can point at it without ever touching the user's global settings.
+// Merges the user's global permissions (allow rules appended and deduplicated;
+// deny rules and other permission lists copied unchanged) so user
+// grants/denials are preserved. Returns the written file path.
 // Never --dangerously-skip-permissions: this is scoped allow-listing only.
 export function writeAgyAllowRule(scratchDir, extraRules = [], options = {}) {
   if (!scratchDir || String(scratchDir) === "") throw new Error("writeAgyAllowRule requires a scratchDir.");
   const settingsPath = path.join(String(scratchDir), AGY_SETTINGS_RELATIVE_PATH);
-  const scratchNorm = String(scratchDir).replace(/\/+$/, "");
-  const ourRules = [`write_file(${scratchNorm}/)`, ...(Array.isArray(extraRules) ? extraRules : [])];
+  const scratchTarget = options.scratchWriteTarget !== undefined ? options.scratchWriteTarget : scratchDir;
+  const scratchNorm = scratchTarget ? String(scratchTarget).replace(/\/+$/, "") : "";
+  const ourRules = [
+    ...(options.includeScratchWrite === false || !scratchNorm ? [] : [`write_file(${scratchNorm}/)`]),
+    ...(Array.isArray(extraRules) ? extraRules : []),
+  ];
 
   const homeDir = resolveHomeDir(options);
   const globalPermissions = readGlobalPermissions(homeDir);
@@ -808,18 +843,47 @@ export function writeAgyAllowRule(scratchDir, extraRules = [], options = {}) {
   return settingsPath;
 }
 
-// Write roles get command(*), the same policy as opencode --auto /
-// claude --allowedTools Bash / codex --sandbox workspace-write; agy's other
-// checks stay; never --dangerously-skip-permissions.
-export function agyAllowRulesForRole(roleName, config = {}, {speckit = false, repo} = {}) {
+// Both write roles and read-only roles (plan_reviewer, code_reviewer, verifier)
+// get command(*), matching claude (--allowedTools Read,Glob,Grep,Bash) and
+// codex (exec). Repository read-only containment is OS-enforced by bubblewrap
+// (--ro-bind), so read-only roles can run search/diff/vitest/ap-browser-check
+// without hitting PERMISSION_DENIED while still unable to mutate the repo.
+export function agyAllowRulesForRole(roleName, config = {}, {readOnly = false, speckit = false, repo} = {}) {
   return ["command(*)"];
 }
 
-// Backlog #7: extra argv for the production relay. An agy WRITE role gets
-// `--settings <file>`, a per-run file under the run's own dir; read-only runs
-// and other adapters get nothing (read-only containment is unchanged).
-export function agyRelayExtraArgs({adapter, readOnly, roleName, config, runDir, repo, homeDir}) {
-  if (adapter !== "antigravity" || readOnly) return [];
-  const rules = agyAllowRulesForRole(roleName, config, {speckit: fs.existsSync(path.join(String(repo ?? ""), ".specify")), repo});
-  return ["--settings", writeAgyAllowRule(path.join(String(runDir), "agy"), rules, {homeDir})];
+// Extra argv for the production relay. Every AGY role (write and read-only:
+// plan_reviewer, code_reviewer, verifier) gets a per-run `--settings` file
+// without touching the user's global AGY settings. Inside a read-only
+// bubblewrap envelope:
+// - The scratch write grant targets the visible sandbox scratch dir
+//   (`/workspace/scratch/`) so hand-off notes and browser-check artifacts work.
+// - When `runDir` lives inside `repo`, the settings file is written under
+//   `runDir/agy/...` and mapped into `visibleRepo` (read-only / tamper-proof).
+// - When `runDir` is outside `repo` (e.g. adhoc or worktree), it falls back to
+//   `scratchDir/.autopilot-agy-settings/...` mapped into `visibleScratch`.
+export function agyRelayExtraArgs({adapter, readOnly, roleName, config, runDir, repo, visibleRepo, scratchDir, visibleScratch, inEnvelope = false, homeDir}) {
+  if (adapter !== "antigravity") return [];
+  const rules = agyAllowRulesForRole(roleName, config, {readOnly, speckit: fs.existsSync(path.join(String(repo ?? ""), ".specify")), repo});
+  if (readOnly && inEnvelope) {
+    const scratchWriteTarget = visibleScratch || "/workspace/scratch";
+    const candidateDir = path.join(String(runDir), "agy");
+    const relFromRepo = repo ? path.relative(String(repo), candidateDir) : "..";
+    const insideRepo = Boolean(repo && visibleRepo && relFromRepo && !relFromRepo.startsWith("..") && !path.isAbsolute(relFromRepo));
+    if (insideRepo) {
+      const settingsPath = writeAgyAllowRule(candidateDir, rules, {homeDir, scratchWriteTarget});
+      const relative = path.relative(String(repo), settingsPath);
+      return ["--settings", path.join(visibleRepo, relative)];
+    }
+    if (scratchDir && visibleScratch) {
+      const fallbackDir = path.join(String(scratchDir), ".autopilot-agy-settings");
+      const settingsPath = writeAgyAllowRule(fallbackDir, rules, {homeDir, scratchWriteTarget});
+      const relative = path.relative(String(scratchDir), settingsPath);
+      return ["--settings", path.join(visibleScratch, relative)];
+    }
+    if (!visibleRepo) throw new Error("agy read-only envelope repository path is missing");
+    throw new Error("agy settings path is outside repository and no scratchDir fallback was provided");
+  }
+  const settingsPath = writeAgyAllowRule(path.join(String(runDir), "agy"), rules, {homeDir});
+  return ["--settings", settingsPath];
 }

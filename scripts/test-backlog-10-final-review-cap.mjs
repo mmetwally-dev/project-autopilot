@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Backlog #10:
-// - Final review turns cap: 2x per-phase code_reviewer cap by default,
-//   configurable via caps.final_review_max_turns (null = 2x default).
+// - Final review turns cap: fixed default of 50 (owner 2026-12-25),
+//   configurable via caps.final_review_max_turns (null = 50).
 // - Config layout, validation, and JSON schema for caps.final_review_max_turns.
 // - Wrap-up session store subpaths & copyWrapUpSessionStore for claude,
 //   opencode, antigravity (and null for codex), verified with a fake claude
@@ -34,23 +34,23 @@ function check(name, condition, detail) {
 }
 
 // ── 1. resolveFinalReviewMaxTurns ─────────────────────────────────────────
-check("cap: default is 2x code_reviewer default (44)",
-  resolveFinalReviewMaxTurns({}) === 44,
+check("cap: default is a fixed 50",
+  resolveFinalReviewMaxTurns({}) === 50,
   resolveFinalReviewMaxTurns({}));
 
-check("cap: null final_review_max_turns uses 2x code_reviewer cap",
-  resolveFinalReviewMaxTurns({final_review_max_turns: null, caps: {code_reviewer: {max_turns: 30}}}) === 60);
+check("cap: null final_review_max_turns uses the fixed 50 whatever code_reviewer is",
+  resolveFinalReviewMaxTurns({final_review_max_turns: null, caps: {code_reviewer: {max_turns: 30}}}) === 50);
 
-check("cap: explicit final_review_max_turns overrides 2x default",
+check("cap: explicit final_review_max_turns overrides the default",
   resolveFinalReviewMaxTurns({final_review_max_turns: 55, caps: {code_reviewer: {max_turns: 30}}}) === 55);
 
 check("cap: per-phase code_reviewer cap stays unchanged when final_review_max_turns is set",
   resolvePerRoleLimits("code_reviewer", {final_review_max_turns: 55, caps: {code_reviewer: {max_turns: 30}}}).perTaskMaxTurns === 30);
 
-check("cap: invalid final_review_max_turns falls back to 2x",
+check("cap: invalid final_review_max_turns falls back to the fixed 50",
   resolveFinalReviewMaxTurns({final_review_max_turns: 0, caps: {code_reviewer: {max_turns: 25}}}) === 50
-  && resolveFinalReviewMaxTurns({final_review_max_turns: -5}) === 44
-  && resolveFinalReviewMaxTurns({final_review_max_turns: 1.5}) === 44);
+  && resolveFinalReviewMaxTurns({final_review_max_turns: -5}) === 50
+  && resolveFinalReviewMaxTurns({final_review_max_turns: 1.5}) === 50);
 
 check("cap: free model turns cap still applies as floor",
   resolveFinalReviewMaxTurns(
@@ -59,8 +59,8 @@ check("cap: free model turns cap still applies as floor",
   ) === 50);
 
 // ── 2. Config layout, validation, and schema ──────────────────────────────
-check("layout: DEFAULTS.caps.final_review_max_turns is null",
-  DEFAULTS.caps.final_review_max_turns === null);
+check("layout: DEFAULTS.caps.final_review_max_turns is 50",
+  DEFAULTS.caps.final_review_max_turns === 50);
 
 {
   const layout = structuredClone(DEFAULTS);
@@ -98,7 +98,7 @@ check("layout: DEFAULTS.caps.final_review_max_turns is null",
   const schema = buildConfigSchema();
   const node = schema.properties?.caps?.properties?.final_review_max_turns;
   check("schema: caps.final_review_max_turns has nullable integer with minimum 1",
-    node && Array.isArray(node.type) && node.type.includes("integer") && node.type.includes("null") && node.minimum === 1 && node.default === null,
+    node && Array.isArray(node.type) && node.type.includes("integer") && node.type.includes("null") && node.minimum === 1 && node.default === 50,
     node);
 }
 

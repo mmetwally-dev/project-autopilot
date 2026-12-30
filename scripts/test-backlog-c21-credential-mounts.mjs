@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Backlog C21 (item 7) regression tests:
+// Backlog C21 (item 7) & Backlog #6 regression tests:
 // OAuth credential files (claude ~/.claude/.credentials.json, codex
-// ~/.codex/auth.json) must be bound WRITABLE as single files (--bind) inside
+// ~/.codex/auth.json, antigravity ~/.gemini/antigravity-cli/antigravity-oauth-token)
+// must be bound WRITABLE as single files (--bind) inside
 // the read-only bubblewrap envelope so rotated refresh tokens persist back to
 // the host, while every other permission file stays --ro-bind, missing files
 // and directories are skipped, and copyWrapUpSessionStore never copies
@@ -18,6 +19,7 @@ import {validateAdapterContract} from "./agent-contract.mjs";
 import {buildExecutionEnvelope, mapEnvironmentIntoEnvelope} from "./execution-envelope.mjs";
 import {assembleAdapterLaunchPlan} from "./launch-plan.mjs";
 import {copyWrapUpSessionStore} from "./per-task-budget.mjs";
+import {agyRelayExtraArgs} from "./agy-events.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const skillRoot = path.resolve(here, "..");
@@ -90,8 +92,18 @@ check("codex permission_files keeps ~/.codex/config.toml and excludes ~/.codex/a
   && !adapters.codex.permission_files.includes("~/.codex/auth.json"),
   JSON.stringify(adapters.codex?.permission_files));
 
-check("antigravity has no permission_files or credential_files",
-  adapters.antigravity?.permission_files == null && adapters.antigravity?.credential_files == null);
+check("antigravity declares ~/.gemini/antigravity-cli/antigravity-oauth-token in credential_files",
+  Array.isArray(adapters.antigravity?.credential_files)
+  && adapters.antigravity.credential_files.length === 1
+  && adapters.antigravity.credential_files[0] === "~/.gemini/antigravity-cli/antigravity-oauth-token",
+  JSON.stringify(adapters.antigravity?.credential_files));
+
+check("antigravity permission_files declares ~/.gemini/antigravity-cli/settings.json and excludes ~/.gemini/antigravity-cli/antigravity-oauth-token",
+  Array.isArray(adapters.antigravity?.permission_files)
+  && adapters.antigravity.permission_files.length === 1
+  && adapters.antigravity.permission_files[0] === "~/.gemini/antigravity-cli/settings.json"
+  && !adapters.antigravity.permission_files.includes("~/.gemini/antigravity-cli/antigravity-oauth-token"),
+  JSON.stringify(adapters.antigravity?.permission_files));
 
 {
   const base = {binary: "fake", probe: ["--version"], write: ["run"], read_only: ["plan"]};
@@ -129,6 +141,7 @@ if (process.platform === "win32") {
   const scratchDir = path.join(tmpRoot, "scratch");
   fs.mkdirSync(path.join(fakeHome, ".claude"), {recursive: true});
   fs.mkdirSync(path.join(fakeHome, ".codex"), {recursive: true});
+  fs.mkdirSync(path.join(fakeHome, ".gemini", "antigravity-cli"), {recursive: true});
   fs.mkdirSync(repo, {recursive: true});
   fs.mkdirSync(scratchDir, {recursive: true});
   fs.writeFileSync(path.join(repo, "tracked.txt"), "repo-original");
@@ -137,6 +150,8 @@ if (process.platform === "win32") {
   const claudeSettingsFile = path.join(fakeHome, ".claude", "settings.json");
   const codexAuthFile = path.join(fakeHome, ".codex", "auth.json");
   const codexConfigFile = path.join(fakeHome, ".codex", "config.toml");
+  const agyTokenFile = path.join(fakeHome, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  const agySettingsFile = path.join(fakeHome, ".gemini", "antigravity-cli", "settings.json");
 
   const CLAUDE_CRED_V1 = JSON.stringify({refreshToken: "fake-claude-v1"});
   const CLAUDE_CRED_V2 = JSON.stringify({refreshToken: "fake-claude-v2-rotated"});
@@ -144,14 +159,58 @@ if (process.platform === "win32") {
   const CODEX_AUTH_V1 = JSON.stringify({refresh_token: "fake-codex-v1"});
   const CODEX_AUTH_V2 = JSON.stringify({refresh_token: "fake-codex-v2-rotated"});
   const CODEX_CONFIG_ORIG = "model = \"o3\"\n";
+  const AGY_TOKEN_V1 = JSON.stringify({refresh_token: "fake-agy-v1"});
+  const AGY_TOKEN_V2 = JSON.stringify({refresh_token: "fake-agy-v2-rotated"});
+  const AGY_SETTINGS_ORIG = JSON.stringify({security: {enablePermanentToolApproval: false}});
 
   fs.writeFileSync(claudeCredFile, CLAUDE_CRED_V1);
   fs.writeFileSync(claudeSettingsFile, CLAUDE_SETTINGS_ORIG);
   fs.writeFileSync(codexAuthFile, CODEX_AUTH_V1);
   fs.writeFileSync(codexConfigFile, CODEX_CONFIG_ORIG);
+  fs.writeFileSync(agyTokenFile, AGY_TOKEN_V1);
+  fs.writeFileSync(agySettingsFile, AGY_SETTINGS_ORIG);
 
   process.env.HOME = fakeHome;
   try {
+    const verifierRunDir = path.join(repo, ".autopilot", "runs", "verifier");
+    const verifierArgs = agyRelayExtraArgs({
+      adapter: "antigravity", readOnly: true, roleName: "verifier",
+      config: {}, runDir: verifierRunDir, repo,
+      visibleRepo: "/workspace/repository", inEnvelope: true, homeDir: fakeHome
+    });
+    const verifierSettingsHost = path.join(verifierRunDir, "agy", ".gemini", "antigravity-cli", "settings.json");
+    const verifierSettingsVisible = verifierArgs[1];
+    const settingsProbe = `
+import fs from "node:fs";
+const file = process.argv[1];
+const out = {permissions: JSON.parse(fs.readFileSync(file, "utf8")).permissions};
+try { fs.writeFileSync(file, "tampered"); out.write = "ok"; }
+catch (error) { out.write = error.code; }
+console.log("PROBE=" + JSON.stringify(out));
+`;
+    const verifierEnvelope = buildExecutionEnvelope({
+      repo, scratchDir, readOnly: true, config: {}, binary: process.execPath,
+      args: ["--input-type=module", "-e", settingsProbe, verifierSettingsVisible],
+      permissionFiles: [], credentialFiles: [], runtimeFiles: []
+    });
+    check("read-only AGY verifier settings path exists inside bubblewrap", verifierEnvelope.available === true, verifierEnvelope.reason);
+    if (verifierEnvelope.available) {
+      const probe = spawnSync(verifierEnvelope.binary, verifierEnvelope.args, {
+        encoding: "utf8", shell: false, timeout: 60000,
+        env: mapEnvironmentIntoEnvelope(process.env, verifierEnvelope, repo, scratchDir)
+      });
+      const result = lastJsonLine(probe.stdout, "PROBE=") || {};
+      check("read-only AGY verifier reads per-run command(*) + /workspace/scratch/ grants and cannot tamper with settings", probe.status === 0
+        && Array.isArray(result.permissions?.allow)
+        && result.permissions.allow.includes("command(*)")
+        && result.permissions.allow.includes("write_file(/workspace/scratch/)")
+        && result.write === "EROFS", `${probe.stderr}\n${probe.stdout}`);
+      check("read-only AGY verifier cannot change host per-run settings",
+        JSON.parse(fs.readFileSync(verifierSettingsHost, "utf8")).permissions.allow.includes("command(*)"));
+      check("read-only AGY verifier leaves global settings untouched",
+        fs.readFileSync(agySettingsFile, "utf8") === AGY_SETTINGS_ORIG);
+    }
+
     const probeSource = `
 import fs from "node:fs";
 const out = {};
@@ -277,6 +336,59 @@ console.log("PROBE=" + JSON.stringify(out));
       }
     }
 
+    // 2b2. Antigravity envelope
+    {
+      const permissionFiles = resolveWithHome(repo, fakeHome, adapters.antigravity.permission_files);
+      const credentialFiles = resolveWithHome(repo, fakeHome, adapters.antigravity.credential_files);
+      const envBuilt = buildExecutionEnvelope({
+        repo, scratchDir, readOnly: true, config: {},
+        binary: process.execPath,
+        args: ["--input-type=module", "-e", probeSource],
+        permissionFiles,
+        credentialFiles,
+        runtimeFiles: []
+      });
+      check("antigravity envelope builds with fake HOME", envBuilt.available === true, envBuilt.reason);
+      if (envBuilt.available) {
+        const credTarget = "/workspace/scratch/.autopilot-home/.gemini/antigravity-cli/antigravity-oauth-token";
+        const permTarget = "/workspace/scratch/.autopilot-home/.gemini/antigravity-cli/settings.json";
+        const credMounts = findMountFlag(envBuilt.args, credTarget);
+        const permMounts = findMountFlag(envBuilt.args, permTarget);
+        const repoMounts = findMountFlag(envBuilt.args, "/workspace/repository");
+        check("antigravity antigravity-oauth-token is mounted once with --bind (writable)",
+          credMounts.length === 1 && credMounts[0].flag === "--bind" && credMounts[0].source === fs.realpathSync(agyTokenFile),
+          JSON.stringify(credMounts));
+        check("antigravity settings.json is mounted once with --ro-bind (read-only)",
+          permMounts.length === 1 && permMounts[0].flag === "--ro-bind" && permMounts[0].source === fs.realpathSync(agySettingsFile),
+          JSON.stringify(permMounts));
+        check("antigravity envelope keeps repository mounted with --ro-bind",
+          repoMounts.length === 1 && repoMounts[0].flag === "--ro-bind",
+          JSON.stringify(repoMounts));
+
+        const childEnv = {
+          ...mapEnvironmentIntoEnvelope(process.env, envBuilt, repo, scratchDir),
+          TEST_CRED_TARGET: credTarget,
+          TEST_PERM_TARGET: permTarget,
+          TEST_NEW_CRED: AGY_TOKEN_V2
+        };
+        const run = spawnSync(envBuilt.binary, envBuilt.args, {encoding: "utf8", shell: false, timeout: 60000, env: childEnv});
+        check("antigravity bwrap probe exits 0", run.status === 0, run.stderr);
+        const res = lastJsonLine(run.stdout, "PROBE=") || {};
+        check("antigravity sandbox read initial fake oauth token", res.credRead === AGY_TOKEN_V1, JSON.stringify(res));
+        check("antigravity sandbox persisted rotated oauth token write", res.credWriteOk === true, JSON.stringify(res));
+        check("antigravity host fake oauth token updated with rotated token",
+          fs.readFileSync(agyTokenFile, "utf8") === AGY_TOKEN_V2);
+        check("antigravity sandbox denied write to settings.json with EROFS",
+          res.permWriteOk === false && res.permWriteErr === "EROFS", JSON.stringify(res));
+        check("antigravity host fake settings.json unchanged",
+          fs.readFileSync(agySettingsFile, "utf8") === AGY_SETTINGS_ORIG);
+        check("antigravity sandbox denied write to repository with EROFS",
+          res.repoWriteOk === false && res.repoWriteErr === "EROFS", JSON.stringify(res));
+        check("antigravity host repository file unchanged",
+          fs.readFileSync(path.join(repo, "tracked.txt"), "utf8") === "repo-original");
+      }
+    }
+
     // 2c. Missing files, directories, and deduplication
     {
       const missingCred = path.join(fakeHome, ".claude", "does-not-exist.json");
@@ -329,6 +441,36 @@ console.log("PROBE=" + JSON.stringify(out));
           credMounts.length === 1 && credMounts[0].flag === "--bind");
         check("launch plan binds permissionFiles with --ro-bind",
           permMounts.length === 1 && permMounts[0].flag === "--ro-bind");
+      }
+
+      const agyPlan = assembleAdapterLaunchPlan({
+        driver: null,
+        adapterProviderProfile: null,
+        launchRequest: {binary: process.execPath, args: ["-e", "process.exit(0)"], stdin: ""},
+        config: {},
+        repo,
+        scratchDir,
+        readOnly: true,
+        permissionFiles: resolveWithHome(repo, fakeHome, adapters.antigravity.permission_files),
+        credentialFiles: resolveWithHome(repo, fakeHome, adapters.antigravity.credential_files),
+        runtimeFiles: []
+      });
+      check("assembleAdapterLaunchPlan builds available envelope for antigravity", agyPlan.available === true, agyPlan.reason);
+      if (agyPlan.available) {
+        const credTarget = "/workspace/scratch/.autopilot-home/.gemini/antigravity-cli/antigravity-oauth-token";
+        const permTarget = "/workspace/scratch/.autopilot-home/.gemini/antigravity-cli/settings.json";
+        const credMounts = findMountFlag(agyPlan.envelope.args, credTarget);
+        const permMounts = findMountFlag(agyPlan.envelope.args, permTarget);
+        const repoMounts = findMountFlag(agyPlan.envelope.args, "/workspace/repository");
+        check("antigravity launch plan binds antigravity-oauth-token with --bind",
+          credMounts.length === 1 && credMounts[0].flag === "--bind",
+          JSON.stringify(credMounts));
+        check("antigravity launch plan binds settings.json with --ro-bind",
+          permMounts.length === 1 && permMounts[0].flag === "--ro-bind",
+          JSON.stringify(permMounts));
+        check("antigravity launch plan keeps repository --ro-bind",
+          repoMounts.length === 1 && repoMounts[0].flag === "--ro-bind",
+          JSON.stringify(repoMounts));
       }
     }
   } finally {

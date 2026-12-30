@@ -148,7 +148,7 @@ await test("formatBaselineStopMessage shows both choices only without infrastruc
   });
   const msgBoth = formatBaselineStopMessage(codeCls, { acceptAvailable: true });
   assert.ok(msgBoth.includes("Choose one:"));
-  assert.ok(msgBoth.includes("1) Fix them first, then run: ap run   (Recommended)"));
+  assert.ok(msgBoth.includes("1) Fix them, commit the fixes, then run: ap run   (Recommended)"));
   assert.ok(msgBoth.includes("2) Continue with the old failures: ap run --accept-baseline"));
 
   const infraCls = classifyBaselineRun({

@@ -1,4 +1,5 @@
-import {discoverCapabilities, loadDocumentedCatalog} from "./model-discovery.mjs";
+import {discoverCapabilities, loadDocumentedCatalog, probeCodexModel} from "./model-discovery.mjs";
+import {isClaudeAdapter, evaluateClaudeModel, probeClaudeModel} from "./claude-model-check.mjs";
 import {validateAdapterContract, discoverAgentContract} from "./agent-contract.mjs";
 import {buildRoleRequirements} from "./role-requirements.mjs";
 import {CAPABILITY_IDS, ENUM_CAPABILITIES} from "./capability-contract.mjs";
@@ -30,7 +31,19 @@ import {isEmptyEscalationModel} from "./escalation-model.mjs";
 // validation can never accept a value the schema forbids (or vice versa).
 import {ENUMS as SCHEMA_ENUMS} from "./gen-config-schema.mjs";
 
-export async function validateRoleSelection({roleName, role, adapter, agents, now = new Date().toISOString()}) {
+// Backlog #5(b): antigravity + a claude-* model reported success without
+// applying edits in the write role (mission 016 runs 122-123). Unsupported for
+// the implementer; checked for the primary and every fallback entry.
+export function unsupportedWriteRoleCombos(roleName, role) {
+  if (roleName !== "implementer" || !role || typeof role !== "object") return [];
+  const entries = [{label: roleName, adapter: role.adapter, model: role.model}];
+  if (Array.isArray(role.fallbacks)) role.fallbacks.forEach((f, i) => entries.push({label: `${roleName}.fallbacks[${i}]`, adapter: f?.adapter, model: f?.model}));
+  return entries
+    .filter((e) => e.adapter === "antigravity" && /^claude-/i.test(String(e.model || "")))
+    .map((e) => `${e.label}: antigravity with a claude-* model ('${e.model}') is unsupported for write roles - runs report success without applying edits; use a gemini model on antigravity or another adapter for the implementer.`);
+}
+
+export async function validateRoleSelection({roleName, role, adapter, agents, now = new Date().toISOString(), probeCache = new Map(), probeModel = probeCodexModel, probeClaude = probeClaudeModel}) {
   const errors = [];
   const warnings = [];
   // Backlog #1(a): structured list of configured models that the live catalog
@@ -39,6 +52,7 @@ export async function validateRoleSelection({roleName, role, adapter, agents, no
   const missingModels = [];
   if (!role || typeof role !== "object") return {valid: false, errors: [`${roleName}: missing role configuration.`], warnings: [], missingModels};
   if (!role.adapter || !adapter) errors.push(`${roleName}: adapter is missing.`);
+  errors.push(...unsupportedWriteRoleCombos(roleName, role));
   if (adapter) {
     const contract = validateAdapterContract(role.adapter, adapter);
     if (!contract.ok) errors.push(...contract.errors);
@@ -47,7 +61,7 @@ export async function validateRoleSelection({roleName, role, adapter, agents, no
     if (role.reasoning && !capabilities.effort) errors.push(`${roleName}: ${adapter.binary} does not advertise effort/reasoning selection.`);
     if (role.variant && !capabilities.variant && adapter.variant_mode !== "model_suffix") errors.push(`${roleName}: ${adapter.binary} does not advertise a variant capability.`);
     if (role.resume && !capabilities.resume) warnings.push(`${roleName}: ${adapter.binary} does not advertise exact-session resume support; retries will always start a fresh session instead of resuming.`);
-    if (role.model) await validateModelSelection({roleName, role, adapter, errors, warnings, missingModels, target: {kind: "primary"}});
+    if (role.model) await validateModelSelection({roleName, role, adapter, errors, warnings, missingModels, target: {kind: "primary"}, probeCache, probeModel, probeClaude});
     // Per-role fallback models (mission 087): each fallback entry's
     // adapter/model/reasoning/variant is checked against that entry's
     // adapter capabilities, mirroring the primary checks above. The
@@ -76,7 +90,7 @@ export async function validateRoleSelection({roleName, role, adapter, agents, no
           if (fb.model && !fbCapabilities.model) errors.push(`${label}: ${fbAdapter.binary} does not advertise model selection.`);
           if (fb.reasoning && !fbCapabilities.effort) errors.push(`${label}: ${fbAdapter.binary} does not advertise effort/reasoning selection.`);
           if (fb.variant && !fbCapabilities.variant && fbAdapter.variant_mode !== "model_suffix") errors.push(`${label}: ${fbAdapter.binary} does not advertise a variant capability.`);
-          if (fb.model) await validateModelSelection({roleName: label, role: fb, adapter: fbAdapter, errors, warnings, missingModels, target: {kind: "fallback", index: i}});
+          if (fb.model) await validateModelSelection({roleName: label, role: fb, adapter: fbAdapter, errors, warnings, missingModels, target: {kind: "fallback", index: i}, probeCache, probeModel, probeClaude});
         }
       }
     }
@@ -102,7 +116,7 @@ export async function validateRoleSelection({roleName, role, adapter, agents, no
           if (!emCapabilities.model) errors.push(`${label}: ${emAdapter.binary} does not advertise model selection.`);
           if (em.reasoning && !emCapabilities.effort) errors.push(`${label}: ${emAdapter.binary} does not advertise effort/reasoning selection.`);
           if (em.variant && !emCapabilities.variant && emAdapter.variant_mode !== "model_suffix") errors.push(`${label}: ${emAdapter.binary} does not advertise a variant capability.`);
-          await validateModelSelection({roleName: label, role: em, adapter: emAdapter, errors, warnings, missingModels, target: {kind: "escalation"}});
+          await validateModelSelection({roleName: label, role: em, adapter: emAdapter, errors, warnings, missingModels, target: {kind: "escalation"}, probeCache, probeModel, probeClaude});
         }
       }
     }
@@ -110,12 +124,35 @@ export async function validateRoleSelection({roleName, role, adapter, agents, no
   return {valid: errors.length === 0, errors, warnings, verifiedAt: now, missingModels};
 }
 
-async function validateModelSelection({roleName, role, adapter, errors, warnings, missingModels = null, target = null}) {
-  const discovery = await discoverAgentContract(role.adapter, adapter);
+async function validateModelSelection({roleName, role, adapter, errors, warnings, missingModels = null, target = null, probeCache = null, probeModel = probeCodexModel, probeClaude = probeClaudeModel}) {
+  // Backlog P13: refuse a Claude name the CLI would answer with unrecognized_model.
+  if (isClaudeAdapter(role.adapter, adapter)) {
+    const claude = await evaluateClaudeModel({label: roleName, adapter, model: role.model, probe: probeClaude, probeCache});
+    if (claude.error) { errors.push(claude.error); if (missingModels) missingModels.push({model: role.model, adapter: role.adapter, ...(target || {})}); return; }
+    if (claude.warning) { warnings.push(claude.warning); return; }
+  }
+  const discovery = await discoverAgentContract(role.adapter, adapter, {includeHidden: true});
   const catalog = discovery.models.status === "reported" ? discovery.models.items : [];
   if (discovery.models.status === "reported") {
     const match = catalog.find(model => model.id === role.model || Object.values(model.effortModelIds || {}).includes(role.model));
     if (!match) {
+      if (role.adapter === "codex" || adapter?.model_discovery === "codex_app_server") {
+        const key = `${role.adapter}\0${role.model}`;
+        let probePromise = probeCache?.get(key);
+        if (!probePromise) {
+          probePromise = Promise.resolve().then(() => probeModel(adapter, role.model)).catch(() => ({status: "inconclusive", reason: "error"}));
+          if (probeCache) probeCache.set(key, probePromise);
+        }
+        const probe = await probePromise;
+        if (probe?.status === "ok") {
+          warnings.push(`${roleName}: model '${role.model}' is not in the live model list returned by ${adapter.binary}, but probing '${role.model}' succeeded — your codex CLI looks outdated (check \`codex --version\`).`);
+          return;
+        }
+        if (probe?.status === "inconclusive") {
+          warnings.push(`${roleName}: model '${role.model}' is not in the live model list returned by ${adapter.binary}, and probing '${role.model}' was inconclusive (${probe.reason || "unavailable"}); keeping selection unverified.`);
+          return;
+        }
+      }
       errors.push(`${roleName}: model '${role.model}' is not in the live model list returned by ${adapter.binary}.`);
       if (missingModels) missingModels.push({model: role.model, adapter: role.adapter, ...(target || {})});
     }
@@ -468,10 +505,11 @@ export async function validateConfigForSave({roles, agents, capabilities = {}, e
   const missingModels = [];
   const verifiedAt = new Date().toISOString();
   const roleResults = {};
+  const probeCache = new Map();
   for (const roleName of ROLE_NAMES) {
     const role = roles?.[roleName] || {};
     const adapter = agents?.[role.adapter];
-    const result = await validateRoleSelection({roleName, role, adapter, agents, now: verifiedAt});
+    const result = await validateRoleSelection({roleName, role, adapter, agents, now: verifiedAt, probeCache});
     roleResults[roleName] = result;
     errors.push(...result.errors);
     warnings.push(...result.warnings);
@@ -550,7 +588,9 @@ const LEGACY_KEY_TARGETS = {
     handoff_note_max_chars: "advanced.handoff_note_max_chars",
     fallback_retry_primary_minutes: "advanced.fallback_retry_primary_minutes",
     rate_limit_wait_max_minutes: "advanced.rate_limit_wait_max_minutes",
+    max_quota_wait_minutes: "advanced.max_quota_wait_minutes",
     network_wait_minutes: "advanced.network_wait_minutes",
+    network_down_max_hours: "advanced.network_down_max_hours",
     daily_reset_time: "advanced.daily_reset_time",
     checkpoint_after_task: "advanced.checkpoint_after_task",
     checkpoint_after_phase: "advanced.checkpoint_after_phase",
@@ -567,9 +607,17 @@ const LEGACY_KEY_TARGETS = {
     baseline_reuse_on_resume: "tests.baseline_reuse_on_resume",
     baseline_extra_commands: "tests.baseline_extra_commands",
     baseline_skip: "tests.baseline_skip",
+    full_confirmation_cadence: "tests.full_confirmation_cadence",
+    fast_gate_risk_paths: "tests.fast_gate_risk_paths",
+    fast_gate_full_every_n_phases: "tests.fast_gate_full_every_n_phases",
+    fast_gate_final_fix_rounds: "tests.fast_gate_final_fix_rounds",
     retry_gate: "tests.retry_gate",
     retry_test_command: "tests.retry_test_command",
     retry_max_files: "tests.retry_max_files",
+    retry_max_reader_tests: "tests.retry_max_reader_tests",
+    retry_full_selected_ratio: "tests.retry_full_selected_ratio",
+    retry_selected_ratio_paths: "tests.retry_selected_ratio_paths",
+    retry_related_since_green: "tests.retry_related_since_green",
     retry_full_gate_paths: "tests.retry_full_gate_paths",
     timeout_rerun_command: "tests.timeout_rerun_command",
     docs_only_skip: "tests.docs_only_skip",
@@ -626,6 +674,7 @@ const RETRIES_KEYS = new Set([
   "plan_revisions",
   "spec_revisions",
   "implementation",
+  "precheck",
   "verification",
   "final_review_fix_rounds",
   "cli_errors",
@@ -673,9 +722,17 @@ const TESTS_KEYS = new Set([
   "baseline_reuse_on_resume",
   "baseline_extra_commands",
   "baseline_skip",
+  "full_confirmation_cadence",
+  "fast_gate_risk_paths",
+  "fast_gate_full_every_n_phases",
+  "fast_gate_final_fix_rounds",
   "retry_gate",
   "retry_test_command",
   "retry_max_files",
+  "retry_max_reader_tests",
+  "retry_full_selected_ratio",
+  "retry_selected_ratio_paths",
+  "retry_related_since_green",
   "retry_full_gate_paths",
   "timeout_rerun_command",
   "docs_only_skip",
@@ -729,7 +786,9 @@ const ADVANCED_KEYS = new Set([
   "handoff_wrapup_tokens",
   "fallback_retry_primary_minutes",
   "rate_limit_wait_max_minutes",
+  "max_quota_wait_minutes",
   "network_wait_minutes",
+  "network_down_max_hours",
   "daily_reset_time",
   "checkpoint_after_task",
   "checkpoint_after_phase",
@@ -963,6 +1022,7 @@ const RETRY_MINIMUMS = {
   plan_revisions: 0,
   spec_revisions: 0,
   implementation: 0,
+  precheck: 0,
   verification: 0,
   final_review_fix_rounds: 1,
   cli_errors: 0,
@@ -1063,7 +1123,8 @@ function validateWorkflowConfig(workflow, path, errors, warnings) {
   }
 }
 
-const APP_SERVER_KEYS = new Set(["start_command", "cwd", "port", "ready_url", "warmup_urls", "verifier_warmup_urls", "ready_timeout_ms", "env_file", "env", "allow_hosts", "credential_vars"]);
+const APP_SERVER_KEYS = new Set(["start_command", "start_for", "cwd", "port", "ready_url", "warmup_urls", "verifier_warmup_urls", "ready_timeout_ms", "env_file", "env", "allow_hosts", "credential_vars", "prepare_command", "health_command", "cleanup_command", "migration_paths", "prepare_timeout_ms"]);
+const APP_SERVER_START_FOR_VALUES = SCHEMA_ENUMS["tests.app_server.start_for"];
 
 // Backlog #3: tests.app_server (the server the gate starts). Paths must stay
 // inside the repository; the env block holds plain name -> string values.
@@ -1075,8 +1136,13 @@ export function validateAppServerConfig(block, path, errors) {
   for (const key of Object.keys(block)) {
     if (!APP_SERVER_KEYS.has(key) && !key.startsWith("_")) errors.push(`${path}.${key}: unknown key.`);
   }
-  for (const key of ["start_command", "cwd", "ready_url", "env_file"]) {
+  for (const key of ["start_command", "cwd", "ready_url", "env_file", "prepare_command", "health_command", "cleanup_command"]) {
     if (block[key] !== undefined && typeof block[key] !== "string") errors.push(`${path}.${key}: must be a string.`);
+  }
+  if (block.start_for !== undefined) {
+    if (typeof block.start_for !== "string" || !APP_SERVER_START_FOR_VALUES.includes(block.start_for)) {
+      errors.push(`${path}.start_for: must be one of ${APP_SERVER_START_FOR_VALUES.map((v) => `"${v}"`).join(", ")}.`);
+    }
   }
   for (const key of ["cwd", "env_file"]) {
     const v = block[key];
@@ -1092,6 +1158,17 @@ export function validateAppServerConfig(block, path, errors) {
   }
   if (block.ready_timeout_ms !== undefined && !(typeof block.ready_timeout_ms === "number" && Number.isFinite(block.ready_timeout_ms) && block.ready_timeout_ms >= 1000)) {
     errors.push(`${path}.ready_timeout_ms: must be a number >= 1000.`);
+  }
+  if (block.prepare_timeout_ms !== undefined && !(typeof block.prepare_timeout_ms === "number" && Number.isFinite(block.prepare_timeout_ms) && block.prepare_timeout_ms >= 1000)) {
+    errors.push(`${path}.prepare_timeout_ms: must be a number >= 1000.`);
+  }
+  if (block.migration_paths !== undefined) {
+    if (!Array.isArray(block.migration_paths)) errors.push(`${path}.migration_paths: must be an array of repository-relative glob patterns.`);
+    else block.migration_paths.forEach((p, i) => {
+      if (typeof p !== "string" || !p.trim() || /^([A-Za-z]:)?[\\/]/.test(p) || p.split(/[\\/]/).includes("..")) {
+        errors.push(`${path}.migration_paths[${i}]: must be a repository-relative glob pattern without '..'.`);
+      }
+    });
   }
   for (const key of ["warmup_urls", "verifier_warmup_urls"]) {
     if (block[key] !== undefined) {
@@ -1174,6 +1251,23 @@ function validateTestsConfig(tests, path, errors, warnings) {
       }
     }
   }
+  if (tests.full_confirmation_cadence !== undefined && !["per_phase", "risk_or_final"].includes(tests.full_confirmation_cadence)) {
+    errors.push(`${path}.full_confirmation_cadence: must be "per_phase" or "risk_or_final".`);
+  }
+  if (tests.fast_gate_risk_paths !== undefined) {
+    if (!Array.isArray(tests.fast_gate_risk_paths)) errors.push(`${path}.fast_gate_risk_paths: must be an array of repository-relative POSIX globs.`);
+    else tests.fast_gate_risk_paths.forEach((p, i) => {
+      if (typeof p !== "string" || !p.trim() || p.includes("\\") || /^(?:[A-Za-z]:|\/)/.test(p) || p.split("/").includes("..")) {
+        errors.push(`${path}.fast_gate_risk_paths[${i}]: must be a non-empty repository-relative POSIX glob without '..'.`);
+      }
+    });
+  }
+  if (tests.full_confirmation_cadence === "risk_or_final" && (!Array.isArray(tests.fast_gate_risk_paths) || tests.fast_gate_risk_paths.length === 0)) {
+    errors.push(`${path}.fast_gate_risk_paths: must be non-empty when full_confirmation_cadence is "risk_or_final".`);
+  }
+  for (const [key, min] of [["fast_gate_full_every_n_phases", 0], ["fast_gate_final_fix_rounds", 1]]) {
+    if (tests[key] !== undefined && (!Number.isInteger(tests[key]) || tests[key] < min)) errors.push(`${path}.${key}: must be an integer >= ${min}.`);
+  }
   if (tests.retry_gate !== undefined) {
     if (tests.retry_gate !== "full" && tests.retry_gate !== "related") {
       errors.push(`${path}.retry_gate: must be "full" or "related".`);
@@ -1187,6 +1281,27 @@ function validateTestsConfig(tests, path, errors, warnings) {
       errors.push(`${path}.retry_max_files: must be an integer >= 1.`);
     }
   }
+  if (tests.retry_max_reader_tests !== undefined && tests.retry_max_reader_tests !== null) {
+    if (typeof tests.retry_max_reader_tests !== "number" || !Number.isInteger(tests.retry_max_reader_tests) || tests.retry_max_reader_tests < 1) {
+      errors.push(`${path}.retry_max_reader_tests: must be null or an integer >= 1.`);
+    }
+  }
+  if (tests.retry_full_selected_ratio !== undefined && tests.retry_full_selected_ratio !== null) {
+    if (typeof tests.retry_full_selected_ratio !== "number" || !Number.isFinite(tests.retry_full_selected_ratio) || tests.retry_full_selected_ratio <= 0 || tests.retry_full_selected_ratio > 1) {
+      errors.push(`${path}.retry_full_selected_ratio: must be null or a number > 0 and <= 1.`);
+    }
+  }
+  if (tests.retry_selected_ratio_paths !== undefined) {
+    if (!Array.isArray(tests.retry_selected_ratio_paths)) {
+      errors.push(`${path}.retry_selected_ratio_paths: must be an array.`);
+    } else {
+      for (let i = 0; i < tests.retry_selected_ratio_paths.length; i++) {
+        const p = tests.retry_selected_ratio_paths[i];
+        if (typeof p !== "string" || !p.trim()) errors.push(`${path}.retry_selected_ratio_paths[${i}]: must be a non-empty string.`);
+      }
+    }
+  }
+  if (tests.retry_related_since_green !== undefined) validateType(tests.retry_related_since_green, "boolean", `${path}.retry_related_since_green`, errors);
   if (tests.retry_full_gate_paths !== undefined) {
     if (!Array.isArray(tests.retry_full_gate_paths)) {
       errors.push(`${path}.retry_full_gate_paths: must be an array.`);
@@ -1390,6 +1505,8 @@ export function validateAdvancedConfig(advanced, path = "advanced", errors = [],
   if (advanced.handoff_wrapup_tokens !== undefined) validateType(advanced.handoff_wrapup_tokens, "integer", `${path}.handoff_wrapup_tokens`, errors, null, {minimum: 1});
   if (advanced.fallback_retry_primary_minutes !== undefined) validateType(advanced.fallback_retry_primary_minutes, "integer", `${path}.fallback_retry_primary_minutes`, errors);
   if (advanced.rate_limit_wait_max_minutes !== undefined) validateType(advanced.rate_limit_wait_max_minutes, "integer", `${path}.rate_limit_wait_max_minutes`, errors, null, {minimum: 0});
+  if (advanced.max_quota_wait_minutes !== undefined) validateType(advanced.max_quota_wait_minutes, "number", `${path}.max_quota_wait_minutes`, errors, null, {minimum: 0});
+  if (advanced.network_down_max_hours !== undefined) validateType(advanced.network_down_max_hours, "integer", `${path}.network_down_max_hours`, errors, null, {minimum: 1});
   if (advanced.network_wait_minutes !== undefined) validateType(advanced.network_wait_minutes, "integer", `${path}.network_wait_minutes`, errors, null, {minimum: 0});
   if (advanced.daily_reset_time !== undefined) {
     if (typeof advanced.daily_reset_time !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(advanced.daily_reset_time)) {

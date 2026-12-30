@@ -36,7 +36,7 @@ check("cap: review-plan and review-tasks use the configured plan_reviewer cap un
   resolvePerRoleLimits("plan_reviewer", {caps: {plan_reviewer: {max_turns: 25}}}).perTaskMaxTurns === 25);
 
 check("cap: spec review and standalone plan review use the same 1x plan_reviewer cap",
-  resolvePerRoleLimits("plan_reviewer", {}).perTaskMaxTurns === 30 &&
+  resolvePerRoleLimits("plan_reviewer", {}).perTaskMaxTurns === 40 &&
   resolvePerRoleLimits("plan_reviewer", {caps: {plan_reviewer: {max_turns: 40}}}).perTaskMaxTurns === 40);
 
 // ── 2. reviewSessionProgress (Part a: unit) ───────────────────────────────

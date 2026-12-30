@@ -21,29 +21,30 @@ const limits = (policy, state = {}, layout = null) =>
 {
   const zero = {
     implementationFailureBudget: 0,
+    precheckFailureBudget: 0,
     verificationFailureBudget: 0,
     adapterRetryBudget: 0,
     infrastructureRetryBudget: 0,
   };
-  check("legacy 0: all four budgets report 0", JSON.stringify(limits({ failure_budgets: zero })) === JSON.stringify([0, 0, 0, 0]), limits({ failure_budgets: zero }));
-  check("absent: defaults stay 5/5/3/3", JSON.stringify(limits({})) === JSON.stringify([5, 5, 3, 3]), limits({}));
-  check("absent policy: defaults stay 5/5/3/3", JSON.stringify(limits(null)) === JSON.stringify([5, 5, 3, 3]), limits(null));
+  check("legacy 0: all five budgets report 0", JSON.stringify(limits({ failure_budgets: zero })) === JSON.stringify([0, 0, 0, 0, 0]), limits({ failure_budgets: zero }));
+  check("absent: defaults stay 5/3/5/3/3", JSON.stringify(limits({})) === JSON.stringify([5, 3, 5, 3, 3]), limits({}));
+  check("absent policy: defaults stay 5/3/5/3/3", JSON.stringify(limits(null)) === JSON.stringify([5, 3, 5, 3, 3]), limits(null));
   const nulls = {
     implementationFailureBudget: null,
     verificationFailureBudget: null,
     adapterRetryBudget: null,
     infrastructureRetryBudget: null,
   };
-  check("legacy null: defaults stay 5/5/3/3 (null is absent, not 0)",
-    JSON.stringify(limits({ failure_budgets: nulls })) === JSON.stringify([5, 5, 3, 3]), limits({ failure_budgets: nulls }));
+  check("legacy null: defaults stay 5/3/5/3/3 (null is absent, not 0)",
+    JSON.stringify(limits({ failure_budgets: nulls })) === JSON.stringify([5, 3, 5, 3, 3]), limits({ failure_budgets: nulls }));
   const blanks = {
     implementationFailureBudget: "",
     verificationFailureBudget: "  ",
     adapterRetryBudget: "",
     infrastructureRetryBudget: " ",
   };
-  check("legacy blank: defaults stay 5/5/3/3 (blank is absent, not 0)",
-    JSON.stringify(limits({ failure_budgets: blanks })) === JSON.stringify([5, 5, 3, 3]), limits({ failure_budgets: blanks }));
+  check("legacy blank: defaults stay 5/3/5/3/3 (blank is absent, not 0)",
+    JSON.stringify(limits({ failure_budgets: blanks })) === JSON.stringify([5, 3, 5, 3, 3]), limits({ failure_budgets: blanks }));
 }
 
 // ── continuation_allowance: 0 still labels the session range ────────────────
@@ -60,7 +61,7 @@ const limits = (policy, state = {}, layout = null) =>
 
   const zero = model({ continuation_allowance: 0 });
   check("allowance 0: session label is 'session 1 of 1'", zero.runs[0].sessionLabel === "session 1 of 1", zero.runs[0].sessionLabel);
-  check("allowance 0: rendered row uses 'session 1 of 1'", renderImplementationStage(zero).includes("session 1 of 1"), renderImplementationStage(zero));
+  check("allowance 0: first-session row omits session text", !renderImplementationStage(zero).includes("session 1 of 1"), renderImplementationStage(zero));
 
   const absent = model({});
   check("allowance absent: session label is 'session 1'", absent.runs[0].sessionLabel === "session 1", absent.runs[0].sessionLabel);

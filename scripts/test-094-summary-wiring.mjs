@@ -24,7 +24,7 @@ check("wire: updateSummary wired into all 3 run-write points",
   (observabilitySource.match(/updateSummaryForRunDir\(dir\)/g) || []).length >= 3,
   (observabilitySource.match(/updateSummaryForRunDir\(dir\)/g) || []).length);
 check("wire: autopilot imports watch-summary helpers",
-  /import \{ updateSummary, updateSummaryForRunDir, scopeForRunDir \} from "\.\/watch-summary\.mjs"/.test(autopilotSource));
+  /import \{ updateSummary, updateSummaryForRunDir, scopeForRunDir(?:, sourceStamp)? \} from "\.\/watch-summary\.mjs"/.test(autopilotSource));
 check("wire: autopilot calls updateSummaryForRunDir at model resolution",
   (autopilotSource.match(/updateSummaryForRunDir\(dir\)/g) || []).length >= 2,
   (autopilotSource.match(/updateSummaryForRunDir\(dir\)/g) || []).length);

@@ -1,14 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { gateLogCounts } from "./gate-log-cache.mjs";
 import {loadAndMigrateConfig} from "./config-migration.mjs";
 
-import { peekSummary } from "./watch-summary.mjs";
+import { peekSummary, RAW_EVENTS_FILE } from "./watch-summary.mjs";
 
 import { defaultIsPidAlive } from "./run-recovery.mjs";
 import { growingTerm } from "./per-task-budget.mjs";
 import { readOwnerPid, ownerPidAlive } from "./owner-pid.mjs";
-import { buildReportModel, renderReport, formatStamp, readBriefExtras, parseVitestGateLog, parseGateCountsFromLog, sameMission } from "./watch-report.mjs";
+import { buildReportModel, renderReport, formatStamp, readBriefExtras, parseVitestGateLog, parseGateCountsFromLog, sameMission, decodeProgressEntry } from "./watch-report.mjs";
 export { sameMission };
 import { detectUiProject } from "./e2e-detect.mjs";
 import { formatNotRunInMissions } from "./command-probe.mjs";
@@ -484,6 +485,59 @@ export function progressTail(dir, maxLines = 40) {
   }
 }
 
+// Item #8: read enough progress.log lines for LIVE PROGRESS so a burst of
+// repeated identical WARN lines does not evict real tool actions before
+// decodeLiveProgress collapses them. Read-only; progress.log on disk is
+// never modified. Keeps at most maxLines distinct logical entries (counting
+// identical WARN lines in one run as one slot), bounded by maxRaw lines.
+export function progressTailForLiveProgress(dir, maxLines = 40, { maxRaw = Math.max(maxLines * 50, 2000) } = {}) {
+  const file = path.join(dir, "progress.log");
+  if (!fs.existsSync(file)) return [];
+  try {
+    const all = fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean);
+    if (all.length <= maxLines) return all;
+    let distinctSlots = 0;
+    let seenWarns = new Set();
+    const selectedIndices = [];
+    const minIdx = Math.max(0, all.length - maxRaw);
+    for (let i = all.length - 1; i >= minIdx; i -= 1) {
+      let entry = null;
+      try {
+        entry = decodeProgressEntry(all[i]);
+      } catch {
+        entry = null;
+      }
+      if (!entry) continue;
+      const isBoundary = Boolean(
+        entry.kind === "START" || entry.kind === "PREP" || entry.kind === "FINISHED" || entry.kind === "INTERRUPTED"
+      );
+      if (isBoundary) {
+        if (distinctSlots >= maxLines) break;
+        seenWarns = new Set();
+        distinctSlots += 1;
+        selectedIndices.push(i);
+      } else if (entry?.kind === "WARN") {
+        const key = entry.text;
+        if (seenWarns.has(key)) {
+          selectedIndices.push(i);
+        } else if (distinctSlots < maxLines) {
+          seenWarns.add(key);
+          distinctSlots += 1;
+          selectedIndices.push(i);
+        }
+      } else if (distinctSlots < maxLines) {
+        distinctSlots += 1;
+        selectedIndices.push(i);
+      } else if (seenWarns.size === 0) {
+        break;
+      }
+    }
+    return selectedIndices.reverse().map((i) => all[i]);
+  } catch {
+    return [];
+  }
+}
+
 // Runs dir for a mission view: the mission-scoped runs bucket when it exists,
 // otherwise the flat legacy runs bucket. Used by the watch report renderer.
 export function watchRunsDir(repo, mission) {
@@ -602,7 +656,28 @@ function readGateResumeTotal(file) {
 
 // Find expected total and label from the newest finished gate log other than the
 // open one that has a `Test Files` summary (backlog #9).
-export function findPreviousGateExpected(repo, mission, openPhase = null) {
+// Backlog 3(h): the "~total" of a FULL gate must come from the latest completed
+// FULL run, never from a related gate (whose test count is far smaller). When
+// `events` is given, logs written by gate_result events marked `relatedGate`
+// are skipped.
+function relatedGateLogNames(events) {
+  const names = new Set();
+  for (const e of Array.isArray(events) ? events : []) {
+    if (e?.type !== "gate_result" || !e.relatedGate) continue;
+    for (const r of Array.isArray(e.results) ? e.results : []) {
+      if (typeof r?.logFile === "string" && r.logFile) {
+        const base = path.basename(r.logFile);
+        names.add(base);
+        // A related gate's result points at `<log>.merged` / `.classified`, but
+        // the gates dir is scanned by the raw `<log>` name — skip that too.
+        names.add(base.replace(/\.(merged|classified)$/, ""));
+      }
+    }
+  }
+  return names;
+}
+
+export function findPreviousGateExpected(repo, mission, openPhase = null, { events = null } = {}) {
   if (!repo || !mission) return null;
   const dir = path.join(repo, ".autopilot", "missions", String(mission), "gates");
   let names = [];
@@ -624,7 +699,11 @@ export function findPreviousGateExpected(repo, mission, openPhase = null) {
   }
   if (!openFile && files.length) openFile = files[0].name;
 
-  const previous = files.filter((f) => f.name !== openFile);
+  const relatedLogs = relatedGateLogNames(events);
+  const others = files.filter((f) => f.name !== openFile);
+  // Latest completed FULL run first; only when none has a summary fall back to
+  // the newest gate of any kind (old behaviour).
+  const previous = [...others.filter((f) => !relatedLogs.has(f.name)), ...others.filter((f) => relatedLogs.has(f.name))];
   for (const item of previous) {
     // Prefer .merged, then .classified, then .resume.json sidecar, then raw .log,
     // taking the largest valid total across those sources of the same gate.
@@ -660,7 +739,7 @@ export function resetOperatorEvent(reset) {
   if (scope === "standalone-plan-revision") return { ...base, scope: "plan-revision" };
   const contPrefix = "continuationAllowance:";
   if (scope.startsWith(contPrefix)) return { ...base, scope: "extra-sessions", contScope: scope.slice(contPrefix.length) };
-  if (/^(implementationFailureBudget|verificationFailureBudget|adapterRetryBudget|infrastructureRetryBudget):/.test(scope)) {
+  if (/^(implementationFailureBudget|precheckFailureBudget|verificationFailureBudget|adapterRetryBudget|infrastructureRetryBudget):/.test(scope)) {
     return { ...base, scope: "retries", key: scope };
   }
   // Unknown shape: the generic `operator reset <scope>` text stays truthful.
@@ -669,8 +748,10 @@ export function resetOperatorEvent(reset) {
 
 // Same operator-reset identity (scope kind + key/contScope), so a synthesized
 // event never duplicates one already in the feed.
+// `continuation` (CLI event) and `extra-sessions` (synthesized) are one scope.
 function sameResetEvent(a, b) {
-  return a?.scope === b?.scope
+  const kind = (e) => (e?.scope === "continuation" ? "extra-sessions" : e?.scope);
+  return kind(a) === kind(b)
     && (a?.key ?? null) === (b?.key ?? null)
     && (a?.contScope ?? null) === (b?.contScope ?? null);
 }
@@ -763,7 +844,7 @@ export function readSystemdUnitResult(unit, { spawnSyncFn = spawnSync } = {}) {
   }
 }
 
-export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAlive, phases, policy, events, now, skill, gateLog, ownerAlive: explicitOwnerAlive, unit: explicitUnit, readUnitResult, interruptedReason: explicitInterruptedReason } = {}) {
+export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAlive, phases, policy, events, now, skill, gateLog, ownerAlive: explicitOwnerAlive, unit: explicitUnit, readUnitResult, interruptedReason: explicitInterruptedReason, _configResult, _state } = {}) {
   const d = now ? new Date(now) : new Date();
   const p = (n) => String(n).padStart(2, "0");
   let stamp;
@@ -775,10 +856,10 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
     stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
   }
   const runsDir = watchRunsDir(repo, mission);
-  const rawState = readJsonFile(path.join(repo, ".autopilot", "state.json"));
+  const rawState = _state !== undefined ? _state : readJsonFile(path.join(repo, ".autopilot", "state.json"));
   const isForeignState = Boolean(rawState?.mission && mission && !sameMission(rawState.mission, mission));
   const state = isForeignState ? deriveForeignMissionState(repo, mission) : rawState;
-  const configResult = loadAndMigrateConfig(path.join(repo, ".autopilot", "config.json"), {persist: false});
+  const configResult = _configResult !== undefined ? _configResult : loadAndMigrateConfig(path.join(repo, ".autopilot", "config.json"), {persist: false});
   const config = configResult?.config ?? null;
   // Mission 094 Phase 3 task 3.2: serve the run list from the compact
   // watch-summary cache (rebuilt in memory on a miss/stale, never touching
@@ -811,7 +892,7 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
   } else if (current) {
     progressDir = current.dir;
   }
-  const progress = progressDir ? progressTail(progressDir, tail) : [];
+  const progress = progressDir ? progressTailForLiveProgress(progressDir, tail) : [];
   // TASK-39: a fixture-repo git block is an operator-visible warning. The 094
   // layout has no dedicated Warning: line, so the state flag is surfaced as a
   // WARN entry in the LIVE PROGRESS feed (the retired formatWatchReport used to
@@ -869,8 +950,7 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
       ordered = ordered.sort((a, b) => b.mtime - a.mtime);
       for (const f of ordered) {
         try {
-          const text = fs.readFileSync(path.join(gatesDir, f.name), "utf8");
-          const c = parseGateCountsFromLog(text);
+          const c = gateLogCounts(path.join(gatesDir, f.name)) ?? null; // Backlog #7: cached parse
           if (c) {
             e.counts = c;
             e.logFile = path.join(gatesDir, f.name);
@@ -904,6 +984,7 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
       let openBaselinePid = null;
       let openGatePid = null;
       let openPrecheckPid = null;
+      let openQuickRecheckPid = null;
       for (const e of eventList) {
         if (!e) continue;
         if (e.type === "baseline_start") openBaselinePid = e.pid ?? null;
@@ -912,11 +993,14 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
         else if (e.type === "gate_result") openGatePid = null;
         else if (e.type === "precheck_start") openPrecheckPid = e.pid ?? null;
         else if (e.type === "precheck") openPrecheckPid = null;
+        else if (e.type === "gate_quick_recheck_start") openQuickRecheckPid = e.pid ?? null;
+        else if (e.type === "gate_quick_recheck") openQuickRecheckPid = null;
       }
       const activePids = [];
       if (openBaselinePid != null) activePids.push(openBaselinePid);
       if (openGatePid != null) activePids.push(openGatePid);
       if (openPrecheckPid != null) activePids.push(openPrecheckPid);
+      if (openQuickRecheckPid != null) activePids.push(openQuickRecheckPid);
       for (const r of annotated) {
         if (String(r?.status || "").toLowerCase() === "running" && r?.pid != null) activePids.push(r.pid);
       }
@@ -952,17 +1036,21 @@ export function renderWatchReport(repo, mission, { tail = 40, isOwnerAlive, isAl
   let expectedGateTotal = null;
   let expectedGateLabel = null;
   if (openGate && gateLogText && !/\[\d+\/\d+\]/.test(gateLogText)) {
-    const prev = findPreviousGateExpected(repo, mission, openGatePhase);
+    const prev = findPreviousGateExpected(repo, mission, openGatePhase, { events: eventList });
     if (prev) {
       expectedGateTotal = prev.total;
       expectedGateLabel = prev.label;
     }
   }
   const resolvedPhases = phases ?? resolveMissionPhases(repo, mission, config, state);
+  const modelEventsFile = events
+    ? (events[RAW_EVENTS_FILE] ?? null)
+    : (mission ? path.join(repo, ".autopilot", "missions", String(mission), "watch-events.jsonl") : null);
   const model = buildReportModel({
     state,
     runs,
     events: eventList,
+    eventsFile: modelEventsFile,
     phases: resolvedPhases,
     policy: policy ?? (config && typeof config.policy === "object" ? config.policy : {}),
     layout: configResult?.layout ?? null,
@@ -1092,6 +1180,8 @@ export function writeWatchReportFile(repo, mission, { tail = 40, outFile, ...opt
     tail,
     phases: missionPhases,
     policy: config && typeof config.policy === "object" ? config.policy : {},
+    _configResult: configResult,
+    _state: state,
     ...opts,
   });
   const body = /\.md$/i.test(file) ? `\`\`\`\n${text}\n\`\`\`\n` : `${text}\n`;

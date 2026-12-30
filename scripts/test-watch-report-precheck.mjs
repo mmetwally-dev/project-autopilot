@@ -440,16 +440,16 @@ check("IMPLEMENTATION STAGE: PRECHECK FAIL/PASS rows, errors sub-list, and re-ru
 
   // Re-run implementer rows show re-run reason before session text
   assert.ok(
-    lines[idxRerun1].includes("re-run: precheck error in dashboard-links.test.ts · session 1 of 6"),
+    lines[idxRerun1].includes("re-run: precheck error in dashboard-links.test.ts"),
     lines[idxRerun1],
   );
   assert.ok(
-    lines[idxRerun2].includes("re-run: precheck error in apps/web/…/AttentionOperationsPreview.test.tsx · session 1 of 6"),
+    lines[idxRerun2].includes("re-run: precheck error in apps/web/…/AttentionOperationsPreview.test.tsx"),
     lines[idxRerun2],
   );
   // Initial implementer rows keep plain session text
   assert.ok(!lines[idxImpl1].includes("re-run:"), lines[idxImpl1]);
-  assert.ok(lines[idxImpl1].includes("session 1 of 6"), lines[idxImpl1]);
+  assert.ok(!lines[idxImpl1].includes("session 1 of"), lines[idxImpl1]);
 
   // PRECHECK PASS row assertions
   const prePassLine = lines[idxPrePass];
@@ -598,7 +598,7 @@ check("IMPLEMENTATION STAGE: re-run reason is read from run status.json on disk"
       now: "2026-12-09T10:03:10Z",
     });
     const out = renderImplementationStage(model);
-    assert.ok(out.includes("re-run: precheck error in dashboard-links.test.ts · session 1 of 6"), out);
+    assert.ok(out.includes("re-run: precheck error in dashboard-links.test.ts"), out);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

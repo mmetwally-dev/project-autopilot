@@ -118,6 +118,18 @@ async function main() {
     check('file has $schema as first key', /^\{\s*"\$schema"/.test(raw), `first 100 chars: ${raw.slice(0, 100)}`);
 
     const config = JSON.parse(raw);
+    const backlogDefaults = {
+      'caps.max_phase_tasks': 15, 'caps.min_phase_tasks': 6, 'caps.final_review_max_turns': 50,
+      'caps.planner.extra_sessions': 4, 'caps.implementer.extra_sessions': 4,
+      'caps.code_reviewer.extra_sessions': 4, 'caps.verifier.max_tokens': 250000,
+      'caps.verifier.wrap_up_at_tokens': 225000, 'caps.verifier.extra_sessions': 4,
+      'retries.plan_revisions': 10, 'retries.spec_revisions': 5, 'retries.final_review_fix_rounds': 5,
+    };
+    for (const [key, value] of Object.entries(backlogDefaults)) {
+      checkEqual(`setup default ${key}`, key.split('.').reduce((v, k) => v?.[k], config), value);
+    }
+    check('legacy workflow key omitted', !('gsd_planning_review' in config.workflow));
+
 
     // Top-level structure
     check('$schema resolves from .autopilot/', config.$schema === schemaReferenceFor(configPath) && schemaReferenceResolves(config.$schema, path.dirname(configPath)), config.$schema);
@@ -174,14 +186,14 @@ async function main() {
     check('caps.planner has no backstop_raw_tokens', !('backstop_raw_tokens' in config.caps.planner));
 
     // retries section
-    check('retries.plan_revisions', config.retries.plan_revisions === 8);
+    check('retries.plan_revisions', config.retries.plan_revisions === 10);
     check('retries.implementation', config.retries.implementation === 5);
     check('retries.verification', config.retries.verification === 5);
-    check('retries.final_review_fix_rounds', config.retries.final_review_fix_rounds === 3);
+    check('retries.final_review_fix_rounds', config.retries.final_review_fix_rounds === 5);
     check('retries.cli_errors', config.retries.cli_errors === 3);
     check('retries.infrastructure', config.retries.infrastructure === 3);
     check('retries.no_progress_sessions', config.retries.no_progress_sessions === 2);
-    check('retries.extra_sessions_per_task', config.retries.extra_sessions_per_task === 5);
+    check('legacy retries key omitted', !('extra_sessions_per_task' in config.retries));
 
     // time_limits section
     check('time_limits.role_timeout_minutes.default', config.time_limits.role_timeout_minutes.default === 60);
@@ -194,7 +206,7 @@ async function main() {
     check('time_limits.retry_wait_seconds', config.time_limits.retry_wait_seconds === 60);
 
     // workflow section
-    const workflowKeys = ['plan_review', 'plan_review_rounds_converge', 'gsd_planning_review', 'spec_review', 'code_review_per_phase', 'final_review', 'analysis_after_tasks', 'approve_spec_myself', 'pause_for_plan_approval', 'parallel_independent_tasks', 'use_worktrees', 'commit_by_human'];
+    const workflowKeys = ['plan_review', 'plan_review_rounds_converge', 'spec_review', 'code_review_per_phase', 'final_review', 'analysis_after_tasks', 'approve_spec_myself', 'pause_for_plan_approval', 'parallel_independent_tasks', 'use_worktrees', 'commit_by_human'];
     for (const key of workflowKeys) {
       check(`workflow.${key}`, key in config.workflow);
     }
@@ -230,7 +242,7 @@ async function main() {
     check('advanced.runs_dir', config.advanced.runs_dir === '.autopilot/runs');
     check('advanced.handoff_max_chars', config.advanced.handoff_max_chars === 2000);
     check('advanced.handoff_note_max_chars', config.advanced.handoff_note_max_chars === 4000);
-    check('advanced.handoff_wrapup_tokens', config.advanced.handoff_wrapup_tokens === 180000);
+    check('legacy handoff key omitted', !('handoff_wrapup_tokens' in config.advanced));
     check('advanced.fallback_retry_primary_minutes', config.advanced.fallback_retry_primary_minutes === 60);
     check('advanced.checkpoint_after_task', config.advanced.checkpoint_after_task === true);
     check('advanced.checkpoint_after_phase', config.advanced.checkpoint_after_phase === true);

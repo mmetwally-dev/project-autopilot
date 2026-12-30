@@ -305,6 +305,103 @@ function platformStandardBrowserCache({platform, homeDir, localAppData}) {
 }
 
 // ---------------------------------------------------------------------
+// Runtime pair helpers (required revision + exact-revision browser lookup)
+// ---------------------------------------------------------------------
+
+// The chromium revision a module requires, read from THAT module's own
+// playwright-core/browsers.json (hoisted next to it, or nested under it).
+// Returns null when it cannot be determined (legacy any-browser behaviour).
+function readRequiredBrowsers(resolved) {
+  const dirs = [
+    path.join(resolved.nodeModulesDir, "playwright-core"),
+    path.join(resolved.dir, "node_modules", "playwright-core")
+  ];
+  let version = null;
+  try {
+    const pj = JSON.parse(fs.readFileSync(path.join(resolved.dir, "package.json"), "utf8"));
+    if (typeof pj?.version === "string") version = pj.version;
+  } catch { /* version stays null */ }
+  for (const d of dirs) {
+    const file = path.join(d, "browsers.json");
+    const st = safeStat(file);
+    if (!st || !st.isFile()) continue;
+    let parsed;
+    try { parsed = JSON.parse(fs.readFileSync(file, "utf8")); } catch { continue; }
+    const list = Array.isArray(parsed?.browsers) ? parsed.browsers : [];
+    const rev = (name) => {
+      const entry = list.find((b) => b?.name === name);
+      const r = entry?.revision;
+      return typeof r === "string" && /^\d+$/.test(r) ? r : null;
+    };
+    const chromium = rev("chromium");
+    const shell = rev("chromium-headless-shell");
+    if (!chromium && !shell) continue;
+    return {version, revision: chromium || shell, chromium, headlessShell: shell};
+  }
+  return null;
+}
+
+// Look ONLY inside `<root>/chromium_headless_shell-<rev>` and
+// `<root>/chromium-<rev>` (Playwright's own directory naming); a different
+// revision directory is never accepted. Same containment/executable rules as
+// the legacy walk.
+function resolvePairedBrowser(root, req, platform) {
+  const st = safeStat(root);
+  if (!st) return {ok: false, reason: `browser cache directory does not exist: ${root}`};
+  if (!st.isDirectory()) return {ok: false, reason: `browser cache path is not a directory: ${root}`};
+  const rootReal = safeRealpath(root);
+  if (!rootReal) return {ok: false, reason: `browser cache directory does not resolve: ${root}`};
+  const dirs = [];
+  // The verifier launches headless (see verifier-browser.mjs: headless: true),
+  // which Playwright serves from chromium-headless-shell: when browsers.json
+  // lists it, ONLY that executable makes the pair ready. Full chromium is
+  // accepted only for a browsers.json that has no headless-shell entry.
+  if (req.headlessShell) dirs.push(`chromium_headless_shell-${req.headlessShell}`);
+  else if (req.chromium) dirs.push(`chromium-${req.chromium}`);
+  for (const name of dirs) {
+    const sub = path.join(root, name);
+    const subStat = safeStat(sub);
+    if (!subStat || !subStat.isDirectory()) continue;
+    const subReal = safeRealpath(sub);
+    if (!subReal || !isWithinRoot(rootReal, subReal)) continue;
+    const found = findBrowserExecutable(sub, platform);
+    if (found.found) return {ok: true, path: found.path, root: canonicalOrResolved(root)};
+  }
+  return {ok: false, reason: `no chromium revision ${req.revision} (${dirs.join(" / ")}) executable beneath ${root}`};
+}
+
+// Pure: turn a discoverPlaywrightRuntime() result into the WATCH-REPORT
+// "Browser:" status (never blocks anything; display + row tag only).
+export function describeBrowserStatus(runtime, {skillRoot = null} = {}) {
+  const root = skillRoot || "<skill-root>";
+  if (runtime?.pair) {
+    const p = runtime.pair;
+    const who = p.kind === "skill" ? "skill" : p.kind === "project" ? "project" : p.kind === "explicit" ? "configured" : "runtime";
+    return {
+      state: "ok",
+      line: `\u2713 ${who} Playwright ${p.playwrightVersion ?? "?"} \u00b7 chromium ${p.revision ?? "?"} ready`,
+      fix: null, reason: null
+    };
+  }
+  const skill = (runtime?.candidates || []).find((c) => c.kind === "skill") || null;
+  if (!skill) {
+    return {
+      state: "module-missing",
+      line: "\u26a0 verifier browser unavailable \u2014 Playwright not installed in the skill",
+      fix: `cd ${root} && npm install && npm run playwright:install`,
+      reason: "Playwright not installed in the skill"
+    };
+  }
+  const rev = skill.requiredRevision ?? "?";
+  return {
+    state: "browser-missing",
+    line: `\u26a0 verifier browser unavailable \u2014 skill Playwright ${skill.playwrightVersion ?? "?"} needs chromium ${rev}`,
+    fix: `cd ${root} && PLAYWRIGHT_BROWSERS_PATH=~/.cache/ms-playwright npm run playwright:install`,
+    reason: `chromium ${rev} missing`
+  };
+}
+
+// ---------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------
 
@@ -341,69 +438,124 @@ export function discoverPlaywrightRuntime(options = {}) {
   const effectiveLocalAppData = localAppData || env.LOCALAPPDATA || null;
   const runtimeDir = stableAutopilotRuntimeDir({platform, homeDir, localAppData: effectiveLocalAppData});
 
-  // ---- module discovery (precedence order; an explicit override that is
-  // invalid fails the whole module dimension closed — it never falls
-  // through to a lower-precedence candidate) ----
+  // ---- runtime PAIR selection ----
+  // A Playwright module and a browser build are chosen TOGETHER: a module only
+  // ever pairs with the exact chromium / chromium-headless-shell revision
+  // listed in ITS OWN playwright-core/browsers.json. A different revision in
+  // the shared cache counts as missing. Precedence:
+  //   0. PLAYWRIGHT_MODULE_DIR (explicit; invalid fails the module dimension closed)
+  //   1. skill-local pinned Playwright
+  //   2. project-local (repository) Playwright
+  //   3. Autopilot per-user runtime directory
+  // A module whose browsers.json cannot be read keeps the legacy behaviour
+  // (any recognised browser executable in the cache).
   const moduleCandidates = [
-    {source: "explicit-env", explicit: true, dir: env.PLAYWRIGHT_MODULE_DIR || null},
-    {source: "repository", explicit: false, dir: repository ? path.join(repository, "node_modules") : null},
-    {source: "skill", explicit: false, dir: skillRoot ? path.join(skillRoot, "node_modules") : null},
-    {source: "autopilot-runtime", explicit: false, dir: runtimeDir ? path.join(runtimeDir, "node_modules") : null}
+    {source: "explicit-env", kind: "explicit", explicit: true, dir: env.PLAYWRIGHT_MODULE_DIR || null},
+    {source: "skill", kind: "skill", explicit: false, dir: skillRoot ? path.join(skillRoot, "node_modules") : null},
+    {source: "repository", kind: "project", explicit: false, dir: repository ? path.join(repository, "node_modules") : null},
+    {source: "autopilot-runtime", kind: "runtime", explicit: false, dir: runtimeDir ? path.join(runtimeDir, "node_modules") : null}
   ];
+  const explicitBrowsersPath = env.PLAYWRIGHT_BROWSERS_PATH || null;
+  const platformCache = platformStandardBrowserCache({platform, homeDir, localAppData: effectiveLocalAppData});
 
   let moduleResult = {
     status: "not-found", source: null, dir: null, nodeModulesDir: null, package: null,
     reason: "no candidate location produced an installed \"playwright\" or \"@playwright/test\" package"
   };
-  for (const candidate of moduleCandidates) {
-    if (!candidate.dir) continue;
-    const resolved = resolveModuleCandidate(candidate.dir);
-    if (resolved.ok) {
-      moduleResult = {
-        status: "discovered", source: candidate.source, dir: resolved.dir,
-        nodeModulesDir: resolved.nodeModulesDir, package: resolved.package, reason: null
-      };
-      break;
-    }
-    if (candidate.explicit) {
-      moduleResult = {
-        status: "invalid-explicit-override", source: candidate.source, dir: null, nodeModulesDir: null, package: null,
-        reason: `PLAYWRIGHT_MODULE_DIR is set but invalid: ${resolved.reason}`
-      };
-      break;
-    }
-    // non-explicit candidates that are missing/invalid are skipped safely.
-  }
-
-  // ---- browser discovery (same fail-closed-on-explicit-invalid rule) ----
-  const packageLocalBrowserDir = moduleResult.status === "discovered" && moduleResult.nodeModulesDir
-    ? path.join(moduleResult.nodeModulesDir, "playwright-core", ".local-browsers")
-    : null;
-
-  const browserCandidates = [
-    {source: "explicit-env", explicit: true, dir: env.PLAYWRIGHT_BROWSERS_PATH || null},
-    {source: "package-local", explicit: false, dir: packageLocalBrowserDir},
-    {source: "platform-cache", explicit: false, dir: platformStandardBrowserCache({platform, homeDir, localAppData: effectiveLocalAppData})},
-    {source: "autopilot-runtime", explicit: false, dir: runtimeDir}
-  ];
-
   let browserResult = {
     status: "not-found", source: null, path: null, root: null,
     reason: "no candidate location contained a Chromium or Chromium headless-shell executable"
   };
-  for (const candidate of browserCandidates) {
+  let pair = null;
+  const candidates = [];
+  let firstValid = null;
+  let browserFailClosed = null;
+
+  for (const candidate of moduleCandidates) {
     if (!candidate.dir) continue;
-    const resolved = resolveBrowserCandidate(candidate.dir, platform);
-    if (resolved.ok) {
-      browserResult = {status: "discovered", source: candidate.source, path: resolved.path, root: resolved.root, reason: null};
-      break;
+    const resolved = resolveModuleCandidate(candidate.dir);
+    if (!resolved.ok) {
+      if (candidate.explicit) {
+        moduleResult = {
+          status: "invalid-explicit-override", source: candidate.source, dir: null, nodeModulesDir: null, package: null,
+          reason: `PLAYWRIGHT_MODULE_DIR is set but invalid: ${resolved.reason}`
+        };
+        break;
+      }
+      continue; // non-explicit candidates that are missing/invalid are skipped safely.
     }
-    if (candidate.explicit) {
-      browserResult = {
-        status: "invalid-explicit-override", source: candidate.source, path: null, root: null,
-        reason: `PLAYWRIGHT_BROWSERS_PATH is set but invalid: ${resolved.reason}`
+    const req = readRequiredBrowsers(resolved);
+    const moduleInfo = {
+      status: "discovered", source: candidate.source, dir: resolved.dir,
+      nodeModulesDir: resolved.nodeModulesDir, package: resolved.package, reason: null
+    };
+    if (!firstValid) firstValid = moduleInfo;
+
+    const roots = explicitBrowsersPath
+      ? [{source: "explicit-env", dir: explicitBrowsersPath, explicit: true}]
+      : [
+          {source: "package-local", dir: path.join(resolved.nodeModulesDir, "playwright-core", ".local-browsers"), explicit: false},
+          {source: "platform-cache", dir: platformCache, explicit: false},
+          {source: "autopilot-runtime", dir: runtimeDir, explicit: false}
+        ];
+    let found = null;
+    let failClosed = null;
+    for (const root of roots) {
+      if (!root.dir) continue;
+      const r = req
+        ? resolvePairedBrowser(root.dir, req, platform)
+        : resolveBrowserCandidate(root.dir, platform);
+      if (r.ok) { found = {source: root.source, path: r.path, root: r.root}; break; }
+      if (root.explicit) {
+        failClosed = `PLAYWRIGHT_BROWSERS_PATH is set but invalid: ${r.reason}`;
+        break;
+      }
+    }
+    candidates.push({
+      source: candidate.source, kind: candidate.kind,
+      playwrightVersion: req?.version ?? null,
+      requiredRevision: req?.revision ?? null,
+      paired: Boolean(found)
+    });
+    if (failClosed && !browserFailClosed) browserFailClosed = failClosed;
+    if (found) {
+      moduleResult = moduleInfo;
+      browserResult = {status: "discovered", source: found.source, path: found.path, root: found.root, reason: null};
+      pair = {
+        kind: candidate.kind, source: candidate.source,
+        playwrightVersion: req?.version ?? null, revision: req?.revision ?? null
       };
       break;
+    }
+    if (candidate.explicit) break; // a valid explicit module never falls through to another module
+  }
+
+  if (!pair && !firstValid) {
+    // No usable module at all: still report the browser dimension on its own
+    // (legacy any-revision discovery; a pair can never be formed anyway).
+    const roots = explicitBrowsersPath
+      ? [{source: "explicit-env", dir: explicitBrowsersPath, explicit: true}]
+      : [{source: "platform-cache", dir: platformCache, explicit: false}, {source: "autopilot-runtime", dir: runtimeDir, explicit: false}];
+    for (const root of roots) {
+      if (!root.dir) continue;
+      const r = resolveBrowserCandidate(root.dir, platform);
+      if (r.ok) { browserResult = {status: "discovered", source: root.source, path: r.path, root: r.root, reason: null}; break; }
+      if (root.explicit) {
+        browserResult = {status: "invalid-explicit-override", source: "explicit-env", path: null, root: null, reason: `PLAYWRIGHT_BROWSERS_PATH is set but invalid: ${r.reason}`};
+        break;
+      }
+    }
+  }
+
+  if (!pair) {
+    if (firstValid) moduleResult = firstValid;
+    const need = candidates.length
+      ? candidates.map((c) => `${c.kind} Playwright ${c.playwrightVersion ?? "?"} needs chromium ${c.requiredRevision ?? "(unknown)"}`).join("; ")
+      : null;
+    if (browserFailClosed) {
+      browserResult = {status: "invalid-explicit-override", source: "explicit-env", path: null, root: null, reason: need ? `${browserFailClosed} (${need})` : browserFailClosed};
+    } else if (need) {
+      browserResult = {status: "not-found", source: null, path: null, root: null, reason: `no browser cache contains the exact revision a Playwright module requires (${need})`};
     }
   }
 
@@ -416,5 +568,5 @@ export function discoverPlaywrightRuntime(options = {}) {
     failureReason = parts.join("; ");
   }
 
-  return {readyForLaunchProbe, module: moduleResult, browser: browserResult, failureReason};
+  return {readyForLaunchProbe, module: moduleResult, browser: browserResult, pair, candidates, failureReason};
 }

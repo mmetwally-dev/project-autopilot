@@ -34,9 +34,9 @@ check("SpecKit fix pass goes through the capped helper with its framework",
 check("every runFinalReviewFixRounds caller is covered (two helpers' call sites only)",
   [...src.matchAll(/await runFinalReviewFixRounds\(/g)].length === 2);
 const bareImplementerRelays = [...src.matchAll(/relay(?:Async)?\("implementer",/g)].length;
-check("no implementer relay remains without capEnabled (task x2, combined re-verify x2, GSD, fix helper, unlinked-gate helper)",
-  bareImplementerRelays === 7
-  && [...callArgs(src, 'relay("implementer",'), ...callArgs(src, 'relayAsync("implementer",')].every((call) => callOptions(call).includes("capEnabled:true")));
+check("no implementer relay remains without capEnabled (task x2, combined re-verify x2, GSD, fix helper, unlinked-gate helper, fast-gate late-fix, scoped gate repairs)",
+  bareImplementerRelays === 9
+  && [...callArgs(src, 'relay("implementer",'), ...callArgs(src, 'relayAsync("implementer",')].every((call) => /capEnabled:\s*true/.test(callOptions(call))));
 
 // ── Behaviour ──
 const cappedResult = (n) => ({ status: "completed", capped: { type: "turns", used: 41, limit: 40 }, touchedFiles: [`f${n}.mjs`], workDigest: `digest ${n}` });

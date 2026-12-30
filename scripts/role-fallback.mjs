@@ -23,6 +23,7 @@ export const RATE_LIMITED_FAILURE_CLASS = "RATE_LIMITED";
 export const IDLE_HANG_FAILURE_CLASS = "IDLE_HANG";
 export const PROVIDER_ERROR_FAILURE_CLASS = "PROVIDER_ERROR";
 export const AUTH_REQUIRED_FAILURE_CLASS = "AUTH_REQUIRED";
+export const ACCOUNT_ACCESS_REFUSED_FAILURE_CLASS = "ACCOUNT_ACCESS_REFUSED";
 // Backlog #8: a write-role run denied a command it needed can use a fallback model.
 export const PERMISSION_DENIED_FAILURE_CLASS = "PERMISSION_DENIED";
 export const INVOCATION_MISMATCH_FAILURE_CLASS = "INVOCATION_MISMATCH";
@@ -152,9 +153,9 @@ export function extractExhaustedUntilIso(evidence, nowMs = Date.now()) {
         return new Date(baseMs + ms).toISOString();
       }
     }
-    for (const txt of [item.message, item.text, item.event?.text, item.event?.message, item.event?.result?.error, item.event?.result?.message, item.event?.error, item.event?.error?.message, item.event?.error?.data?.message]) {
+    for (const txt of [item.message, item.text, item.event?.text, item.event?.message, item.event?.result?.error, item.event?.result?.error?.message, item.event?.result?.message, item.event?.result?.text, item.event?.error, item.event?.error?.message, item.event?.error?.data?.message]) {
       if (typeof txt !== "string" || !txt) continue;
-      const duration = txt.match(/\bresets? in\s+(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s\b)?/i);
+      const duration = txt.match(/\bresets?\s+(?:in|after)\s+(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s\b)?/i);
       if (duration && (duration[1] || duration[2] || duration[3])) {
         const ms = (Number(duration[1] || 0) * 3600 + Number(duration[2] || 0) * 60 + Number(duration[3] || 0)) * 1000;
         if (ms > 0 && Number.isFinite(new Date(baseMs + ms).getTime())) return new Date(baseMs + ms).toISOString();
@@ -330,9 +331,10 @@ export function decideRoleFallback({role, roleConfig, activeModel = null, failur
   const silentHang = failureClass === IDLE_HANG_FAILURE_CLASS && noOutput === true;
   const providerError = failureClass === PROVIDER_ERROR_FAILURE_CLASS;
   const authRequired = failureClass === AUTH_REQUIRED_FAILURE_CLASS;
+  const accountAccessRefused = failureClass === ACCOUNT_ACCESS_REFUSED_FAILURE_CLASS;
   const permissionDenied = failureClass === PERMISSION_DENIED_FAILURE_CLASS;
   const agyInvalidModel = failureClass === INVOCATION_MISMATCH_FAILURE_CLASS && failureReason === AGY_INVALID_MODEL_REASON;
-  if (failureClass !== RATE_LIMITED_FAILURE_CLASS && !silentHang && !providerError && !authRequired && !permissionDenied && !agyInvalidModel) {
+  if (failureClass !== RATE_LIMITED_FAILURE_CLASS && !silentHang && !providerError && !authRequired && !accountAccessRefused && !permissionDenied && !agyInvalidModel) {
     return {
       action: "none",
       reason: `${name}: failure class ${String(failureClass)} is not RATE_LIMITED; no fallback switch`,
@@ -343,13 +345,15 @@ export function decideRoleFallback({role, roleConfig, activeModel = null, failur
     ? "IDLE_HANG (no output)"
     : authRequired
       ? "AUTH_REQUIRED"
-      : permissionDenied
-        ? "PERMISSION_DENIED"
-        : providerError
-          ? "PROVIDER_ERROR"
-          : agyInvalidModel
-            ? "INVOCATION_MISMATCH (agy_invalid_model_selection)"
-            : "RATE_LIMITED";
+      : accountAccessRefused
+        ? "ACCOUNT_ACCESS_REFUSED"
+        : permissionDenied
+          ? "PERMISSION_DENIED"
+          : providerError
+            ? "PROVIDER_ERROR"
+            : agyInvalidModel
+              ? "INVOCATION_MISMATCH (agy_invalid_model_selection)"
+              : "RATE_LIMITED";
   if (fallbacks.length === 0) {
     if (silentHang) {
       return {action: "none", reason: `${name}: ${label} with no fallbacks configured; normal retry`};
@@ -358,7 +362,9 @@ export function decideRoleFallback({role, roleConfig, activeModel = null, failur
       action: "escalate",
       reason: authRequired
         ? `${name}: ${label} with no fallback on another adapter; log in required`
-        : `${name}: ${label} with no fallbacks configured; human intervention required`,
+        : accountAccessRefused
+          ? `${name}: ${label} with no fallback on another adapter; check subscription or billing`
+          : `${name}: ${label} with no fallbacks configured; human intervention required`,
     };
   }
   // Sticky order: the current position is the active entry when it matches
@@ -376,11 +382,13 @@ export function decideRoleFallback({role, roleConfig, activeModel = null, failur
     }
   }
   const from = currentIndex === 0 ? primary : fallbacks[currentIndex - 1];
-  // AUTH_REQUIRED is scoped to the CLI's own credentials, so a fallback model
-  // on the SAME adapter cannot help — only a different adapter (another CLI)
-  // can. Never retry the logged-out CLI, even through a configured sibling.
+  // AUTH_REQUIRED and ACCOUNT_ACCESS_REFUSED are scoped to the CLI's own
+  // credentials/subscription, so a fallback model on the SAME adapter cannot
+  // help — only a different adapter (another CLI) can. Never retry the same
+  // adapter/account, even through a configured sibling.
+  const requiresDifferentAdapter = authRequired || accountAccessRefused;
   const next = fallbacks.slice(currentIndex).find((entry) =>
-    (!authRequired || entry.adapter !== from?.adapter) && !isExhausted(exhausted, entry, policy, nowMs)) ?? null;
+    (!requiresDifferentAdapter || entry.adapter !== from?.adapter) && !isExhausted(exhausted, entry, policy, nowMs)) ?? null;
   if (!next) {
     if (silentHang) {
       return {action: "none", reason: `${name}: ${label} with all ${fallbacks.length} fallback(s) exhausted; normal retry`};
@@ -389,7 +397,9 @@ export function decideRoleFallback({role, roleConfig, activeModel = null, failur
       action: "escalate",
       reason: authRequired
         ? `${name}: ${label} with no untried fallback on another adapter; log in required`
-        : `${name}: ${label} with all ${fallbacks.length} fallback(s) exhausted; human intervention required`,
+        : accountAccessRefused
+          ? `${name}: ${label} with no untried fallback on another adapter; check subscription or billing`
+          : `${name}: ${label} with all ${fallbacks.length} fallback(s) exhausted; human intervention required`,
     };
   }
   return {
@@ -627,4 +637,172 @@ export function reResolveStickyFallbacksOnConfigReload({
     }
   }
   return {activeRoleModels: nextActive, changes};
+}
+
+// Backlog #9: bounded probe backoff schedule (minutes) when a RATE_LIMITED
+// candidate has no explicit `until` timestamp.
+export const QUOTA_PROBE_BACKOFF_MINUTES = Object.freeze([5, 15, 30]);
+
+export function probeBackoffMs(triedBackoffCount = 0, scheduleMinutes = QUOTA_PROBE_BACKOFF_MINUTES) {
+  const schedule = Array.isArray(scheduleMinutes) && scheduleMinutes.length > 0
+    ? scheduleMinutes
+    : QUOTA_PROBE_BACKOFF_MINUTES;
+  const rawCount = Number(triedBackoffCount);
+  const idx = Number.isFinite(rawCount) && rawCount > 0
+    ? Math.min(Math.floor(rawCount), schedule.length - 1)
+    : 0;
+  const minutes = Number(schedule[idx]);
+  return Number.isFinite(minutes) && minutes > 0 ? Math.round(minutes * 60_000) : 0;
+}
+
+export function formatWaitDuration(waitMs) {
+  const ms = Number(waitMs);
+  if (!Number.isFinite(ms) || ms <= 0) return "0s";
+  if (ms < 60_000) return `${Math.max(1, Math.ceil(ms / 1000))}s`;
+  const totalSeconds = Math.round(ms / 1000);
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (totalMinutes < 10 && seconds > 0) return `${totalMinutes}m ${seconds}s`;
+  const roundedMinutes = Math.round(ms / 60_000);
+  if (roundedMinutes < 60) return `${roundedMinutes}m`;
+  const hours = Math.floor(roundedMinutes / 60);
+  const mins = roundedMinutes % 60;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+function normalizePermanentFailureKeys(permanentFailures) {
+  const set = new Set();
+  if (!permanentFailures) return set;
+  const addItem = (item) => {
+    if (typeof item === "string" && item) set.add(item);
+    else if (isRecord(item)) {
+      const id = canonicalModelId(item);
+      if (id) set.add(id);
+    }
+  };
+  if (permanentFailures instanceof Set || Array.isArray(permanentFailures)) {
+    for (const item of permanentFailures) addItem(item);
+  } else if (isRecord(permanentFailures)) {
+    for (const [k, v] of Object.entries(permanentFailures)) {
+      if (v) set.add(k);
+    }
+  }
+  return set;
+}
+
+function isTemporaryRateLimitedRecord(record) {
+  if (!isRecord(record)) return false;
+  if (record.permanent === true) return false;
+  if (record.reason == null) return true;
+  return record.reason === RATE_LIMITED_FAILURE_CLASS || record.reason === FREE_QUOTA_REASON;
+}
+
+// Backlog #9: when all configured candidates for a role are exhausted, pick
+// the temporarily RATE_LIMITED candidate (primary + configured fallbacks) with
+// the earliest reset timestamp (`min(until)`). Permanent failures are always
+// skipped; if no candidate is temporarily RATE_LIMITED, returns action: "none".
+// Missing/unparseable `until` uses bounded probe backoff (5m -> 15m -> 30m).
+export function selectEarliestQuotaResetCandidate({
+  roleConfig,
+  exhausted = null,
+  policy = null,
+  nowMs = Date.now(),
+  triedBackoffCount = 0,
+  permanentFailures = null,
+  backoffScheduleMinutes = QUOTA_PROBE_BACKOFF_MINUTES,
+} = {}) {
+  const effectiveNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const permanentSet = normalizePermanentFailureKeys(permanentFailures);
+  const candidates = [];
+  const seenKeys = new Set();
+
+  const primary = primaryOf(roleConfig);
+  const primaryKey = canonicalModelId(primary);
+  if (primary && primaryKey) {
+    seenKeys.add(primaryKey);
+    candidates.push({entry: primary, key: primaryKey, isPrimary: true});
+  }
+  for (const fb of fallbackListOf(roleConfig)) {
+    const fbKey = canonicalModelId(fb);
+    if (!fbKey || seenKeys.has(fbKey)) continue;
+    seenKeys.add(fbKey);
+    candidates.push({entry: fb, key: fbKey, isPrimary: false});
+  }
+
+  const eligible = [];
+  for (const item of candidates) {
+    if (permanentSet.has(item.key)) continue;
+    const record = isRecord(exhausted) ? exhausted[item.key] : null;
+    if (!isTemporaryRateLimitedRecord(record)) continue;
+
+    const parsedUntilMs = record.until != null ? parseResetTimestampMs(record.until) : null;
+    if (parsedUntilMs != null && parsedUntilMs < effectiveNow - 60_000) continue;
+    const missingUntil = parsedUntilMs == null;
+    const waitMs = missingUntil
+      ? probeBackoffMs(triedBackoffCount, backoffScheduleMinutes)
+      : Math.max(0, parsedUntilMs - effectiveNow);
+    const resumeAtMs = missingUntil ? (effectiveNow + waitMs) : parsedUntilMs;
+    eligible.push({
+      candidate: copyModelEntry(item.entry),
+      key: item.key,
+      isPrimary: item.isPrimary,
+      waitMs,
+      resumeAtMs,
+      resumeAtIso: new Date(resumeAtMs).toISOString(),
+      missingUntil,
+    });
+  }
+
+  if (eligible.length === 0) {
+    return {
+      action: "none",
+      reason: "no_rate_limited_candidate",
+      candidate: null,
+      key: null,
+      isPrimary: false,
+      waitMs: 0,
+      resumeAtMs: null,
+      resumeAtIso: null,
+      missingUntil: false,
+    };
+  }
+
+  let best = eligible[0];
+  for (let i = 1; i < eligible.length; i += 1) {
+    if (eligible[i].resumeAtMs < best.resumeAtMs) {
+      best = eligible[i];
+    }
+  }
+
+  const rawCap = policy?.max_quota_wait_minutes;
+  const capMinutes = Number(rawCap);
+  const hasCap = rawCap !== undefined && rawCap !== null && rawCap !== ""
+    && Number.isFinite(capMinutes) && capMinutes > 0;
+  if (hasCap && best.waitMs > capMinutes * 60_000) {
+    return {
+      action: "escalate",
+      reason: "exceeds_max_quota_wait",
+      candidate: best.candidate,
+      key: best.key,
+      isPrimary: best.isPrimary,
+      waitMs: best.waitMs,
+      maxQuotaWaitMinutes: capMinutes,
+      resumeAtMs: best.resumeAtMs,
+      resumeAtIso: best.resumeAtIso,
+      missingUntil: best.missingUntil,
+      message: `earliest quota reset for ${describeModel(best.candidate)} is in ${formatWaitDuration(best.waitMs)}, exceeding policy.max_quota_wait_minutes (${capMinutes}m)`,
+    };
+  }
+
+  return {
+    action: "wait",
+    reason: best.missingUntil ? "quota_probe_backoff" : "earliest_quota_reset",
+    candidate: best.candidate,
+    key: best.key,
+    isPrimary: best.isPrimary,
+    waitMs: best.waitMs,
+    resumeAtMs: best.resumeAtMs,
+    resumeAtIso: best.resumeAtIso,
+    missingUntil: best.missingUntil,
+  };
 }

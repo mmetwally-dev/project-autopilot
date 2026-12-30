@@ -177,10 +177,10 @@ check("cells: TURNS stays unprefixed while running",
   const ROLES_031 = ["code_reviewer", "verifier", "planner", "plan_reviewer"];
   for (const role of ROLES_031) {
     const limits = resolvePerRoleLimits(role, {});
-    const expTokens = (role === "planner" || role === "verifier") ? 200000 : 250000;
-    const expWrapup = (role === "planner" || role === "verifier") ? 180000 : 225000;
-    const expTurns = (role === "verifier" || role === "planner" || role === "plan_reviewer") ? 30 : 22; // backlog #59(b), #111 (plan_reviewer 30)
-    const expAllowance = role === "plan_reviewer" ? 4 : 2;
+    const expTokens = role === "planner" ? 200000 : 250000;
+    const expWrapup = role === "planner" ? 180000 : 225000;
+    const expTurns = 40; // backlog #11: every role defaults to 40 turns
+    const expAllowance = 4; // backlog #10: every role defaults to 4 extra sessions
     check(`caps/${role}: defaults are ${expTurns} turns / ${expTokens} tokens / allowance ${expAllowance}`,
       limits.perTaskMaxTurns === expTurns && limits.perTaskMaxTokens === expTokens && limits.continuationAllowance === expAllowance,
       limits);
@@ -224,12 +224,13 @@ check("cells: TURNS stays unprefixed while running",
   const autopilotSrc = fs.readFileSync(path.join(skillRoot, "scripts", "autopilot.mjs"), "utf8");
   for (const role of ["code_reviewer", "verifier"]) {
     check(`caps/${role}: capped branch consumes a continuation with the role allowance`,
-      autopilotSrc.includes(`resolvePerRoleLimits('${role}',c.policy).continuationAllowance`)
-      && new RegExp(`consumeContinuation\\(s,c\\.policy,contScope,resolvePerRoleLimits\\('${role}',c\\.policy\\)\\.continuationAllowance\\)`).test(autopilotSrc));
+      // The role allowance is resolved inside consumeContinuationLive (allowanceRole arg).
+      autopilotSrc.includes("resolvePerRoleLimits(allowanceRole,c.policy).continuationAllowance")
+      && new RegExp(`consumeContinuationLive\\(c,s,contScope,'${role}'\\)`).test(autopilotSrc));
   }
   for (const [role, trigger] of [["planner", "capped"], ["planner", "incomplete"], ["plan_reviewer", "capped"], ["plan_reviewer", "incomplete"]]) {
     check(`caps/${role}: planning ${trigger} path routes through handlePlanningContinuation`,
-      autopilotSrc.includes(`handlePlanningContinuation(s,'${role}'`) && autopilotSrc.includes(`,'${trigger}')`));
+      autopilotSrc.includes(`planningContinuationLive(c,s,'${role}'`) && autopilotSrc.includes(`,'${trigger}')`));
   }
   // Mission 045: a capped session that could not write its own note is never
   // resumed — the orchestrator writes the fallback note from this session's

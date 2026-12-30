@@ -27,10 +27,10 @@ const check = (name, cond, extra) => {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 // ── a. resolveMaxPhaseTasks / resolveMinPhaseTasks ──────────────────────────
-check("resolveMaxPhaseTasks defaults with empty policy", resolveMaxPhaseTasks({}) === 10);
-check("resolveMinPhaseTasks defaults with empty policy", resolveMinPhaseTasks({}) === 3);
-check("resolveMaxPhaseTasks defaults with undefined", resolveMaxPhaseTasks(undefined) === 10);
-check("resolveMinPhaseTasks defaults with undefined", resolveMinPhaseTasks(undefined) === 3);
+check("resolveMaxPhaseTasks defaults with empty policy", resolveMaxPhaseTasks({}) === 15);
+check("resolveMinPhaseTasks defaults with empty policy", resolveMinPhaseTasks({}) === 6);
+check("resolveMaxPhaseTasks defaults with undefined", resolveMaxPhaseTasks(undefined) === 15);
+check("resolveMinPhaseTasks defaults with undefined", resolveMinPhaseTasks(undefined) === 6);
 
 check("resolveMaxPhaseTasks custom value 15", resolveMaxPhaseTasks({ max_phase_tasks: 15 }) === 15);
 check("resolveMinPhaseTasks custom value 2", resolveMinPhaseTasks({ min_phase_tasks: 2 }) === 2);
@@ -75,24 +75,24 @@ check(
 const migratedAbsent = migrateConfig({}).config;
 const absentRt = toRuntimeConfig(migratedAbsent);
 check(
-  "config layout defaults appear when keys are absent (max_phase_tasks: 10)",
-  absentRt.policy.max_phase_tasks === 10,
+  "config layout defaults appear when keys are absent (max_phase_tasks: 15)",
+  absentRt.policy.max_phase_tasks === 15,
   absentRt.policy.max_phase_tasks
 );
 check(
-  "config layout defaults appear when keys are absent (min_phase_tasks: 3)",
-  absentRt.policy.min_phase_tasks === 3,
+  "config layout defaults appear when keys are absent (min_phase_tasks: 6)",
+  absentRt.policy.min_phase_tasks === 6,
   absentRt.policy.min_phase_tasks
 );
 
 const defaultsRt = toRuntimeConfig(DEFAULTS);
 check(
-  "DEFAULTS layout maps max_phase_tasks to 10 in runtime policy",
-  defaultsRt.policy.max_phase_tasks === 10
+  "DEFAULTS layout maps max_phase_tasks to 15 in runtime policy",
+  defaultsRt.policy.max_phase_tasks === 15
 );
 check(
-  "DEFAULTS layout maps min_phase_tasks to 3 in runtime policy",
-  defaultsRt.policy.min_phase_tasks === 3
+  "DEFAULTS layout maps min_phase_tasks to 6 in runtime policy",
+  defaultsRt.policy.min_phase_tasks === 6
 );
 
 // ── c. validation ───────────────────────────────────────────────────────────
@@ -143,23 +143,23 @@ const schemaPath = path.join(HERE, "..", "config.schema.json");
 const schema = JSON.parse(fs.readFileSync(schemaPath, "utf8"));
 const capsProps = schema.properties?.caps?.properties;
 check(
-  "config.schema.json defines caps.max_phase_tasks with minimum 1 and default 10",
+  "config.schema.json defines caps.max_phase_tasks with minimum 1 and default 15",
   capsProps?.max_phase_tasks?.type === "number" &&
   capsProps?.max_phase_tasks?.minimum === 1 &&
-  capsProps?.max_phase_tasks?.default === 10,
+  capsProps?.max_phase_tasks?.default === 15,
   capsProps?.max_phase_tasks
 );
 check(
-  "config.schema.json defines caps.min_phase_tasks with minimum 1 and default 3",
+  "config.schema.json defines caps.min_phase_tasks with minimum 1 and default 6",
   capsProps?.min_phase_tasks?.type === "number" &&
   capsProps?.min_phase_tasks?.minimum === 1 &&
-  capsProps?.min_phase_tasks?.default === 3,
+  capsProps?.min_phase_tasks?.default === 6,
   capsProps?.min_phase_tasks
 );
 check(
-  "config.schema.json caps default object contains max_phase_tasks: 10 and min_phase_tasks: 3",
-  schema.properties?.caps?.default?.max_phase_tasks === 10 &&
-  schema.properties?.caps?.default?.min_phase_tasks === 3,
+  "config.schema.json caps default object contains max_phase_tasks: 15 and min_phase_tasks: 6",
+  schema.properties?.caps?.default?.max_phase_tasks === 15 &&
+  schema.properties?.caps?.default?.min_phase_tasks === 6,
   schema.properties?.caps?.default
 );
 

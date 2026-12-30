@@ -5,8 +5,8 @@
 // A configured `max_plan_revisions` of 0 is a real limit: the first
 // plan-review FAIL escalates without running a planner revision. Only an
 // absent, invalid, or negative value falls back to the built-in default.
-export const PLAN_REVISION_DEFAULT = 8;
-export const SPEC_REVISION_DEFAULT = 3;
+export const PLAN_REVISION_DEFAULT = 10;
+export const SPEC_REVISION_DEFAULT = 5;
 
 export function resolvePlanRevisionBudget(policy) {
   const raw = policy?.max_plan_revisions;

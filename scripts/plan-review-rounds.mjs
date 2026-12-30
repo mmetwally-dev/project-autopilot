@@ -28,12 +28,12 @@ const MAX_CUMULATIVE_CHARS = 16000;
 //
 // Backlog #11: root-flaw rule for plan/spec reviewers and matching fix rule for planners.
 export const PLAN_REVIEW_DEFECT_PATTERN_INSTRUCTION =
-  'When several problems come from one under-specified mechanism (a state machine, a concurrency/ownership/lease protocol, a validation rule, a decision table), report ONE blocking finding that names the missing model (e.g. "define one ownership/fencing model and a complete state × event table covering every state and crash point") and lists every boundary case found, instead of one finding per case. When a finding is about a rule (a spec row, an error/HTTP mapping, a required owner, a data or API contract), check EVERY task, route, trigger and caller the same rule applies to and name all affected places in that ONE finding with the correction for each; do not report one route or trigger now and its sibling in a later round.';
+  'When several problems come from one under-specified mechanism (a state machine, a concurrency/ownership/lease protocol, a validation rule, a decision table), report ONE blocking finding that names the missing model (e.g. "define one ownership/fencing model and a complete state × event table covering every state and crash point") and lists every boundary case found, instead of one finding per case. When a finding is about a rule (a spec row, an error/HTTP mapping, a required owner, a data or API contract), check EVERY task, route, trigger and caller the same rule applies to and name all affected places in that ONE finding with the correction for each; do not report one route or trigger now and its sibling in a later round. When a finding says a list, inventory or set of files, tests or usages is incomplete or missed occurrences, run the search yourself (grep the changed symbol, route, column or contract across tests/ and source) and put EVERY hit in that one finding, not examples.';
 export const PLAN_REVIEW_ROOT_FLAW_INSTRUCTION = PLAN_REVIEW_DEFECT_PATTERN_INSTRUCTION;
 export const DEFECT_PATTERN_PLAN_REVIEW_INSTRUCTION = PLAN_REVIEW_DEFECT_PATTERN_INSTRUCTION;
 
 export const PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION =
-  "rewrite that section as a whole (complete table of states, events, owners, outcomes and crash points), not one clause per finding; and apply each fix to every task, route, trigger and caller the same rule covers, not only the place the finding quotes";
+  "rewrite that section as a whole (complete table of states, events, owners, outcomes and crash points), not one clause per finding; and apply each fix to every task, route, trigger and caller the same rule covers, not only the place the finding quotes; when a finding says a list, inventory or set of files or usages is incomplete, re-derive the whole inventory by search (grep the changed contracts across the repo) and fix every hit, not only the files the finding names";
 export const PLAN_DEFECT_PATTERN_FIX_INSTRUCTION = PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION;
 export const PLAN_REVIEW_ROOT_FLAW_FIX_INSTRUCTION = PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION;
 export const PLANNER_DEFECT_PATTERN_FIX_INSTRUCTION = PLAN_REVIEW_DEFECT_PATTERN_FIX_INSTRUCTION;
@@ -202,11 +202,25 @@ function repeatDetails(finding) {
   return { text, files, ids, words };
 }
 
-function samePlanFinding(a, b) {
-  const x = repeatDetails(a), y = repeatDetails(b);
+function samePlanFinding(a, b, cache = null) {
+  const get = (f) => {
+    if (!cache) {
+      const d = repeatDetails(f);
+      d.fileSet = new Set(d.files);
+      return d;
+    }
+    let d = cache.get(f);
+    if (!d) {
+      d = repeatDetails(f);
+      d.fileSet = new Set(d.files);
+      cache.set(f, d);
+    }
+    return d;
+  };
+  const x = get(a), y = get(b);
   if (!x.text || !y.text) return false;
   if (x.text === y.text) return true;
-  if (x.files.length || y.files.length) return x.files.some(file => y.files.includes(file));
+  if (x.files.length || y.files.length) return x.files.some(file => y.fileSet.has(file));
   if (!x.ids.some(id => y.ids.includes(id)) || !x.words.size || !y.words.size) return false;
   const shared = [...x.words].filter(word => y.words.has(word)).length;
   return shared >= Math.ceil(Math.min(x.words.size, y.words.size) / 2);
@@ -216,15 +230,27 @@ export function planReviewRepeatPrevious(findings, priorFindings, previous = [],
   const statuses = normalizePreviousStatuses(previous);
   const current = normalizeFindings(findings);
   const used = new Set();
-  for (const prior of normalizeFindings(priorFindings)) {
-    const key = repeatKey(prior);
-    const index = current.findIndex((finding, i) => !used.has(i) && samePlanFinding(finding, prior));
+  const detailCache = new Map();
+  const priorNorm = normalizeFindings(priorFindings);
+  const priorPrevNorm = normalizePreviousStatuses(priorPrevious);
+  const getKey = (f) => {
+    let d = detailCache.get(f);
+    if (!d) {
+      d = repeatDetails(f);
+      d.fileSet = new Set(d.files);
+      detailCache.set(f, d);
+    }
+    return d.text;
+  };
+  for (const prior of priorNorm) {
+    const key = getKey(prior);
+    const index = current.findIndex((finding, i) => !used.has(i) && samePlanFinding(finding, prior, detailCache));
     if (!key || index < 0) continue;
     used.add(index);
-    const anchor = normalizePreviousStatuses(priorPrevious).find(p => p.status === "not_fixed" && samePlanFinding(p.finding, prior))?.finding || prior;
+    const anchor = priorPrevNorm.find(p => p.status === "not_fixed" && samePlanFinding(p.finding, prior, detailCache))?.finding || prior;
     const existing = statuses.find(p => {
-      const statusKey = repeatKey(p.finding);
-      return statusKey === key || (statusKey.length >= 20 && (key.includes(statusKey) || statusKey.includes(key))) || samePlanFinding(p.finding, prior);
+      const statusKey = getKey(p.finding);
+      return statusKey === key || (statusKey.length >= 20 && (key.includes(statusKey) || statusKey.includes(key))) || samePlanFinding(p.finding, prior, detailCache);
     });
     if (existing) { existing.status = "not_fixed"; existing.finding = anchor.slice(0, 500); }
     else statuses.push({ finding: anchor.slice(0, 500), status: "not_fixed" });
@@ -1127,6 +1153,41 @@ export function evaluateSpeckitGateExhaustion({ state, stepId, gateStage, gateKe
       openCount: normalized.length,
       revisionsUsed,
       maxPlanRevisions
+    })
+  };
+}
+
+// Backlog #5 (standalone only): the standalone spec stage uses SpecKit's
+// carry-forward rule when `retries.spec_revisions` is spent without PASS. The
+// open findings go to the plan stage only when there are 1..SPECKIT_CARRY_MAX_FINDINGS
+// of them AND the per-round count is decreasing (same isFindingCountDecreasing
+// helper, counts read from the same history); otherwise the mission escalates.
+// `key` is the spec feedback key whose round history holds the counts.
+export function canHandOffStandaloneSpec(state, key, findings) {
+  const normalized = normalizeFindings(findings);
+  if (normalized.length < 1 || normalized.length > SPECKIT_CARRY_MAX_FINDINGS) return false;
+  return isFindingCountDecreasing(getSpeckitGateFindingCounts(state, key));
+}
+
+export function formatStandaloneSpecEscalationMessage({ openCount, revisionsUsed, maxRevisions, counts }) {
+  const count = Number.isFinite(Number(openCount)) ? Math.max(0, Math.floor(Number(openCount))) : 0;
+  const history = Array.isArray(counts) && counts.length ? ` (open findings per round: ${counts.join(", ")})` : "";
+  return `Standalone spec failed review: ${count} open finding${count === 1 ? "" : "s"} after ${revisionsUsed} revision(s) of ${maxRevisions}${history}; `
+    + `a hand-off to the plan stage needs at most ${SPECKIT_CARRY_MAX_FINDINGS} open findings and a decreasing count.\n`
+    + "Resume: fix SPEC.md or leave an operator note, then ap run (one more spec revision runs and the hand-off rule is checked again)";
+}
+
+export function evaluateStandaloneSpecExhaustion({ state, key, findings, maxRevisions, revisionsUsed }) {
+  const normalized = normalizeFindings(findings);
+  if (canHandOffStandaloneSpec(state, key, normalized)) return { action: "handoff", findings: normalized };
+  return {
+    action: "escalate",
+    findings: normalized,
+    message: formatStandaloneSpecEscalationMessage({
+      openCount: normalized.length,
+      revisionsUsed,
+      maxRevisions,
+      counts: getSpeckitGateFindingCounts(state, key)
     })
   };
 }

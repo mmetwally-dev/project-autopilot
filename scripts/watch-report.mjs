@@ -1,6 +1,8 @@
-import { gateCommandLines, DOCS_ONLY_SKIP_NOTE } from "./gate-command-report.mjs";
-import { formatRelatedGateLabel, formatFullConfirmationLabel } from "./related-gate.mjs";
-import { formatRedGateReportLine } from "./red-gate-classifier.mjs";
+import { gateCommandLines, shortenGateCommand, DOCS_ONLY_SKIP_NOTE } from "./gate-command-report.mjs";
+import { gateLogCounts } from "./gate-log-cache.mjs";
+import { formatRelatedGateLabel, formatFullConfirmationLabel, formatFullGateReasonLabel, formatRelatedAnchorSuffix } from "./related-gate.mjs";
+import { formatPlannedFullScheduleLine } from "./fast-gate.mjs";
+import { formatRedGateReportLine, formatExoneratedGateHeader } from "./red-gate-classifier.mjs";
 import {
   parseGateLogProgress,
   parseVitestGateLog,
@@ -11,6 +13,7 @@ export {
   parseVitestGateLog,
   parseGateCountsFromLog,
 } from "./gate-log-parser.mjs";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -24,6 +27,7 @@ import { defaultIsPidAlive } from "./run-recovery.mjs";
 import { missionSeqOf } from "./mission-naming.mjs";
 import { isCurrentPhaseScope } from "./phase-budget-scope.mjs";
 import { formatFailureSummaryLines, formatAcceptedBaselineLines, COMPLETED_WITH_ACCEPTED_BASELINE } from "./baseline-check.mjs";
+import { canonicalModelId, formatWaitDuration } from "./role-fallback.mjs";
 
 export function sameMission(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
@@ -63,7 +67,7 @@ const IMPLEMENTATION_ROLES = new Set(["implementer"]);
 // report lines up, even when it has no row with the longest word.
 const REPORT_STATUS_WORDS = [
   "RUNNING", "CAPPED", "APPROVED", "DENIED", "COMPLETED", "INTERRUPTED",
-  "FAILED", "INCOMPLETE", "PASS", "FAIL",
+  "FAILED", "INCOMPLETE", "SKIPPED", "PASS", "FAIL",
 ];
 
 function roleOf(run) {
@@ -738,17 +742,163 @@ function attemptForGateStart(gate, attempts) {
   return chosen;
 }
 
+function hasRunningRow({ runs = [], gates = [], prechecks = [], quickRechecks = [] } = {}) {
+  return (Array.isArray(runs) && runs.some(isRunning))
+    || (Array.isArray(gates) && gates.some((g) => g?.status === "running"))
+    || (Array.isArray(prechecks) && prechecks.some((p) => p?.status === "running"))
+    || (Array.isArray(quickRechecks) && quickRechecks.some((q) => q?.status === "running"));
+}
+
+function hasLegacyBaselineExoneratedText(gate) {
+  if (!gate || typeof gate !== "object") return false;
+  const texts = [gate.redGate?.reason, gate.reason, gate.label, gate.note];
+  return texts.some((t) => typeof t === "string" && /baseline-exonerated:\s*pre-existing failures only/i.test(t));
+}
+
+function isGatePassing(gate) {
+  if (!gate || gate.status !== "completed") return false;
+  return gate.ok === true
+    || (gate.docsOnlySkip != null && gate.docsOnlySkip !== false)
+    || gate.baselineExonerated === true
+    || gate.redGate?.classification === "BASELINE_EXONERATED"
+    || hasLegacyBaselineExoneratedText(gate);
+}
+
+function eventTimeMs(ts) {
+  const t = Date.parse(ts);
+  return Number.isFinite(t) ? t : null;
+}
+
+function gateTimeMs(gate) {
+  return eventTimeMs(gate?.at ?? gate?.resultAt);
+}
+
+// Inspect verifier approvals against related-gate / full-confirmation gates.
+// A verifier PASS (or verifier_skipped) on a related gate is provisional until
+// a subsequent FULL CONFIRMATION gate passes (or phase completion is recorded).
+function approvalAndConfirmationState({
+  runs = [],
+  gates = [],
+  verifierSkipped = [],
+  phaseCompleted = false,
+  pendingConfirmation = false,
+} = {}) {
+  const reviews = (Array.isArray(runs) ? runs : [])
+    .map((r, i) => ({ r, i, t: Date.parse(r?.started_at ?? r?.startedAt) }))
+    .filter((x) => REVIEW_ROLES.has(roleOf(x.r)) && (isDecision(x.r, "FAIL") || isDecision(x.r, "PASS")))
+    .sort((a, b) => (((Number.isFinite(a.t) ? a.t : 0) - (Number.isFinite(b.t) ? b.t : 0)) || (a.i - b.i)));
+  const lastReview = reviews[reviews.length - 1] ?? null;
+  const verifiers = reviews.filter((x) => roleOf(x.r) === "verifier");
+  const lastVerifier = verifiers[verifiers.length - 1] ?? null;
+  const skippedList = Array.isArray(verifierSkipped) ? verifierSkipped : [];
+  const lastSkipped = skippedList.length ? skippedList[skippedList.length - 1] : null;
+  const lastSkippedTs = eventTimeMs(lastSkipped?.at);
+
+  if (lastReview && isDecision(lastReview.r, "FAIL")) {
+    const skippedAfterFail = Boolean(lastSkipped)
+      && lastSkippedTs != null
+      && Number.isFinite(lastReview.t)
+      && lastSkippedTs > lastReview.t;
+    if (!skippedAfterFail) {
+      return { hasVerifierApproval: false, provisional: false, confirmationFailed: false, confirmed: false };
+    }
+  }
+
+  const hasVerifierPass = Boolean(lastVerifier && isDecision(lastVerifier.r, "PASS"));
+  const hasSkippedApproval = Boolean(lastSkipped);
+  if (!hasVerifierPass && !hasSkippedApproval) {
+    return { hasVerifierApproval: false, provisional: false, confirmationFailed: false, confirmed: false };
+  }
+
+  const lastVerifierTs = hasVerifierPass
+    ? eventTimeMs(lastVerifier.r?.started_at ?? lastVerifier.r?.startedAt)
+    : null;
+  const useSkipped = hasSkippedApproval
+    && (!hasVerifierPass || lastSkippedTs == null || lastVerifierTs == null || lastSkippedTs >= lastVerifierTs);
+  const approvalTs = useSkipped ? lastSkippedTs : lastVerifierTs;
+
+  const gateList = Array.isArray(gates) ? gates : [];
+  const nonConfirmGates = gateList.filter((g) => g && g.fullConfirmation !== true);
+  const confirmGates = gateList.filter((g) => g && g.fullConfirmation === true);
+
+  let supportingGate = null;
+  if (nonConfirmGates.length > 0) {
+    if (approvalTs != null && nonConfirmGates.some((g) => gateTimeMs(g) != null)) {
+      for (const g of nonConfirmGates) {
+        const gt = gateTimeMs(g);
+        if (gt != null && gt <= approvalTs) supportingGate = g;
+      }
+    } else {
+      supportingGate = nonConfirmGates[nonConfirmGates.length - 1];
+    }
+  }
+
+  const isRelatedApproval = Boolean(supportingGate?.relatedGate) || useSkipped || pendingConfirmation;
+  let relevantConfirmGates;
+  if (approvalTs != null && confirmGates.some((g) => gateTimeMs(g) != null)) {
+    relevantConfirmGates = confirmGates.filter((g) => {
+      const gt = gateTimeMs(g);
+      return gt == null || gt >= approvalTs;
+    });
+  } else if (supportingGate?.startIndex != null) {
+    relevantConfirmGates = confirmGates.filter((g) => g.startIndex == null || g.startIndex > supportingGate.startIndex);
+  } else if (useSkipped && lastSkipped?.eventIndex != null) {
+    relevantConfirmGates = confirmGates.filter((g) => g.startIndex == null || g.startIndex > lastSkipped.eventIndex);
+  } else {
+    relevantConfirmGates = confirmGates;
+  }
+  const latestConfirm = relevantConfirmGates.length ? relevantConfirmGates[relevantConfirmGates.length - 1] : null;
+
+  if (!isRelatedApproval) {
+    if (latestConfirm) {
+      if (isGatePassing(latestConfirm)) {
+        return { hasVerifierApproval: true, provisional: false, confirmationFailed: false, confirmed: true };
+      }
+      if (latestConfirm.status === "completed") {
+        return { hasVerifierApproval: true, provisional: false, confirmationFailed: true, confirmed: false };
+      }
+      return { hasVerifierApproval: true, provisional: true, confirmationFailed: false, confirmed: false };
+    }
+    return { hasVerifierApproval: true, provisional: false, confirmationFailed: false, confirmed: true };
+  }
+
+  if (phaseCompleted) {
+    return { hasVerifierApproval: true, provisional: false, confirmationFailed: false, confirmed: true };
+  }
+  if (latestConfirm && isGatePassing(latestConfirm)) {
+    return { hasVerifierApproval: true, provisional: false, confirmationFailed: false, confirmed: true };
+  }
+  if (latestConfirm && latestConfirm.status === "completed") {
+    return { hasVerifierApproval: true, provisional: false, confirmationFailed: true, confirmed: false };
+  }
+  return { hasVerifierApproval: true, provisional: true, confirmationFailed: false, confirmed: false };
+}
+
 // The attempt's verdict is decided by the LAST review run in time order: a
 // PASS after an earlier FAIL is a PASS (a phase-2 attempt runs 49 APPROVED,
 // 50 DENIED, 51 APPROVED - the attempt follows the last word, not any FAIL).
-function attemptResult(runs) {
-  if (runs.some(isRunning)) return "IN_PROGRESS";
+// While any row (run/gate/precheck) is running or a related-gate approval is
+// still provisional, the attempt stays IN_PROGRESS and never reads PASS.
+function attemptResult(runs, { gates = [], prechecks = [], quickRechecks = [], verifierSkipped = [], phaseCompleted = false, pendingConfirmation = false } = {}) {
+  if (hasRunningRow({ runs, gates, prechecks, quickRechecks })) return "IN_PROGRESS";
   const reviews = runs
     .map((r, i) => ({ r, i, t: Date.parse(r?.started_at ?? r?.startedAt) }))
     .filter((x) => REVIEW_ROLES.has(roleOf(x.r)) && (isDecision(x.r, "FAIL") || isDecision(x.r, "PASS")))
     .sort((a, b) => (((Number.isFinite(a.t) ? a.t : 0) - (Number.isFinite(b.t) ? b.t : 0)) || (a.i - b.i)));
-  if (!reviews.length) return null;
-  return isDecision(reviews[reviews.length - 1].r, "FAIL") ? "DENIED" : "PASS";
+  const lastReview = reviews[reviews.length - 1] ?? null;
+  if (lastReview && isDecision(lastReview.r, "FAIL")) {
+    const skippedList = Array.isArray(verifierSkipped) ? verifierSkipped : [];
+    const lastSkipped = skippedList.length ? skippedList[skippedList.length - 1] : null;
+    const skipTs = eventTimeMs(lastSkipped?.at);
+    const skippedAfterFail = Boolean(lastSkipped) && skipTs != null && Number.isFinite(lastReview.t) && skipTs > lastReview.t;
+    if (!skippedAfterFail) return "DENIED";
+  }
+  const approval = approvalAndConfirmationState({ runs, gates, verifierSkipped, phaseCompleted, pendingConfirmation });
+  if (approval.hasVerifierApproval) {
+    return approval.confirmed ? "PASS" : "IN_PROGRESS";
+  }
+  if (phaseCompleted && lastReview && isDecision(lastReview.r, "PASS")) return "PASS";
+  return null;
 }
 
 // Build the attempt groups of one phase. The recorded `attempt` is bumped by
@@ -794,23 +944,19 @@ function phaseHasPassReview(runs) {
   return runs.some((r) => REVIEW_ROLES.has(roleOf(r)) && isDecision(r, "PASS"));
 }
 
-// A phase is PASSED once its verifier approved: the later phase-completion
-// checks in TASKS.md/state may not have run yet (backlog #35i).
-function phaseHasVerifyPass(runs) {
-  const verifiers = (runs || []).filter((r) => roleOf(r) === "verifier");
-  return verifiers.length > 0 && isDecision(verifiers[verifiers.length - 1], "PASS");
-}
-
-function phaseStatus(def, runs, { state, phaseIndex, status: missionStatus } = {}) {
+function phaseStatus(def, runs, { state, phaseIndex, status: missionStatus, gates = [], prechecks = [], quickRechecks = [], verifierSkipped = [], phaseCompleted = false, pendingConfirmation = false } = {}) {
   const terminal = terminalStageStatus(missionStatus);
-  if (runs.some(isRunning) && !terminal && missionStatus !== "COMPLETED") return "in_progress";
-  if (def.done) return "passed";
-  if (phaseHasVerifyPass(runs)) return "passed";
+  if (hasRunningRow({ runs, gates, prechecks, quickRechecks }) && !terminal && missionStatus !== "COMPLETED") return "in_progress";
+  if (def.done || phaseCompleted) return "passed";
+  const approval = approvalAndConfirmationState({ runs, gates, verifierSkipped, phaseCompleted: false, pendingConfirmation });
+  if (approval.hasVerifierApproval) {
+    return approval.confirmed ? "passed" : (terminal || "in_progress");
+  }
   // GSD phases carry no checklist in the descriptor: a completed phase review
-  // PASS is the completion signal there.
-  if (def.tasks.length === 0 && runs.length > 0 && phaseHasPassReview(runs)) return "passed";
+  // PASS is the completion signal there (only when no gate/precheck pipeline is present).
+  if (def.tasks.length === 0 && runs.length > 0 && phaseHasPassReview(runs) && gates.length === 0 && prechecks.length === 0 && quickRechecks.length === 0) return "passed";
   if (missionStatus === "COMPLETED") return "passed";
-  if (runs.length > 0) return terminal || "in_progress";
+  if (runs.length > 0 || gates.length > 0 || prechecks.length > 0 || quickRechecks.length > 0) return terminal || "in_progress";
   const position = def.position ?? def.number;
   if (phaseIndex != null && Number.isFinite(Number(phaseIndex)) && position === Number(phaseIndex) + 1
       && typeof state?.phase === "string" && /implement|verif|review/i.test(state.phase)) {
@@ -869,15 +1015,25 @@ function resolveRoundGate(runs, hasStandaloneSpec = false) {
   return null;
 }
 
-// Planning rounds: each planner run opens a new round; the plan_reviewer runs
-// that follow (until the next planner) belong to it. `revision` is the
-// planner's recorded planRevision (the generation being reviewed).
+// Planning rounds: continuation sessions of the same planner/reviewer round
+// stay grouped under one round; a planner run opens a new round only when the
+// previous round already had a plan_reviewer, switched gates, or advanced
+// planRevision.
 function buildPlanningRuns(runs, { status: missionStatus, phaseCount = 0, allRuns = [] } = {}) {
   const stageRuns = runs.filter((r) => !isPostImplementationInterruptedPlanningRun(r, phaseCount, allRuns));
+  const hasStandaloneSpec = stageRuns.some((r) => r.taskRef && r.taskRef.startsWith("standalone-spec-"));
   const rounds = [];
   let current = null;
   for (const run of stageRuns) {
-    if (current == null || roleOf(run) === "planner") {
+    const role = roleOf(run);
+    const hasReviewer = Boolean(current && current.runs.some((r) => roleOf(r) === "plan_reviewer"));
+    const runGate = resolveRoundGate([run], hasStandaloneSpec);
+    const currentGate = current ? resolveRoundGate(current.runs, hasStandaloneSpec) : null;
+    const gateChanged = Boolean(runGate && currentGate && runGate !== currentGate);
+    const revisionChanged = typeof run.planRevision === "number"
+      && typeof current?.revision === "number"
+      && run.planRevision !== current.revision;
+    if (current == null || (role === "planner" && (hasReviewer || gateChanged || revisionChanged))) {
       current = {
         number: rounds.length + 1,
         revision: run.planRevision ?? null,
@@ -885,11 +1041,12 @@ function buildPlanningRuns(runs, { status: missionStatus, phaseCount = 0, allRun
         findings: [],
       };
       rounds.push(current);
+    } else if (current.revision == null && typeof run.planRevision === "number") {
+      current.revision = run.planRevision;
     }
     current.runs.push(run);
     for (const f of run.findings || []) current.findings.push({ run: run.id ?? run.dirName ?? null, text: String(f) });
   }
-  const hasStandaloneSpec = stageRuns.some((r) => r.taskRef && r.taskRef.startsWith("standalone-spec-"));
   const gateRoundCounts = new Map();
   for (const round of rounds) {
     round.gate = resolveRoundGate(round.runs, hasStandaloneSpec);
@@ -912,21 +1069,33 @@ function buildPlanningRuns(runs, { status: missionStatus, phaseCount = 0, allRun
     else if (missionStatus === "COMPLETED") status = "passed";
     else status = "in_progress";
   }
+  const planRounds = rounds.filter((round) => !round.runs.every((r) => r?.taskRef?.startsWith("standalone-spec-")));
+  const specRounds = rounds.filter((round) => round.runs.every((r) => r?.taskRef?.startsWith("standalone-spec-")));
+  const planRevisionFromRuns = stageRuns.reduce((max, r) => {
+    if (typeof r.planRevision !== "number") return max;
+    if (r.taskRef && r.taskRef.startsWith("standalone-") && !r.taskRef.startsWith("standalone-planning-")) return max;
+    return max == null || r.planRevision > max ? r.planRevision : max;
+  }, null);
+  const planRevisionFromRounds = planRounds.reduce((max, round) => {
+    if (typeof round.revision !== "number") return max;
+    return max == null || round.revision > max ? round.revision : max;
+  }, null);
+  const specRevisionFromRuns = stageRuns.reduce((max, r) => {
+    if (typeof r.planRevision !== "number") return max;
+    if (!r.taskRef || !r.taskRef.startsWith("standalone-spec-")) return max;
+    return max == null || r.planRevision > max ? r.planRevision : max;
+  }, null);
+  const specRevisionFromRounds = specRounds.reduce((max, round) => {
+    if (typeof round.revision !== "number") return max;
+    return max == null || round.revision > max ? round.revision : max;
+  }, null);
   return {
     status,
     rounds,
     runs: stageRuns,
     findings: aggregateFindings(stageRuns),
-    revision: stageRuns.reduce((max, r) => {
-      if (typeof r.planRevision !== "number") return max;
-      if (r.taskRef && r.taskRef.startsWith("standalone-") && !r.taskRef.startsWith("standalone-planning-")) return max;
-      return max == null || r.planRevision > max ? r.planRevision : max;
-    }, null),
-    specRevision: stageRuns.reduce((max, r) => {
-      if (typeof r.planRevision !== "number") return max;
-      if (!r.taskRef || !r.taskRef.startsWith("standalone-spec-")) return max;
-      return max == null || r.planRevision > max ? r.planRevision : max;
-    }, null),
+    revision: planRevisionFromRuns ?? planRevisionFromRounds,
+    specRevision: specRevisionFromRuns ?? specRevisionFromRounds,
   };
 }
 
@@ -958,14 +1127,21 @@ function statePlanningRevision(state, framework) {
   return values.length ? Math.max(...values) : null;
 }
 
-// Final review rounds: each code_reviewer/verifier opens a round; fix-pass
-// implementer runs between reviews belong to the preceding round.
-function buildFinalReview(runs, { status: missionStatus, skipped } = {}) {
+function isFinalReviewFixRound(round) {
+  const runs = round?.runs || [];
+  return runs.some((x) => REVIEW_ROLES.has(roleOf(x))) && runs.some((x) => IMPLEMENTATION_ROLES.has(roleOf(x)));
+}
+
+// Final review rounds: continuation/retry reviewer sessions stay grouped
+// under the same round; a new round opens only after an intervening fix pass
+// (implementer run) has occurred.
+function buildFinalReview(runs, { status: missionStatus, skipped, resetByOperator = false } = {}) {
   const rounds = [];
   let current = null;
   for (const run of runs) {
     const reviewer = REVIEW_ROLES.has(roleOf(run));
-    if (current == null || reviewer) {
+    const currentHasImpl = Boolean(current && current.runs.some((x) => IMPLEMENTATION_ROLES.has(roleOf(x))));
+    if (current == null || (reviewer && currentHasImpl)) {
       current = { number: rounds.length + 1, runs: [], findings: [] };
       rounds.push(current);
     }
@@ -985,8 +1161,11 @@ function buildFinalReview(runs, { status: missionStatus, skipped } = {}) {
     else if (missionStatus === "COMPLETED") status = "passed";
     else status = "in_progress";
   }
-  const fixRoundsUsed = rounds.filter((r) => (r.runs || []).some((x) => IMPLEMENTATION_ROLES.has(roleOf(x)))).length;
-  return { status, rounds, runs, findings: aggregateFindings(runs), fixRoundsUsed };
+  // Only reviewer-backed fix rounds consume `final_review_fix_rounds` — a
+  // pre-review final-gate fix round (no reviewer in the round) uses its own
+  // gate-fix counter and must never inflate `final_review_fix_rounds`.
+  const fixRoundsUsed = rounds.filter(isFinalReviewFixRound).length;
+  return { status, rounds, runs, findings: aggregateFindings(runs), fixRoundsUsed, resetByOperator };
 }
 
 // A run is the FINAL REVIEW (never a phase review) when it is a pipeline role,
@@ -1037,7 +1216,12 @@ export function planningOnlyDone(state, runs = []) {
   });
 }
 
-export function classifyStage(state, planning, phases, finalReview, runs = [], baselineCheck = null) {
+// The orchestrator's final gate: a phase-less gate entry (backlog #9).
+export function finalGateOf(gates) {
+  return (Array.isArray(gates) ? gates : []).find((g) => g && g.phase == null && g.label === "final gate") || null;
+}
+
+export function classifyStage(state, planning, phases, finalReview, runs = [], baselineCheck = null, gates = []) {
   const statePhase = typeof state?.phase === "string" ? state.phase : "";
   const stateStep = typeof state?.step === "string" ? state.step : "";
   // Backlog #3 (2026-12-11) Part 1: baseline check stage precedes planning
@@ -1057,6 +1241,9 @@ export function classifyStage(state, planning, phases, finalReview, runs = [], b
     && finalReview.runs.length > 0
     && phases.every((p) => p.status === "passed");
   if (pastLastPhase) return "FINAL REVIEW";
+  // Backlog #9: the final gate (a phase-less gate) starts after the last phase
+  // passed and before any final-review run exists; that is FINAL REVIEW too.
+  if (phases.length > 0 && phases.every((p) => p.status === "passed") && finalGateOf(gates)) return "FINAL REVIEW";
   if (statePhase === "implementing" || statePhase === "verifying" || statePhase === "tasks_ready") return "IMPLEMENTATION";
   if (finalReview.status === "skipped") return "FINAL REVIEW";
   if (finalReview.runs.length > 0 && (finalReview.status === "in_progress" || finalReview.status === "passed")) return "FINAL REVIEW";
@@ -1159,7 +1346,54 @@ export function providerTroubleLabel(text) {
 // summary totals. For each `path | N ++--` line the bar's `+`/`-` glyphs are
 // counted; when git scaled the bar the split is proportionally redistributed
 // over N. A summary-only or empty stat yields no files.
+// Backlog #7: every render re-parsed every run's diff stat; the stat text of a
+// finished run never changes, so parse results are memoised per stat string.
+const DIFF_STAT_CACHE_MAX = 1000;
+const diffStatCache = new Map();
+function expandParsedDiffStat(p) {
+  const prefix = typeof p?.p === "string" ? p.p : "";
+  const files = [];
+  if (typeof p?.f === "string" && p.f) {
+    for (const line of p.f.split("\n")) {
+      const sep = line.lastIndexOf(":");
+      if (sep < 0) continue;
+      const filePath = prefix + line.slice(0, sep);
+      const counts = line.slice(sep + 1);
+      const comma = counts.indexOf(",");
+      if (comma < 0) {
+        const added = Number(counts);
+        files.push({ path: filePath, changes: added, added, removed: 0, isNew: true });
+      } else {
+        const added = Number(counts.slice(0, comma));
+        const removed = Number(counts.slice(comma + 1));
+        files.push({ path: filePath, changes: added + removed, added, removed, isNew: false });
+      }
+    }
+  }
+  const fileCount = p?.c || files.length;
+  const insertions = p?.i ?? 0;
+  const deletions = p?.d ?? 0;
+  let text = null;
+  if (files.length) {
+    const parts = files.map((f) => (f.isNew ? `${f.path} +${f.added} new` : `${f.path} +${f.added}/−${f.removed}`));
+    text = `changed files → ${parts.join(" · ")} (${fileCount} file${fileCount === 1 ? "" : "s"})`;
+  }
+  return { files, fileCount, insertions, deletions, text };
+}
+
 export function parseDiffStat(stat) {
+  if (typeof stat !== "string" || stat.length < 64) return parseDiffStatUncached(stat);
+  const hit = diffStatCache.get(stat);
+  if (hit) return cloneDiffStat(hit);
+  const parsed = parseDiffStatUncached(stat);
+  diffStatCache.set(stat, cloneDiffStat(parsed));
+  if (diffStatCache.size > DIFF_STAT_CACHE_MAX) diffStatCache.delete(diffStatCache.keys().next().value);
+  return parsed;
+}
+function cloneDiffStat(r) {
+  return { ...r, files: r.files.map((f) => ({ ...f })) };
+}
+function parseDiffStatUncached(stat) {
   const result = { files: [], fileCount: 0, insertions: 0, deletions: 0, text: null };
   if (typeof stat !== "string" || !stat.trim()) return result;
   for (const line of stat.split(/\r?\n/)) {
@@ -1245,7 +1479,7 @@ function escalatedButResumed(state, runs, ownerAlive, isAlive) {
   });
 }
 
-function collectActivePids({ runs = [], gates = [], prechecks = [], baselineCheck = null } = {}) {
+function collectActivePids({ runs = [], gates = [], prechecks = [], quickRechecks = [], baselineCheck = null } = {}) {
   const activePids = [];
   if (baselineCheck?.status === "running" && baselineCheck.pid != null) activePids.push(baselineCheck.pid);
   for (const g of Array.isArray(gates) ? gates : []) {
@@ -1254,30 +1488,33 @@ function collectActivePids({ runs = [], gates = [], prechecks = [], baselineChec
   for (const p of Array.isArray(prechecks) ? prechecks : []) {
     if (p?.status === "running" && p.pid != null) activePids.push(p.pid);
   }
+  for (const q of Array.isArray(quickRechecks) ? quickRechecks : []) {
+    if (q?.status === "running" && q.pid != null) activePids.push(q.pid);
+  }
   for (const r of Array.isArray(runs) ? runs : []) {
     if (String(r?.status || "").toLowerCase() === "running" && r?.pid != null) activePids.push(r.pid);
   }
   return activePids;
 }
 
-function hasLiveRecordedPid({ runs = [], gates = [], prechecks = [], baselineCheck = null, isAlive } = {}) {
+function hasLiveRecordedPid({ runs = [], gates = [], prechecks = [], quickRechecks = [], baselineCheck = null, isAlive } = {}) {
   if (typeof isAlive !== "function") return false;
-  const activePids = collectActivePids({ runs, gates, prechecks, baselineCheck });
+  const activePids = collectActivePids({ runs, gates, prechecks, quickRechecks, baselineCheck });
   return activePids.some((pid) => isAlive(pid) === true);
 }
 
-function hasDeadRecordedPid({ runs = [], gates = [], prechecks = [], baselineCheck = null, isAlive } = {}) {
+function hasDeadRecordedPid({ runs = [], gates = [], prechecks = [], quickRechecks = [], baselineCheck = null, isAlive } = {}) {
   if (typeof isAlive !== "function") return false;
-  const activePids = collectActivePids({ runs, gates, prechecks, baselineCheck });
+  const activePids = collectActivePids({ runs, gates, prechecks, quickRechecks, baselineCheck });
   if (!activePids.length) return false;
   if (activePids.some((pid) => isAlive(pid) === true)) return false;
   return activePids.some((pid) => isAlive(pid) === false);
 }
 
-export function classifyStatus(state, { operatorEvents = [], runs = [], ownerAlive, isAlive, gates = [], prechecks = [], baselineCheck = null, interruptedReason = null } = {}) {
+export function classifyStatus(state, { operatorEvents = [], runs = [], ownerAlive, isAlive, gates = [], prechecks = [], quickRechecks = [], baselineCheck = null, interruptedReason = null } = {}) {
   const phase = String(state?.phase || "");
   const mission = state?.mission ?? null;
-  const info = { status: "RUNNING", at: null, reason: null, failureClass: null, cause: null, humanRequired: false, stopLine: null, orchestratorNotRunning: false, planningOnlyDone: false, rateLimitWait: state?.rateLimitWait ?? null, networkWait: state?.networkWait ?? null };
+  const info = { status: "RUNNING", at: null, reason: null, failureClass: null, cause: null, humanRequired: false, stopLine: null, orchestratorNotRunning: false, planningOnlyDone: false, rateLimitWait: state?.rateLimitWait ?? null, quotaWait: state?.quotaWait ?? null, networkWait: state?.networkWait ?? null };
   if (phase === "complete" || phase === "completed") {
     info.status = state?.baselineCheck?.status === "accepted"
       ? COMPLETED_WITH_ACCEPTED_BASELINE
@@ -1342,7 +1579,7 @@ export function classifyStatus(state, { operatorEvents = [], runs = [], ownerAli
     if (oa === true) {
       info.status = "RUNNING";
     } else if (oa === false) {
-      if (interruptedReason || hasDeadRecordedPid({ runs, gates, prechecks, baselineCheck, isAlive })) {
+      if (interruptedReason || hasDeadRecordedPid({ runs, gates, prechecks, quickRechecks, baselineCheck, isAlive })) {
         info.status = "INTERRUPTED";
         info.reason = interruptedReason || null;
       } else {
@@ -1383,8 +1620,8 @@ export function classifyStatus(state, { operatorEvents = [], runs = [], ownerAli
           info.at = latestStop.at ?? null;
         }
       }
-      const hasLivePid = hasLiveRecordedPid({ runs, gates, prechecks, baselineCheck, isAlive });
-      if (info.status === "RUNNING" && !hasLivePid && (interruptedReason || hasDeadRecordedPid({ runs, gates, prechecks, baselineCheck, isAlive }))) {
+      const hasLivePid = hasLiveRecordedPid({ runs, gates, prechecks, quickRechecks, baselineCheck, isAlive });
+      if (info.status === "RUNNING" && !hasLivePid && (interruptedReason || hasDeadRecordedPid({ runs, gates, prechecks, quickRechecks, baselineCheck, isAlive }))) {
         info.status = "INTERRUPTED";
         info.reason = interruptedReason || null;
         info.orchestratorNotRunning = true;
@@ -1408,6 +1645,7 @@ const OPERATOR_RESET_LABELS = {
 
 export function buildOperatorEvents(events) {
   const list = [];
+  const seen = new Set();
   for (const e of Array.isArray(events) ? events : []) {
     if (!e || e.type !== "operator") continue;
     const at = e.at ?? null;
@@ -1422,15 +1660,86 @@ export function buildOperatorEvents(events) {
       text = label;
     } else if (reason === "rebase") text = `operator rebase phase checkpoint${e.note ? ` — ${e.note}` : ""}`;
     else if (reason === "note") text = `operator decision${e.note ? ` — ${e.note}` : ""}`;
-    else if (reason === "escalation") text = `ESCALATED${at ? ` ${formatStamp(at)}` : ""} — operator escalation`;
+    else if (reason === "escalation") text = `ESCALATED${at ? ` ${formatStamp(at)}` : ""} — ${e.cause ? String(e.cause) : "operator escalation"}`;
+    else if (reason === "config_reload") {
+      const changes = (Array.isArray(e.changes) ? e.changes : []).map((c) => String(c).replace(/^roles\./, ""));
+      const shown = changes.slice(0, 3).join("; ");
+      const more = changes.length > 3 ? `; +${changes.length - 3} more` : "";
+      text = `config reloaded${at ? ` ${formatStamp(at).slice(11, 16)}` : ""}: ${shown}${more}`;
+    }
+    else if (reason === "network_down") {
+      const mins = Math.round(Number(e.durationMs || 0) / 60_000);
+      text = `NETWORK DOWN ${formatStamp(e.from).slice(11, 16)}–${formatStamp(e.to).slice(11, 16)} (${Math.floor(mins / 60)}h ${mins % 60}m)${e.role ? ` · ${e.role}` : ""}`;
+    }
     else if (reason === "network_wait") {
       const where = e.role ? ` (${e.role}${e.waitSec ? `, ${e.waitSec}s` : ""})` : "";
       text = `NETWORK WAIT${at ? ` ${formatStamp(at)}` : ""}${where}${e.evidence ? ` — ${e.evidence}` : ""}`;
     }
     else text = `operator ${reason || "event"}${e.scope ? ` ${e.scope}` : ""}`;
-    list.push({ at, reason, scope: e.scope ?? null, key: e.key ?? null, live: e.live === true, note: e.note ?? null, text });
+    // The same operator event (identical record) is shown once.
+    const id = JSON.stringify([reason, e.scope ?? null, e.key ?? null, e.contScope ?? null, at, e.role ?? null, e.from ?? null]);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const entry = { at, reason, scope: e.scope ?? null, key: e.key ?? null, live: e.live === true, note: e.note ?? null, text };
+    // Backlog #20: consecutive network waits of one role collapse into one entry.
+    const prev = list[list.length - 1];
+    if (reason === "network_wait" && prev?.reason === "network_wait" && prev.role === (e.role ?? null)) {
+      prev.tries += 1;
+      prev.endAt = networkWaitEnd(at, e.waitSec);
+      prev.text = networkWaitText(prev);
+      continue;
+    }
+    if (reason === "network_wait") {
+      Object.assign(entry, { role: e.role ?? null, tries: 1, startAt: at, endAt: networkWaitEnd(at, e.waitSec), message: networkWaitMessage(e.evidence) });
+      entry.text = networkWaitText(entry);
+    }
+    list.push(entry);
   }
   return list;
+}
+
+// Item #7: compact the rendered Events: header line when more than maxVisible
+// operator events exist. Full history remains in watch-events.jsonl.
+export function formatEventsLine(operatorEvents, { maxVisible = 8 } = {}) {
+  const list = Array.isArray(operatorEvents) ? operatorEvents : [];
+  if (!list.length) return null;
+  const keep = Math.max(0, Math.floor(Number(maxVisible) || 0));
+  if (keep === 0) return `(+${list.length} earlier)`;
+  if (list.length <= keep) return list.map((e) => e.text).join(" → ");
+  const hidden = list.length - keep;
+  const ordered = list
+    .map((e, idx) => {
+      const ts = Date.parse(e?.at ?? "");
+      return { e, idx, ts, hasTs: Number.isFinite(ts) };
+    })
+    .sort((a, b) => {
+      if (a.hasTs && b.hasTs) {
+        if (a.ts !== b.ts) return a.ts - b.ts;
+        return a.idx - b.idx;
+      }
+      if (a.hasTs !== b.hasTs) return a.hasTs ? 1 : -1;
+      return a.idx - b.idx;
+    });
+  const recent = ordered.slice(-keep).map((x) => x.e.text).join(" → ");
+  return `${recent} (+${hidden} earlier)`;
+}
+
+// Backlog #20 helpers: a wait entry shows the plain message text (never the raw
+// JSON event), `HH:MM–HH:MM · role · N tries · message`.
+function networkWaitEnd(at, waitSec) {
+  const t = Date.parse(at || "");
+  return Number.isFinite(t) ? new Date(t + (Number(waitSec) || 0) * 1000).toISOString() : at;
+}
+function networkWaitMessage(evidence) {
+  let msg = String(evidence ?? "");
+  try { const j = JSON.parse(msg); if (j && typeof j.message === "string") msg = j.message; } catch { /* plain text */ }
+  const m = msg.match(/^Reconnecting\.\.\.\s*\d+\/\d+\s*\((.*)\)\s*$/);
+  return (m ? m[1] : msg).trim();
+}
+function networkWaitText(w) {
+  const hm = (v) => (v ? formatStamp(v).slice(11, 16) : "");
+  const range = w.startAt ? `${hm(w.startAt)}–${hm(w.endAt)}` : "";
+  return ["NETWORK WAIT", range, w.role, `${w.tries} ${w.tries === 1 ? "try" : "tries"}`, w.message].filter(Boolean).join(" · ").replace("NETWORK WAIT · ", "NETWORK WAIT ");
 }
 
 // Failure budgets the operator reset for the current phase: a targeted
@@ -1460,7 +1769,7 @@ function operatorResetDomains(events, { phaseIndex = null, phaseName = null, pha
       }
       if (!key.startsWith(`${name}:`)) continue;
       const scope = key.slice(name.length + 1);
-      if (domain === "implementation" || domain === "verification") {
+      if (domain === "implementation" || domain === "precheck" || domain === "verification") {
         if (isCurrentPhaseScope(scope, { phaseIndex, phaseName })) {
           domains.add(domain);
         }
@@ -1476,7 +1785,247 @@ function operatorResetDomains(events, { phaseIndex = null, phaseName = null, pha
 // Each gate_start opens an entry; the following gate_progress/result events
 // fill it in. `startIndex`/`resultIndex` retain event order for callers that
 // need it; attempt placement uses the gate's START time.
-export function buildGateEntries(events) {
+const RENDER_INDEXES = Symbol("watchReportRenderIndexes");
+
+function buildEventsByType(events) {
+  if (!Array.isArray(events)) return null;
+  const byType = new Map();
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i];
+    if (!e || typeof e !== "object" || !e.type) continue;
+    let bucket = byType.get(e.type);
+    if (!bucket) { bucket = []; byType.set(e.type, bucket); }
+    bucket.push(e);
+  }
+  return byType;
+}
+
+function buildRunsByScope(runs) {
+  if (!Array.isArray(runs)) return null;
+  const map = new Map();
+  for (const r of runs) {
+    if (!r) continue;
+    const at = Date.parse(r.started_at ?? r.startedAt);
+    if (!Number.isFinite(at)) continue;
+    const key = `${roleOf(r)}|${runRef(r)}|${phaseNumberOf(r) ?? ""}|${String(r?.sessionNumber ?? "")}`;
+    let bucket = map.get(key);
+    if (!bucket) { bucket = []; map.set(key, bucket); }
+    bucket.push({ r, at });
+  }
+  for (const bucket of map.values()) bucket.sort((a, b) => b.at - a.at);
+  return map;
+}
+
+function buildRunsByRoleTask(runs) {
+  if (!Array.isArray(runs)) return null;
+  const map = new Map();
+  for (const r of runs) {
+    if (!r) continue;
+    const ref = runRef(r);
+    if (ref == null) continue;
+    const at = Date.parse(r.started_at ?? r.startedAt);
+    if (!Number.isFinite(at)) continue;
+    const key = `${roleOf(r)}|${ref}`;
+    let bucket = map.get(key);
+    if (!bucket) { bucket = []; map.set(key, bucket); }
+    bucket.push({ r, at, phase: phaseNumberOf(r) });
+  }
+  for (const bucket of map.values()) bucket.sort((a, b) => a.at - b.at);
+  return map;
+}
+
+const RAW_EVENTS_FILE = Symbol.for("watchSummaryRawEventsFile");
+
+function isCompactDiffStatEvent(e) {
+  return Boolean(
+    e
+    && e._parsedDiffStat
+    && typeof e._parsedDiffStat === "object"
+    && !Object.hasOwn(e._parsedDiffStat, "f"),
+  );
+}
+
+function loadRawDiffStatsByIndex(eventsFile, neededIndices) {
+  const result = new Map();
+  if (!eventsFile || !neededIndices || !neededIndices.size) return result;
+  let buf;
+  try {
+    buf = fs.readFileSync(eventsFile);
+  } catch {
+    return result;
+  }
+  const lastNewline = buf.lastIndexOf(0x0a);
+  if (lastNewline < 0) return result;
+  const text = buf.subarray(0, lastNewline + 1).toString("utf8");
+  let rawIndex = 0;
+  let remaining = neededIndices.size;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let parsed;
+    try { parsed = JSON.parse(line); } catch { continue; }
+    if (neededIndices.has(rawIndex)) {
+      result.set(rawIndex, parsed);
+      remaining--;
+      if (remaining <= 0) break;
+    }
+    rawIndex++;
+  }
+  return result;
+}
+
+function diffStatFingerprint(stat) {
+  return crypto.createHash("sha256").update(stat).digest("hex").slice(0, 16);
+}
+
+function matchesRawDiffStatIdentity(compactEv, rawEv) {
+  if (!rawEv || typeof rawEv !== "object" || rawEv.type !== "diff_stat") return false;
+  if (compactEv.at != null && rawEv.at !== compactEv.at) return false;
+  if (compactEv.phase != null && rawEv.phase !== compactEv.phase) return false;
+  if (compactEv.attempt != null && rawEv.attempt !== compactEv.attempt) return false;
+  if (compactEv.taskRef !== undefined && rawEv.taskRef !== compactEv.taskRef) return false;
+  const expectedHash = compactEv._parsedDiffStat?.h;
+  if (typeof expectedHash !== "string" || !expectedHash) return false;
+  if (typeof rawEv.stat !== "string") return false;
+  return diffStatFingerprint(rawEv.stat) === expectedHash;
+}
+
+function buildChangedFilesLoader(diffStatEntries, rawEventsFile) {
+  let cached = null;
+  let cachedByPhase = null;
+  const load = () => {
+    if (cached !== null) return cached;
+    const needed = new Set();
+    if (rawEventsFile) {
+      for (const { e, index } of diffStatEntries) {
+        if (isCompactDiffStatEvent(e) && Number.isInteger(index) && index >= 0) {
+          needed.add(index);
+        }
+      }
+    }
+    const rawByIndex = needed.size ? loadRawDiffStatsByIndex(rawEventsFile, needed) : new Map();
+    cached = diffStatEntries.map(({ e, index }) => {
+      let parsed;
+      if (e._parsedDiffStat && typeof e._parsedDiffStat === "object") {
+        if (Object.hasOwn(e._parsedDiffStat, "f")) {
+          parsed = expandParsedDiffStat(e._parsedDiffStat);
+        } else {
+          const rawEv = rawByIndex.get(index);
+          if (rawEv && matchesRawDiffStatIdentity(e, rawEv) && typeof rawEv.stat === "string") {
+            parsed = parseDiffStat(rawEv.stat);
+          } else {
+            parsed = {
+              files: [],
+              fileCount: Number(e._parsedDiffStat.c ?? 0),
+              insertions: Number(e._parsedDiffStat.i ?? 0),
+              deletions: Number(e._parsedDiffStat.d ?? 0),
+              text: null,
+            };
+          }
+        }
+      } else {
+        parsed = parseDiffStat(e.stat);
+      }
+      return {
+        ...parsed,
+        index,
+        phase: e.phase ?? null,
+        attempt: Number.isFinite(Number(e.attempt)) ? Number(e.attempt) : null,
+        taskRef: e.taskRef ?? null,
+        at: e.at ?? null,
+      };
+    });
+    cachedByPhase = groupByKey(cached, (d) => d.phase);
+    return cached;
+  };
+  return {
+    getAll: load,
+    getForPhase(phaseNumber) {
+      if (cachedByPhase === null) load();
+      return cachedByPhase.get(phaseNumber) || [];
+    },
+  };
+}
+
+function buildIdleTimeIndex(events) {
+  const list = Array.isArray(events) ? events : [];
+  const stops = [];
+  const waits = [];
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (!e) continue;
+    if (e.type === "orchestrator_exit") {
+      const at = Date.parse(e.at);
+      if (Number.isFinite(at)) stops.push(at);
+    } else if (e.type === "operator") {
+      const r = e.reason;
+      if (r === "stop" || r === "escalation") {
+        const at = Date.parse(e.at);
+        if (Number.isFinite(at)) stops.push(at);
+      } else if (r === "network_wait") {
+        const at = Date.parse(e.at);
+        const sec = Number(e.waitSec);
+        if (Number.isFinite(at) && Number.isFinite(sec) && sec > 0) {
+          waits.push([at, at + sec * 1000]);
+        }
+      } else if (r === "network_down") {
+        const at = Date.parse(e.at);
+        const from = Date.parse(e.from);
+        if (Number.isFinite(at) && Number.isFinite(from) && from < at) {
+          waits.push([from, at]);
+        }
+      }
+    }
+  }
+  stops.sort((a, b) => a - b);
+  return { stops, waits };
+}
+
+function withRenderIndexes(model) {
+  if (!model || typeof model !== "object") return model;
+  const scoped = Object.create(model);
+  Object.defineProperty(scoped, RENDER_INDEXES, {
+    value: {
+      eventsByType: buildEventsByType(model.events),
+      runsByScope: buildRunsByScope(model.runs),
+      runsByRoleTask: buildRunsByRoleTask(model.runs),
+      idleTimeIndex: buildIdleTimeIndex(model.events),
+    },
+    enumerable: false,
+  });
+  return scoped;
+}
+
+function getEventsByType(events, model = null) {
+  const cached = model?.[RENDER_INDEXES]?.eventsByType;
+  if (cached && events === model.events) return cached;
+  return buildEventsByType(events);
+}
+
+function getRunsByScope(runs, model = null) {
+  const cached = model?.[RENDER_INDEXES]?.runsByScope;
+  if (cached && runs === model.runs) return cached;
+  return buildRunsByScope(runs);
+}
+
+function getRunsByRoleTask(runs, model = null) {
+  const cached = model?.[RENDER_INDEXES]?.runsByRoleTask;
+  if (cached && runs === model.runs) return cached;
+  return buildRunsByRoleTask(runs);
+}
+
+function groupByKey(items, keyFn) {
+  const map = new Map();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const key = keyFn(item);
+    let bucket = map.get(key);
+    if (!bucket) { bucket = []; map.set(key, bucket); }
+    bucket.push(item);
+  }
+  return map;
+}
+
+export function buildGateEntries(events, { indices = null } = {}) {
   const list = [];
   let open = null;
   const list0 = Array.isArray(events) ? events : [];
@@ -1524,18 +2073,28 @@ export function buildGateEntries(events) {
   for (let i = 0; i < list0.length; i++) {
     const e = list0[i];
     if (!e) continue;
+    const srcIdx = indices ? indices[i] : (Number.isInteger(e._sourceIndex) ? e._sourceIndex : i);
     if (e.type === "gate_start") {
       open = {
         kind: "gate", phase: e.phase ?? null, label: e.label ?? null, status: "running", ok: null, command: e.command ?? null,
         durationMs: null, reused: e.reused === true, at: e.at ?? null, resultAt: null, pid: e.pid ?? null,
-        progress: { total: null, passed: null, failed: null }, startIndex: i, resultIndex: null, attempt: null,
+        progress: { total: null, passed: null, failed: null }, startIndex: srcIdx, resultIndex: null, attempt: null,
         counts: null, logFile: extractLogFile(e), commands: e.commands ?? [], results: [], redGate: null,
         relatedGate: e.relatedGate && typeof e.relatedGate === "object" ? e.relatedGate : null,
         fullConfirmation: e.fullConfirmation === true,
+        fullReason: e.fullReason && typeof e.fullReason === "object" ? e.fullReason : null,
+        docsOnlySkip: e.docsOnlySkip === true ? (e.greenRef ?? true) : null,
       };
       list.push(open);
     } else if (e.type === "gate_progress" && open) {
-      if (e.command != null && e.ok != null) open.results.push({command:e.command, ok:e.ok, exitCode:e.exitCode, logFile:e.logFile, tail:e.tail});
+      if (e.command != null && e.ok != null) {
+        const row = { command: e.command, ok: e.ok, exitCode: e.exitCode, logFile: e.logFile, tail: e.tail };
+        if (e._hadTail) row._hadTail = true;
+        if (e._summaryCounts !== undefined) row._summaryCounts = e._summaryCounts;
+        if (e._summaryFailureLines !== undefined) row._summaryFailureLines = e._summaryFailureLines;
+        if (e._summaryAppServerFailureLines !== undefined) row._summaryAppServerFailureLines = e._summaryAppServerFailureLines;
+        open.results.push(row);
+      }
       if (e.command != null) open.command = e.command;
       if (e.durationMs != null) open.durationMs = e.durationMs;
       if (e.ok != null) open.ok = e.ok;
@@ -1555,7 +2114,7 @@ export function buildGateEntries(events) {
       if (e.label) open.label = e.label;
       if (e.durationMs != null) open.durationMs = e.durationMs;
       open.resultAt = e.at ?? null;
-      open.resultIndex = i;
+      open.resultIndex = srcIdx;
       const p = e.progress && typeof e.progress === "object" ? e.progress : {};
       open.progress = {
         total: e.total ?? p.total ?? open.progress.total,
@@ -1574,19 +2133,38 @@ export function buildGateEntries(events) {
         open.progress.failed = open.counts.files.failed;
       }
       if (e.redGate && typeof e.redGate === "object") open.redGate = e.redGate;
+      if (e.baselineExonerated === true) open.baselineExonerated = true;
+      if (typeof e.reason === "string" && e.reason) open.reason = e.reason;
       if (e.relatedGate && typeof e.relatedGate === "object") open.relatedGate = e.relatedGate;
       if (e.fullConfirmation === true) open.fullConfirmation = true;
+      if (e.fullReason && typeof e.fullReason === "object") open.fullReason = e.fullReason;
+      if (Array.isArray(e.results) && e.results.length) open.results = e.results;
       if (e.docsOnlySkip === true) open.docsOnlySkip = e.greenRef ?? true;
       open = null;
     } else if (e.type === "gate_classification") {
       const target = [...list].reverse().find((g) => g.status === "completed" && g.ok === false && (e.phase == null || g.phase === e.phase))
         || [...list].reverse().find((g) => g.status === "completed" && g.ok === false);
       if (target) {
-        target.redGate = { classification: e.classification ?? "BLOCKING", reason: e.reason ?? null };
+        const legacyExonerated = !e.classification && hasLegacyBaselineExoneratedText({ reason: e.reason });
+        target.redGate = {
+          classification: e.classification ?? (legacyExonerated ? "BASELINE_EXONERATED" : "BLOCKING"),
+          reason: e.reason ?? null,
+          ...(Array.isArray(e.flakyFiles) ? { flakyFiles: e.flakyFiles } : {}),
+          ...(e.preExistingCount != null && Number.isFinite(Number(e.preExistingCount))
+            ? { preExistingCount: Number(e.preExistingCount) }
+            : {}),
+        };
         if (!target.commands?.length && Array.isArray(e.commands)) target.commands = e.commands;
         if (!target.results?.length && Array.isArray(e.results)) target.results = e.results;
       }
     }
+  }
+  // Backlog #21: a gate reused on resume keeps the earlier real run's time/duration.
+  for (let i = 0; i < list.length; i++) {
+    const g = list[i];
+    if (g.reused !== true) continue;
+    const orig = [...list.slice(0, i)].reverse().find((o) => o.reused !== true && o.phase === g.phase && o.status === "completed");
+    if (orig) g.reusedFrom = { at: orig.at ?? null, durationMs: orig.durationMs ?? null };
   }
   for (let i = 0; i < list.length; i++) {
     const g = list[i];
@@ -1838,13 +2416,14 @@ export function buildBaselineCheckModel(events, state = null) {
   };
 }
 
-export function buildPrecheckEntries(events) {
+export function buildPrecheckEntries(events, { indices = null } = {}) {
   const list = [];
   let open = null;
   const list0 = Array.isArray(events) ? events : [];
   for (let i = 0; i < list0.length; i++) {
     const e = list0[i];
     if (!e) continue;
+    const srcIdx = indices ? indices[i] : (Number.isInteger(e._sourceIndex) ? e._sourceIndex : i);
     if (e.type === "precheck_start") {
       const commands = Array.isArray(e.commands)
         ? e.commands.filter((c) => typeof c === "string" && c.trim())
@@ -1862,7 +2441,7 @@ export function buildPrecheckEntries(events) {
         at: e.at ?? null,
         resultAt: null,
         pid: e.pid ?? null,
-        startIndex: i,
+        startIndex: srcIdx,
         resultIndex: null,
       };
       list.push(open);
@@ -1874,7 +2453,7 @@ export function buildPrecheckEntries(events) {
         if (e.durationMs != null) open.durationMs = e.durationMs;
         if (Array.isArray(e.files)) open.files = e.files;
         open.resultAt = e.at ?? null;
-        open.resultIndex = i;
+        open.resultIndex = srcIdx;
         open = null;
       } else {
         list.push({
@@ -1890,8 +2469,8 @@ export function buildPrecheckEntries(events) {
           at: e.at ?? null,
           resultAt: e.at ?? null,
           pid: null,
-          startIndex: i,
-          resultIndex: i,
+          startIndex: srcIdx,
+          resultIndex: srcIdx,
         });
       }
     } else if (e.type === "precheck_dispatch") {
@@ -1922,11 +2501,193 @@ export function buildPrecheckEntries(events) {
   return list;
 }
 
+function extractRecheckCount(e, keys) {
+  if (!e || typeof e !== "object") return null;
+  for (const key of keys) {
+    const val = e[key];
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) return Math.floor(val);
+    if (Array.isArray(val)) return val.length;
+  }
+  return null;
+}
+
+function formatQuickRecheckLogPath(logFile) {
+  if (typeof logFile !== "string") return null;
+  const trimmed = logFile.trim();
+  if (!trimmed) return null;
+  const norm = trimmed.replace(/\\/g, "/");
+  const idx = norm.indexOf("/.autopilot/");
+  if (idx >= 0) return norm.slice(idx + 1);
+  return norm;
+}
+
+export function buildQuickRecheckEntries(events, { indices = null } = {}) {
+  const list = [];
+  let open = null;
+  const list0 = Array.isArray(events) ? events : [];
+  for (let i = 0; i < list0.length; i++) {
+    const e = list0[i];
+    if (!e) continue;
+    const srcIdx = indices ? indices[i] : (Number.isInteger(e._sourceIndex) ? e._sourceIndex : i);
+    if (e.type === "gate_quick_recheck_start") {
+      const commands = Array.isArray(e.commands)
+        ? e.commands.filter((c) => typeof c === "string" && c.trim())
+        : (typeof e.command === "string" && e.command.trim() ? [e.command.trim()] : []);
+      open = {
+        kind: "quick_recheck",
+        phase: e.phase ?? null,
+        status: "running",
+        ok: null,
+        skipped: false,
+        reason: null,
+        commands,
+        command: e.command ?? commands[0] ?? null,
+        failedCommands: [],
+        selectedFileCount: extractRecheckCount(e, ["selectedFileCount", "selectedFiles", "fileCount", "files"]),
+        failedFileCount: null,
+        passedFileCount: null,
+        logFile: formatQuickRecheckLogPath(e.logFile ?? e.log ?? e.logPath ?? null),
+        durationMs: null,
+        at: e.at ?? null,
+        resultAt: null,
+        pid: e.pid ?? null,
+        startIndex: srcIdx,
+        resultIndex: null,
+        attempt: null,
+      };
+      list.push(open);
+    } else if (e.type === "gate_quick_recheck") {
+      const commands = Array.isArray(e.commands)
+        ? e.commands.filter((c) => typeof c === "string" && c.trim())
+        : (typeof e.command === "string" && e.command.trim() ? [e.command.trim()] : []);
+      const failedCommands = Array.isArray(e.failedCommands)
+        ? e.failedCommands.filter((c) => typeof c === "string" && c.trim())
+        : [];
+      const selectedFileCount = extractRecheckCount(e, ["selectedFileCount", "selectedFiles", "fileCount", "files"]);
+      const failedFileCount = extractRecheckCount(e, ["failedFileCount", "failedFiles"]);
+      const passedFileCount = extractRecheckCount(e, ["passedFileCount", "passedFiles"]);
+      const logFile = formatQuickRecheckLogPath(e.logFile ?? e.log ?? e.logPath ?? null);
+      const durationMs = (e.durationMs != null && Number.isFinite(Number(e.durationMs))) ? Number(e.durationMs) : null;
+      const skipped = e.skipped === true;
+      const reason = typeof e.reason === "string" && e.reason.trim() ? e.reason.trim() : null;
+      if (open && (e.phase == null || open.phase == null || e.phase === open.phase)) {
+        open.status = "completed";
+        open.skipped = skipped;
+        open.ok = skipped ? null : (e.ok === true);
+        if (reason) open.reason = reason;
+        if (commands.length) {
+          open.commands = commands;
+          if (!open.command) open.command = commands[0];
+        }
+        if (failedCommands.length) open.failedCommands = failedCommands;
+        if (selectedFileCount != null) open.selectedFileCount = selectedFileCount;
+        if (failedFileCount != null) open.failedFileCount = failedFileCount;
+        if (passedFileCount != null) open.passedFileCount = passedFileCount;
+        if (logFile) open.logFile = logFile;
+        if (durationMs != null) open.durationMs = durationMs;
+        open.resultAt = e.at ?? null;
+        open.resultIndex = srcIdx;
+        open = null;
+      } else {
+        open = null;
+        list.push({
+          kind: "quick_recheck",
+          phase: e.phase ?? null,
+          status: "completed",
+          ok: skipped ? null : (e.ok === true),
+          skipped,
+          reason,
+          commands,
+          command: e.command ?? commands[0] ?? null,
+          failedCommands,
+          selectedFileCount,
+          failedFileCount,
+          passedFileCount,
+          logFile,
+          durationMs,
+          at: e.at ?? null,
+          resultAt: e.at ?? null,
+          pid: null,
+          startIndex: srcIdx,
+          resultIndex: srcIdx,
+          attempt: null,
+        });
+      }
+    }
+  }
+  for (let i = 0; i < list.length; i++) {
+    const q = list[i];
+    if (q.status !== "running") continue;
+    const hasLaterSamePhase = list.some((other, j) => j > i && other.phase === q.phase);
+    if (hasLaterSamePhase) q.status = "interrupted";
+  }
+  return list;
+}
+
+export function quickRecheckStatusText(recheck) {
+  if (!recheck) return "-";
+  if (recheck.status === "running") return "RUNNING";
+  if (recheck.status === "interrupted") return "INTERRUPTED";
+  if (recheck.status === "completed") {
+    if (recheck.skipped === true) return "SKIPPED";
+    return recheck.ok === true ? "PASS" : "FAIL";
+  }
+  return "-";
+}
+
+// Backlog #5: `browser_status` events carry the verifier-browser readiness text
+// (already formatted by browser-status.mjs). Newest last; pure.
+export function buildBrowserStatusEntries(events) {
+  const out = [];
+  for (const e of Array.isArray(events) ? events : []) {
+    if (!e || e.type !== "browser_status" || typeof e.line !== "string" || !e.line) continue;
+    out.push({ at: e.at ?? null, state: e.state ?? null, line: e.line, fix: typeof e.fix === "string" && e.fix ? e.fix : null, reason: e.reason ?? null });
+  }
+  return out;
+}
+
+// The `⚠ no browser check (<reason>)` NOTE tag for a verifier run: the latest
+// status recorded at or before the run started (else the latest overall).
+export function browserCheckNoteTag(run, model) {
+  const list = Array.isArray(model?.browserStatuses) ? model.browserStatuses : [];
+  if (!list.length || roleOf(run) !== "verifier") return null;
+  const started = Date.parse(run?.started_at ?? run?.startedAt);
+  let pick = list[list.length - 1];
+  if (Number.isFinite(started)) {
+    const before = list.filter((b) => Date.parse(b.at) <= started);
+    if (before.length) pick = before[before.length - 1];
+  }
+  if (!pick || pick.state === "ok") return null;
+  return `\u26a0 no browser check (${pick.reason || "browser unavailable"})`;
+}
+
+export function buildVerifierSkippedEntries(events, { indices = null } = {}) {
+  const list = [];
+  const list0 = Array.isArray(events) ? events : [];
+  for (let i = 0; i < list0.length; i++) {
+    const e = list0[i];
+    if (!e || e.type !== "verifier_skipped") continue;
+    list.push({
+      kind: "verifier_skipped",
+      phase: e.phase ?? null,
+      files: Number.isFinite(Number(e.files)) ? Number(e.files) : 0,
+      reason: typeof e.reason === "string" ? e.reason : null,
+      verifierRunId: typeof e.verifierRunId === "string" && e.verifierRunId ? e.verifierRunId : null,
+      at: e.at ?? null,
+      eventIndex: indices ? indices[i] : (Number.isInteger(e._sourceIndex) ? e._sourceIndex : i),
+    });
+  }
+  return list;
+}
+
 export function gateStatusText(gate) {
   if (!gate) return "-";
   if (gate.status === "running") return "RUNNING";
   if (gate.status === "interrupted") return "INTERRUPTED";
-  if (gate.status === "completed") return gate.ok === false ? "FAIL" : "PASS";
+  if (gate.status === "completed") {
+    if (gate.ok !== false) return "PASS";
+    return isGatePassing(gate) ? "PASS" : "FAIL";
+  }
   return "-";
 }
 
@@ -2016,6 +2777,22 @@ function decodeActivityRegexFallback(raw) {
   return null;
 }
 
+function stringifyActivityError(value) {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object") {
+    if (typeof value.message === "string" && value.message.trim()) return value.message;
+    if (typeof value.error === "string" && value.error.trim()) return value.error;
+    if (typeof value.text === "string" && value.text.trim()) return value.text;
+    try {
+      const json = JSON.stringify(value);
+      if (json && json !== "{}") return json;
+    } catch {
+      // fall through
+    }
+  }
+  return value == null ? "" : String(value);
+}
+
 // Decode one `progress.log` ACTIVITY JSON snippet: a tool call becomes its
 // `<tool> <first arg line>`, a genuine provider error becomes WARN, and every
 // streaming-noise part (step_start/text/reasoning/…) is dropped (rule 6).
@@ -2055,7 +2832,16 @@ export function decodeActivityJson(raw) {
   const itemType = String(item?.type || "");
 
   if (topType === "error" || itemType === "error") {
-    const msg = item?.message || item?.error || item?.text || obj.message || obj.error || "error";
+    const candidates = [item?.message, item?.error, item?.text, obj.message, obj.error];
+    let msg = "";
+    for (const c of candidates) {
+      const s = stringifyActivityError(c).trim();
+      if (s) {
+        msg = s;
+        break;
+      }
+    }
+    if (!msg) msg = "error";
     return { kind: "WARN", text: msg.startsWith("⚠") ? msg : `⚠ ${msg}` };
   }
   if (itemType === "command_execution") {
@@ -2099,66 +2885,129 @@ export function decodeActivityJson(raw) {
 }
 
 export function decodeProgressEntry(raw) {
-  if (raw && typeof raw === "object") {
-    if (typeof raw.kind === "string" && typeof raw.text === "string") return { at: raw.at ?? null, kind: raw.kind.toUpperCase(), text: raw.text };
-    if (typeof raw.line === "string") raw = raw.line;
-    else return null;
+  try {
+    if (raw && typeof raw === "object") {
+      if (typeof raw.kind === "string" && typeof raw.text === "string") return { at: raw.at ?? null, kind: raw.kind.toUpperCase(), text: raw.text };
+      if (typeof raw.line === "string") raw = raw.line;
+      else return null;
+    }
+    if (typeof raw !== "string") return null;
+    const line = raw.trim();
+    if (!line) return null;
+    const ts = line.match(/^(\S+)\s\s?(.*)$/);
+    const at = ts ? ts[1] : null;
+    const rest = ts ? ts[2] : line;
+    if (/^START \|/.test(rest)) {
+      const f = fieldMapOf(rest.slice(rest.indexOf("|") + 1));
+      const reasonSuffix = f.REASON ? ` · ${f.REASON}` : "";
+      return { at, kind: "START", text: `role=${f.ROLE ?? "-"} · phase=${f.PHASE ?? "-"} · TASK=${stripTaskRoleSuffix(f.TASK) ?? "-"} · attempt=${f.ATTEMPT ?? "-"} · pid=${f.PID ?? "-"}${reasonSuffix}` };
+    }
+    if (/^FINISHED \|/.test(rest)) return { at, kind: "FINISHED", text: "run finished" };
+    if (/^INTERRUPTED \|/.test(rest)) {
+      const f = fieldMapOf(rest.slice(rest.indexOf("|") + 1));
+      return { at, kind: "INTERRUPTED", text: f.REASON || f.STATUS || "interrupted" };
+    }
+    if (/^ACTIVITY \|/.test(rest)) {
+      const m = rest.match(/LAST=([\s\S]*)$/);
+      if (!m) return null;
+      const decoded = decodeActivityJson(m[1]);
+      return decoded ? { at, kind: decoded.kind, text: decoded.text } : null;
+    }
+    // A relay-written per-action line (backlog #6a): `ACTION | TOOL=<tool> |
+    // <command or file>`. The detail is written last so a command containing `|`
+    // survives; it is already single-line-sanitized by the relay.
+    if (/^ACTION \|/.test(rest)) {
+      const m = rest.match(/^ACTION \| TOOL=(\S+)(?:\s*\|\s*([\s\S]*))?$/);
+      if (!m) return null;
+      const kind = m[1].toLowerCase();
+      const text = String(m[2] ?? "").split("\n")[0].trim();
+      return { at, kind, text: text || m[1] };
+    }
+    if (/^PREPARE \|/.test(rest)) {
+      const text = rest.replace(/^PREPARE \|\s*/, "").trim();
+      return { at, kind: "PREP", text: text || "preparing" };
+    }
+    const prep = rest.match(/^PREP\b\s*(.*)$/);
+    if (prep) return { at, kind: "PREP", text: prep[1] || "pre-run snapshot started" };
+    const warn = rest.match(/^WARN\b\s*(.*)$/);
+    if (warn) return { at, kind: "WARN", text: warn[1] || "provider trouble" };
+    return null;
+  } catch {
+    return null;
   }
-  if (typeof raw !== "string") return null;
-  const line = raw.trim();
-  if (!line) return null;
-  const ts = line.match(/^(\S+)\s\s?(.*)$/);
-  const at = ts ? ts[1] : null;
-  const rest = ts ? ts[2] : line;
-  if (/^START \|/.test(rest)) {
-    const f = fieldMapOf(rest.slice(rest.indexOf("|") + 1));
-    const reasonSuffix = f.REASON ? ` · ${f.REASON}` : "";
-    return { at, kind: "START", text: `role=${f.ROLE ?? "-"} · phase=${f.PHASE ?? "-"} · TASK=${stripTaskRoleSuffix(f.TASK) ?? "-"} · attempt=${f.ATTEMPT ?? "-"} · pid=${f.PID ?? "-"}${reasonSuffix}` };
-  }
-  if (/^FINISHED \|/.test(rest)) return { at, kind: "FINISHED", text: "run finished" };
-  if (/^INTERRUPTED \|/.test(rest)) {
-    const f = fieldMapOf(rest.slice(rest.indexOf("|") + 1));
-    return { at, kind: "INTERRUPTED", text: f.REASON || f.STATUS || "interrupted" };
-  }
-  if (/^ACTIVITY \|/.test(rest)) {
-    const m = rest.match(/LAST=([\s\S]*)$/);
-    if (!m) return null;
-    const decoded = decodeActivityJson(m[1]);
-    return decoded ? { at, kind: decoded.kind, text: decoded.text } : null;
-  }
-  // A relay-written per-action line (backlog #6a): `ACTION | TOOL=<tool> |
-  // <command or file>`. The detail is written last so a command containing `|`
-  // survives; it is already single-line-sanitized by the relay.
-  if (/^ACTION \|/.test(rest)) {
-    const m = rest.match(/^ACTION \| TOOL=(\S+)(?:\s*\|\s*([\s\S]*))?$/);
-    if (!m) return null;
-    const kind = m[1].toLowerCase();
-    const text = String(m[2] ?? "").split("\n")[0].trim();
-    return { at, kind, text: text || m[1] };
-  }
-  if (/^PREPARE \|/.test(rest)) {
-    const text = rest.replace(/^PREPARE \|\s*/, "").trim();
-    return { at, kind: "PREP", text: text || "preparing" };
-  }
-  const prep = rest.match(/^PREP\b\s*(.*)$/);
-  if (prep) return { at, kind: "PREP", text: prep[1] || "pre-run snapshot started" };
-  const warn = rest.match(/^WARN\b\s*(.*)$/);
-  if (warn) return { at, kind: "WARN", text: warn[1] || "provider trouble" };
-  return null;
 }
 
 // The LIVE PROGRESS feed (watcher.md rule 6): decoded `progress.log` lines plus
 // the per-mission watch-events (PREP/START/WARN, gate lines). Noise and raw
 // JSON never survive; the newest `limit` (default 10) entries are returned.
 export function decodeLiveProgress({ events = [], progress = [], gateCommand = null, limit = 10 } = {}) {
-  const out = [];
+  const progressItems = [];
+  const eventItems = [];
+  let seq = 0;
+  let activeOut = progressItems;
+  const pushItem = (item) => {
+    activeOut.push({ ...item, _order: seq++ });
+  };
   let gateLabel = null;
+  // Backlog #22: a tool call is logged twice — the relay's `ACTION` line
+  // (truncated) and the `ACTIVITY` stream snippet that carries the same
+  // tool_use. Keep the ACTION line, drop its ACTIVITY twin.
+  const actionLines = [];
+  const decodedProgress = [];
+  const progressBoundaryForKind = (kind) => {
+    if (kind === "START" || kind === "PREP") return "start";
+    if (kind === "FINISHED" || kind === "INTERRUPTED") return "end";
+    return null;
+  };
   for (const raw of Array.isArray(progress) ? progress : []) {
     const entry = decodeProgressEntry(raw);
-    if (entry) out.push(entry);
+    if (!entry) continue;
+    const isAction = typeof raw === "string" && /^\S+\s\s?ACTION \|/.test(raw.trim());
+    const isActivity = typeof raw === "string" && /^\S+\s\s?ACTIVITY \|/.test(raw.trim());
+    if (isAction) actionLines.push(entry);
+    decodedProgress.push({ entry, isActivity });
   }
+  const sameAction = (a, b) => {
+    if (a.kind !== b.kind) return false;
+    const ta = Date.parse(a.at ?? ""), tb = Date.parse(b.at ?? "");
+    if (!Number.isFinite(ta) || !Number.isFinite(tb) || Math.abs(ta - tb) > 3000) return false;
+    const x = String(a.text ?? "").replace(/…$/, "").trim(), y = String(b.text ?? "").replace(/…$/, "").trim();
+    return x.length > 0 && y.length > 0 && (x.startsWith(y) || y.startsWith(x));
+  };
+  const claimed = new Set();
+  for (const { entry, isActivity } of decodedProgress) {
+    if (isActivity) {
+      const twin = actionLines.find((a) => !claimed.has(a) && sameAction(a, entry));
+      if (twin) { claimed.add(twin); continue; }
+    }
+    pushItem({ ...entry, _boundary: progressBoundaryForKind(entry.kind) });
+  }
+  const START_BOUNDARY_EVENTS = new Set([
+    "start",
+    "prep",
+    "prep_start",
+    "gate_start",
+    "baseline_start",
+    "precheck_start",
+    "gate_quick_recheck_start",
+  ]);
+  const END_BOUNDARY_EVENTS = new Set([
+    "finished",
+    "interrupted",
+    "gate_result",
+    "baseline_result",
+    "precheck",
+    "gate_quick_recheck",
+  ]);
+  const eventBoundary = (type) => {
+    if (START_BOUNDARY_EVENTS.has(type)) return "start";
+    if (END_BOUNDARY_EVENTS.has(type)) return "end";
+    return null;
+  };
+  activeOut = eventItems;
   for (const e of Array.isArray(events) ? events : []) {
     if (!e) continue;
+    const _boundary = eventBoundary(e.type);
     if (WATCH_EVENT_PROGRESS_KINDS[e.type]) {
       const kind = WATCH_EVENT_PROGRESS_KINDS[e.type];
       const text = e.text || e.summary || e.message
@@ -2167,38 +3016,112 @@ export function decodeLiveProgress({ events = [], progress = [], gateCommand = n
           : kind === "START"
             ? `role=${e.role ?? "-"} · phase=${e.phase ?? "-"} · TASK=${stripTaskRoleSuffix(e.taskRef) ?? "-"} · attempt=${e.attempt ?? "-"} · pid=${e.pid ?? "-"}${e.reason ? ` · ${e.reason}` : ""}`
             : "provider trouble");
-      out.push({ at: e.at ?? null, kind, text });
+      pushItem({ at: e.at ?? null, kind, text, _boundary });
+    } else if (e.type === "baseline_start" || e.type === "baseline_result" || e.type === "finished" || e.type === "interrupted") {
+      // Hidden lifecycle boundary markers: reset WARN dedup without altering
+      // visible LIVE PROGRESS rows.
+      pushItem({ at: e.at ?? null, kind: e.type.toUpperCase(), text: "", _boundary, _hidden: true });
     } else if (e.type === "gate_start") {
-      gateLabel = e.label ?? null;
-      const cmd = e.command || gateCommand;
+      const fullReasonLabel = (e.fullConfirmation !== true && !e.relatedGate) ? formatFullGateReasonLabel(e.fullReason) : null;
+      gateLabel = e.label || fullReasonLabel || null;
+      const rawCmd = e.command || (Array.isArray(e.commands) && e.commands.length ? e.commands[0] : null) || gateCommand;
+      const cmd = rawCmd ? shortenGateCommand(rawCmd) : null;
       const scripts = e.scripts ?? e.scriptCount ?? null;
       const runs = e.runs ?? e.runCount ?? e.total ?? null;
       const scope = scripts != null && runs != null ? ` · ${scripts} scripts in ${runs} runs` : "";
       const suiteLabel = gateLabel || "full test suite";
-      out.push({ at: e.at ?? null, kind: "GATE", text: `orchestrator started the ${suiteLabel}${cmd ? ` · ${cmd}` : ""}${scope}` });
+      pushItem({ at: e.at ?? null, kind: "GATE", text: `orchestrator started the ${suiteLabel}${cmd ? ` · ${cmd}` : ""}${scope}`, _boundary });
     } else if (e.type === "gate_progress") {
       const p = e.progress && typeof e.progress === "object" ? e.progress : {};
       const total = e.total ?? p.total;
       const passed = e.passed ?? p.passed;
       const failed = e.failed ?? p.failed ?? 0;
       const counts = total != null && passed != null ? `${passed}/${total} runs · ${failed} failed` : null;
+      const rawFallbackCmd = e.command || gateCommand;
+      const fallbackCmd = rawFallbackCmd ? shortenGateCommand(rawFallbackCmd) : null;
       const body = e.command && e.ok != null
         ? [gateCommandLines([e.command], [e])[0], counts].filter(Boolean).join(" · ")
-        : counts || e.command || gateCommand || "progress";
-      out.push({ at: e.at ?? null, kind: "GATE", text: `${gateLabel || "full test suite"} ${body}` });
+        : counts || fallbackCmd || "progress";
+      pushItem({ at: e.at ?? null, kind: "GATE", text: `${gateLabel || "full test suite"} ${body}`, _boundary });
     } else if (e.type === "gate_result") {
-      const suiteLabel = e.label || gateLabel || "full test suite";
+      const fullReasonLabel = (e.fullConfirmation !== true && !e.relatedGate) ? formatFullGateReasonLabel(e.fullReason) : null;
+      const suiteLabel = e.label || fullReasonLabel || gateLabel || "full test suite";
       gateLabel = null;
       const summary = e.results?.length ? gateCommandLines(e.commands, e.results).join(" · ") : e.ok === false ? `${suiteLabel} failed` : `${suiteLabel} passed`;
-      out.push({ at: e.at ?? null, kind: "GATE", text: e.results?.length && (e.label || suiteLabel === "final gate") ? `${suiteLabel} · ${summary}` : summary });
+      pushItem({ at: e.at ?? null, kind: "GATE", text: e.results?.length && (e.label || fullReasonLabel || suiteLabel === "final gate") ? `${suiteLabel} · ${summary}` : summary, _boundary });
+    } else if (e.type === "verifier_skipped") {
+      const n = Number.isFinite(Number(e.files)) ? Number(e.files) : 0;
+      const reused = e.verifierRunId ? ` · reused approval ${e.verifierRunId}` : "";
+      pushItem({ at: e.at ?? null, kind: "VERIFIER", text: `VERIFIER (skipped) · test-only fix after FULL CONFIRMATION FAIL (${n} files)${reused}`, _boundary });
     } else if (e.type === "gate_classification") {
-      out.push({ at: e.at ?? null, kind: "GATE", text: formatRedGateReportLine({ classification: e.classification, reason: e.reason, commands: e.commands, results: e.results }) });
+      pushItem({
+        at: e.at ?? null,
+        kind: "GATE",
+        text: formatRedGateReportLine({
+          classification: e.classification,
+          reason: e.reason,
+          commands: e.commands,
+          results: e.results,
+          flakyFiles: e.flakyFiles,
+          preExistingCount: e.preExistingCount,
+        }),
+        _boundary,
+      });
     } else if (e.type === "gate_preexisting_failures") {
       const files = Array.isArray(e.files) ? e.files.join(", ") : "";
-      out.push({ at: e.at ?? null, kind: "GATE", text: `Pre-existing gate failures (${e.count ?? 0} file(s), ${e.checkCount ?? e.count ?? 0} check(s), not blocking)${files ? `: ${files}` : ""}` });
+      pushItem({ at: e.at ?? null, kind: "GATE", text: `Pre-existing gate failures (${e.count ?? 0} file(s), ${e.checkCount ?? e.count ?? 0} check(s), not blocking)${files ? `: ${files}` : ""}`, _boundary });
+    } else if (e.type === "fast_gate_checkpoint") {
+      const phaseLabel = e.phase != null ? `Phase ${e.phase}` : null;
+      const digest = typeof e.treeDigest === "string" && e.treeDigest.trim()
+        ? `treeDigest=${e.treeDigest.trim().slice(0, 12)}`
+        : null;
+      const reason = typeof e.reason === "string" && e.reason.trim() ? e.reason.trim() : null;
+      if (e.fullConfirmed === true) {
+        const globs = Array.isArray(e.matchedRiskGlobs) && e.matchedRiskGlobs.length
+          ? `risk=${e.matchedRiskGlobs.join(", ")}`
+          : null;
+        const text = [phaseLabel, "fast-gate checkpoint (FULL confirmed)", reason, globs, digest].filter(Boolean).join(" · ");
+        pushItem({ at: e.at ?? null, kind: "GATE", text, _boundary });
+      } else {
+        const since = Number.isInteger(e.phasesSinceLastFull)
+          ? `phasesSinceLastFull=${e.phasesSinceLastFull}`
+          : null;
+        const text = [phaseLabel, "fast-gate checkpoint (skipped FULL)", reason, since, digest].filter(Boolean).join(" · ");
+        pushItem({ at: e.at ?? null, kind: "GATE", text, _boundary });
+      }
+    } else if (e.type === "fast_gate_final") {
+      const scope = e.postFinalReview ? "post-final-review" : "mission-final";
+      const reason = typeof e.reason === "string" && e.reason.trim() ? e.reason.trim() : null;
+      const digest = typeof e.treeDigest === "string" && e.treeDigest.trim()
+        ? `treeDigest=${e.treeDigest.trim().slice(0, 12)}`
+        : null;
+      let status;
+      if (e.required === false) {
+        status = `fast-gate ${scope} FULL skipped${reason ? ` (${reason})` : ""}`;
+      } else if (e.ok === false) {
+        status = `fast-gate ${scope} FULL failed`;
+      } else {
+        const extras = [];
+        if (e.baselineExonerated) extras.push("baseline exonerated");
+        if (Number.isInteger(e.repairedRounds) && e.repairedRounds > 0) {
+          extras.push(`repaired in ${e.repairedRounds} round${e.repairedRounds === 1 ? "" : "s"}`);
+        }
+        status = `fast-gate ${scope} FULL passed${extras.length ? ` (${extras.join(", ")})` : ""}`;
+      }
+      const text = [status, ...(e.required !== false && reason ? [reason] : []), digest].filter(Boolean).join(" · ");
+      pushItem({ at: e.at ?? null, kind: "GATE", text, _boundary });
+    } else if (e.type === "fast_gate_corrupt_manifest") {
+      const corruptList = Array.isArray(e.corrupt) && e.corrupt.length
+        ? e.corrupt.map((c) => (c?.file ? `${c.file}${c.reason ? ` (${c.reason})` : ""}` : null)).filter(Boolean).join(", ")
+        : null;
+      const rawWarning = typeof e.warning === "string" && e.warning.trim() ? e.warning.trim() : null;
+      const text = rawWarning
+        ? (rawWarning.startsWith("⚠") ? rawWarning : `⚠ ${rawWarning}`)
+        : `⚠ WARNING: Corrupt phase checkpoint manifest(s)${e.phase != null ? ` (Phase ${e.phase})` : ""}${corruptList ? `: ${corruptList}` : ""}`;
+      pushItem({ at: e.at ?? null, kind: "WARN", text, _boundary });
     } else if (e.type === "precheck_start") {
       const cmd = e.command || (Array.isArray(e.commands) && e.commands.length ? e.commands.join(" && ") : null);
-      out.push({ at: e.at ?? null, kind: "PRECHECK", text: `orchestrator started precheck${cmd ? ` · ${cmd}` : ""}` });
+      pushItem({ at: e.at ?? null, kind: "PRECHECK", text: `orchestrator started precheck${cmd ? ` · ${cmd}` : ""}`, _boundary });
     } else if (e.type === "precheck") {
       if (e.ok === false) {
         const parts = ["PRECHECK fail"];
@@ -2208,26 +3131,176 @@ export function decodeLiveProgress({ events = [], progress = [], gateCommand = n
           const errorCount = e.files.reduce((sum, f) => sum + (Number.isFinite(Number(f?.errors)) && Number(f.errors) > 0 ? Number(f.errors) : 1), 0);
           parts.push(`${fileCount} ${fileCount === 1 ? "file" : "files"}, ${errorCount} ${errorCount === 1 ? "error" : "errors"}`);
         }
-        out.push({ at: e.at ?? null, kind: "PRECHECK", text: parts.join(" · "), _precheckFail: true });
+        pushItem({ at: e.at ?? null, kind: "PRECHECK", text: parts.join(" · "), _precheckFail: true, _boundary });
       } else {
         const dur = formatPrecheckDuration(e.durationMs);
-        out.push({ at: e.at ?? null, kind: "PRECHECK", text: dur ? `PRECHECK pass · ${dur}` : "PRECHECK pass" });
+        pushItem({ at: e.at ?? null, kind: "PRECHECK", text: dur ? `PRECHECK pass · ${dur}` : "PRECHECK pass", _boundary });
+      }
+    } else if (e.type === "quota_wait") {
+      const waitLine = formatQuotaWaitStatus({
+        next: e.next || null,
+        adapter: e.adapter || null,
+        model: e.model || null,
+        resumeAt: e.resumeAt || null,
+        waitMs: e.waitMs,
+        time: e.time || null,
+        duration: e.duration || null,
+      });
+      if (waitLine) {
+        pushItem({ at: e.at ?? null, kind: "WAIT", text: `${waitLine}${e.role ? ` · role=${e.role}` : ""}`, _boundary });
       }
     } else if (e.type === "precheck_dispatch") {
       const dispatchSummary = formatPrecheckDispatchSummary(e);
       if (dispatchSummary) {
-        const prev = [...out].reverse().find((item) => item._precheckFail && !item._dispatched);
+        const prev = [...eventItems].reverse().find((item) => item._precheckFail && !item._dispatched);
         if (prev) {
           prev.text = `${prev.text} → ${dispatchSummary}`;
           prev._dispatched = true;
         } else {
-          out.push({ at: e.at ?? null, kind: "PRECHECK", text: `PRECHECK dispatch → ${dispatchSummary}` });
+          pushItem({ at: e.at ?? null, kind: "PRECHECK", text: `PRECHECK dispatch → ${dispatchSummary}`, _boundary });
         }
+      }
+    } else if (e.type === "gate_quick_recheck_start") {
+      const sel = extractRecheckCount(e, ["selectedFileCount", "selectedFiles", "fileCount", "files"]);
+      const rawCmd = e.command || (Array.isArray(e.commands) && e.commands.length ? e.commands[0] : null);
+      const cmd = rawCmd ? shortenGateCommand(rawCmd) : null;
+      const scope = sel != null && sel > 0 ? ` (${sel} ${sel === 1 ? "file" : "files"})` : "";
+      pushItem({
+        at: e.at ?? null,
+        kind: "RECHECK",
+        text: `orchestrator started quick re-check${scope}${cmd ? ` · ${cmd}` : ""}`,
+        _boundary,
+      });
+    } else if (e.type === "gate_quick_recheck") {
+      const sel = extractRecheckCount(e, ["selectedFileCount", "selectedFiles", "fileCount", "files"]);
+      const fail = extractRecheckCount(e, ["failedFileCount", "failedFiles"]);
+      const passedExplicit = extractRecheckCount(e, ["passedFileCount", "passedFiles"]);
+      const dur = formatPrecheckDuration(e.durationMs);
+      const logPath = formatQuickRecheckLogPath(e.logFile ?? e.log ?? e.logPath ?? null);
+      if (e.skipped === true) {
+        const reason = typeof e.reason === "string" && e.reason.trim() ? ` (${e.reason.trim()})` : "";
+        pushItem({ at: e.at ?? null, kind: "RECHECK", text: `QUICK RE-CHECK skipped${reason}`, _boundary });
+      } else if (e.ok === true) {
+        const countsText = sel != null && sel > 0
+          ? `${passedExplicit != null ? passedExplicit : sel}/${sel} passed`
+          : null;
+        const rawCmd = (Array.isArray(e.commands) && e.commands.length ? e.commands[0] : null)
+          || (typeof e.command === "string" && e.command.trim() ? e.command.trim() : null);
+        const cmd = !countsText && rawCmd ? shortenGateCommand(rawCmd) : null;
+        const parts = ["QUICK RE-CHECK pass", countsText, cmd, dur, logPath ? `log: ${logPath}` : null].filter(Boolean);
+        pushItem({ at: e.at ?? null, kind: "RECHECK", text: parts.join(" · "), _boundary });
+      } else {
+        let countsText = null;
+        if (fail != null && fail > 0 && sel != null && sel > 0) {
+          const passedCount = passedExplicit != null ? passedExplicit : Math.max(0, sel - fail);
+          countsText = `${fail} failed / ${passedCount} passed (${sel} selected)`;
+        } else if (fail != null && fail > 0) {
+          countsText = `${fail} failed`;
+        } else if (sel != null && sel > 0) {
+          countsText = `${sel} selected`;
+        }
+        const rawCmd = (Array.isArray(e.failedCommands) && e.failedCommands.length ? e.failedCommands[0] : null)
+          || (Array.isArray(e.commands) && e.commands.length ? e.commands[0] : null)
+          || (typeof e.command === "string" && e.command.trim() ? e.command.trim() : null);
+        const cmd = !countsText && rawCmd ? shortenGateCommand(rawCmd) : null;
+        const parts = ["QUICK RE-CHECK fail", countsText, cmd, dur, "returned to implementer", logPath ? `log: ${logPath}` : null].filter(Boolean);
+        pushItem({ at: e.at ?? null, kind: "RECHECK", text: parts.join(" · "), _boundary });
       }
     }
   }
-  out.sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
-  return out.slice(-limit).map(({ at, kind, text }) => ({ at, kind, text }));
+  // Sort each source independently by (timestamp, _order) so same-source
+  // append order is never reordered at equal timestamps (e.g. two same-second
+  // baseline_start -> warn -> baseline_result sequences in events), then merge
+  // with cross-source boundary tie-breaking:
+  // start boundary before non-start; non-end before end boundary; else progress first.
+  const compareWithinSource = (a, b) => {
+    const dt = (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0);
+    if (dt !== 0) return dt;
+    return a._order - b._order;
+  };
+  progressItems.sort(compareWithinSource);
+  eventItems.sort(compareWithinSource);
+  const hasStartAt = (arr, fromIdx, ts) => {
+    for (let i = fromIdx; i < arr.length; i += 1) {
+      const item = arr[i];
+      if ((Date.parse(item.at) || 0) !== ts) break;
+      if (item._boundary === "start") return true;
+    }
+    return false;
+  };
+  const out = [];
+  let pi = 0;
+  let ei = 0;
+  while (pi < progressItems.length && ei < eventItems.length) {
+    const pItem = progressItems[pi];
+    const eItem = eventItems[ei];
+    const tp = Date.parse(pItem.at) || 0;
+    const te = Date.parse(eItem.at) || 0;
+    if (tp < te) {
+      out.push(pItem);
+      pi += 1;
+    } else if (te < tp) {
+      out.push(eItem);
+      ei += 1;
+    } else if (hasStartAt(eventItems, ei, te) && !hasStartAt(progressItems, pi, tp)) {
+      out.push(eItem);
+      ei += 1;
+    } else if (hasStartAt(progressItems, pi, tp) && !hasStartAt(eventItems, ei, te)) {
+      out.push(pItem);
+      pi += 1;
+    } else if (eItem._boundary === "start" && pItem._boundary !== "start") {
+      out.push(eItem);
+      ei += 1;
+    } else if (pItem._boundary === "start" && eItem._boundary !== "start") {
+      out.push(pItem);
+      pi += 1;
+    } else if (eItem._boundary === "end" && pItem._boundary !== "end") {
+      out.push(pItem);
+      pi += 1;
+    } else if (pItem._boundary === "end" && eItem._boundary !== "end") {
+      out.push(eItem);
+      ei += 1;
+    } else {
+      out.push(pItem);
+      pi += 1;
+    }
+  }
+  while (pi < progressItems.length) out.push(progressItems[pi++]);
+  while (ei < eventItems.length) out.push(eventItems[ei++]);
+  // Item #8: collapse repeated identical WARN entries within the same run
+  // before slicing to the tail limit so repeated warnings do not crowd out
+  // real tool actions. Track lifecycle boundaries from source event types
+  // (never coarse rendered kind) so mid-run progress events do not split a
+  // run and baseline_start/baseline_result do separate baseline runs.
+  let seenWarns = new Map();
+  const deduped = [];
+  for (const item of out) {
+    if (item._boundary === "start" || item._boundary === "end") {
+      seenWarns = new Map();
+      if (!item._hidden) deduped.push(item);
+      continue;
+    }
+    if (item._hidden) continue;
+    if (item.kind === "WARN") {
+      const key = item.text;
+      const existing = seenWarns.get(key);
+      if (existing) {
+        const idx = deduped.indexOf(existing.entry);
+        if (idx >= 0) deduped.splice(idx, 1);
+        existing.count += 1;
+        existing.entry.at = item.at ?? existing.entry.at;
+        existing.entry.text = `${key} (×${existing.count})`;
+        deduped.push(existing.entry);
+      } else {
+        const entry = { at: item.at, kind: item.kind, text: item.text };
+        seenWarns.set(key, { entry, count: 1 });
+        deduped.push(entry);
+      }
+      continue;
+    }
+    deduped.push(item);
+  }
+  return deduped.slice(-limit).map(({ at, kind, text }) => ({ at, kind, text }));
 }
 
 function formatPrecheckDuration(ms) {
@@ -2325,7 +3398,7 @@ function runningGateCommand(openGate, fallbackCommand = null) {
 // The single live CURRENT RUN (watcher.md): the open orchestrator gate wins
 // while it runs, else the newest run recorded `running`. Nothing is current
 // once the mission is finished/cancelled/escalated or stopped.
-export function detectCurrent({ runs = [], gates = [], prechecks = [], baselineCheck = null, status = "RUNNING", gateLog = null, gateLogFile = null, gateResume = null, expectedTotal = null, expectedLabel = null, gateCommand = null, isAlive, ownerAlive } = {}) {
+export function detectCurrent({ runs = [], gates = [], prechecks = [], quickRechecks = [], baselineCheck = null, status = "RUNNING", gateLog = null, gateLogFile = null, gateResume = null, expectedTotal = null, expectedLabel = null, gateCommand = null, isAlive, ownerAlive } = {}) {
   const resolvedOwnerAlive = ownerAlive !== undefined
     ? ownerAlive
     : (Array.isArray(runs) ? runs.find((r) => typeof r?.ownerAlive === "boolean")?.ownerAlive : undefined);
@@ -2353,8 +3426,14 @@ export function detectCurrent({ runs = [], gates = [], prechecks = [], baselineC
     return { ...gate, kind: "baseline", checkNumber: baselineEntry.index + 1, checkTotal: baselineCheck.totalCount, checkKind: baselineEntry.kind };
   }
   const openPrecheck = [...(Array.isArray(prechecks) ? prechecks : [])].reverse().find((p) => p.status === "running");
+  const openQuickRecheck = [...(Array.isArray(quickRechecks) ? quickRechecks : [])].reverse().find((q) => q.status === "running");
   const openGate = [...gates].reverse().find((g) => g.status === "running");
-  if (openPrecheck && (!openGate || (Date.parse(openPrecheck.at) || 0) >= (Date.parse(openGate.at) || 0))) {
+  const openOrchestrator = [
+    openPrecheck ? { kind: "precheck", item: openPrecheck, ts: Date.parse(openPrecheck.at) || 0, prio: 2 } : null,
+    openQuickRecheck ? { kind: "quick_recheck", item: openQuickRecheck, ts: Date.parse(openQuickRecheck.at) || 0, prio: 1 } : null,
+    openGate ? { kind: "gate", item: openGate, ts: Date.parse(openGate.at) || 0, prio: 0 } : null,
+  ].filter(Boolean).sort((a, b) => (b.ts - a.ts) || (b.prio - a.prio))[0] ?? null;
+  if (openOrchestrator?.kind === "precheck") {
     return {
       kind: "precheck",
       phase: openPrecheck.phase,
@@ -2366,7 +3445,23 @@ export function detectCurrent({ runs = [], gates = [], prechecks = [], baselineC
       pidAlive: probeAlive(openPrecheck.pid ?? null),
     };
   }
+  if (openOrchestrator?.kind === "quick_recheck") {
+    return {
+      kind: "quick_recheck",
+      phase: openQuickRecheck.phase,
+      command: openQuickRecheck.command || (openQuickRecheck.commands?.[0] ?? null),
+      commands: Array.isArray(openQuickRecheck.commands) ? openQuickRecheck.commands : [],
+      selectedFileCount: openQuickRecheck.selectedFileCount ?? null,
+      logFile: openQuickRecheck.logFile ?? null,
+      status: "running",
+      startedAt: openQuickRecheck.at,
+      pid: openQuickRecheck.pid ?? null,
+      pidAlive: probeAlive(openQuickRecheck.pid ?? null),
+    };
+  }
   if (openGate) {
+    const isFullConfirmation = openGate.fullConfirmation === true;
+    const isRelatedGate = !isFullConfirmation && Boolean(openGate.relatedGate);
     const logProgress = parseGateLogProgress(gateLog);
     let progress;
     if (logProgress) {
@@ -2403,7 +3498,7 @@ export function detectCurrent({ runs = [], gates = [], prechecks = [], baselineC
           };
         }
         const hasResumedTotal = resumedTotal != null && Number(resumedTotal) > 0;
-        const hasLastGateTotal = !hasResumedTotal && expectedTotal != null && Number(expectedTotal) > 0;
+        const hasLastGateTotal = !hasResumedTotal && !isRelatedGate && expectedTotal != null && Number(expectedTotal) > 0;
         progress = {
           ...base,
           summary,
@@ -2411,7 +3506,7 @@ export function detectCurrent({ runs = [], gates = [], prechecks = [], baselineC
           ...(resumedTotal != null ? { resumedTotal } : {}),
           unit: "test files",
           expectedTotal: hasResumedTotal ? Number(resumedTotal) : (hasLastGateTotal ? expectedTotal : null),
-          expectedLabel: hasResumedTotal ? null : (expectedLabel ?? null),
+          expectedLabel: hasResumedTotal ? null : (hasLastGateTotal ? (expectedLabel ?? null) : null),
           expectedTotalFromLastGate: hasLastGateTotal,
           expectedTotalFromResumedGate: hasResumedTotal,
         };
@@ -2427,6 +3522,13 @@ export function detectCurrent({ runs = [], gates = [], prechecks = [], baselineC
       startedAt: openGate.at,
       pid: openGate.pid ?? null,
       pidAlive: probeAlive(openGate.pid ?? null),
+      label: openGate.label ?? null,
+      relatedGate: openGate.relatedGate ?? null,
+      fullConfirmation: isFullConfirmation,
+      fullReason: openGate.fullReason ?? null,
+      reused: openGate.reused === true,
+      reusedFrom: openGate.reusedFrom ?? null,
+      docsOnlySkip: openGate.docsOnlySkip ?? null,
       progress,
     };
   }
@@ -2462,20 +3564,23 @@ export function detectCurrent({ runs = [], gates = [], prechecks = [], baselineC
 
 // ── Mission 094 task 1.3 — budget/state facts the PIPELINE STATE needs ──────
 
-// The four failure budgets of the pipeline, in the fixed order the report
+// The failure budgets of the pipeline, in the fixed order the report
 // prints them, mapped to the `state.failureBudgets` key prefix and the
 // `policy.failure_budgets` limit key (scripts/failure-contract.mjs).
 // v4 layout maps: retries.implementation -> implementationFailureBudget,
-// retries.verification -> verificationFailureBudget, retries.cli_errors -> adapterRetryBudget,
+// retries.precheck -> precheckFailureBudget, retries.verification -> verificationFailureBudget,
+// retries.cli_errors -> adapterRetryBudget,
 // retries.infrastructure -> infrastructureRetryBudget.
 const BUDGET_DOMAINS = [
   ["implementation", "implementationFailureBudget", "implementation"],
+  ["precheck", "precheckFailureBudget", "precheck"],
   ["verification", "verificationFailureBudget", "verification"],
   ["adapter", "adapterRetryBudget", "cli_errors"],
   ["infrastructure", "infrastructureRetryBudget", "infrastructure"],
 ];
 const DEFAULT_BUDGET_LIMITS = {
   implementationFailureBudget: 5,
+  precheckFailureBudget: 3,
   verificationFailureBudget: 5,
   adapterRetryBudget: 3,
   infrastructureRetryBudget: 3,
@@ -2547,13 +3652,13 @@ export function buildBudgetEntries(state, policy, layout = null, { phaseName = n
     const total = sumUsed(scopes);
     let used = total;
     let earlier = 0;
-    if (domain === "implementation" || domain === "verification") {
+    if (domain === "implementation" || domain === "precheck" || domain === "verification") {
       const phaseScopes = (phaseIndex == null && !resolvedPhaseName)
         ? []
         : scopes.filter((s) => isCurrentPhaseScope(s.scope, { phaseIndex, phaseName: resolvedPhaseName }));
       let current = null;
       if (phaseScopes.length) current = phaseScopes;
-      else if (scopes.length === 1) current = scopes;
+      else if (scopes.length === 1 && ((phaseIndex == null && !resolvedPhaseName) || !/^task:(?:standalone|speckit):/.test(scopes[0].scope))) current = scopes;
       else if (phaseIndex == null) current = scopes.filter((s) => s.scope === "");
       if (current) {
         used = sumUsed(current);
@@ -2616,7 +3721,7 @@ export function extractEscalations({ state = null, events = [], phases = [] } = 
   const resolvePhaseNumber = (scope, phaseVal) => {
     if (phaseVal != null && Number.isFinite(Number(phaseVal))) return Number(phaseVal);
     if (typeof scope === "string") {
-      const m = scope.match(/phase-(\d+)/);
+      const m = scope.match(/phase[:-](\d+)/);
       if (m) return Number(m[1]) + 1;
       for (const p of phaseDefs) {
         if (p?.name && (scope === p.name || scope.endsWith(":" + p.name))) {
@@ -2676,6 +3781,10 @@ export function extractEscalations({ state = null, events = [], phases = [] } = 
         phase: resolvePhaseNumber(scope, entry.phase),
         at: entry.at,
         atTime,
+        failureClass: entry.failureClass ?? null,
+        apiErrorStatus: entry.apiErrorStatus ?? null,
+        apiErrorCode: entry.apiErrorCode ?? null,
+        reason: entry.reason ?? null,
       });
     }
   }
@@ -2714,6 +3823,9 @@ export function extractEscalations({ state = null, events = [], phases = [] } = 
       at: ev.at ?? stateBudget?.at,
       atTime,
       consecutive: ev.consecutive,
+      failureClass: ev.failureClass ?? null,
+      apiErrorStatus: ev.apiErrorStatus ?? null,
+      apiErrorCode: ev.apiErrorCode ?? null,
       reason: ev.reason,
     });
   }
@@ -2757,7 +3869,10 @@ export function findMatchingEscalation(run, escalations = []) {
     if (esc.role && esc.role !== role) continue;
     if (esc.phase != null && phase != null && esc.phase !== phase) continue;
     if (esc.phase != null && phase == null) continue;
-    if (esc.atTime > 0 && runTime > 0 && runTime < esc.atTime) continue;
+    if (esc.atTime > 0 && runTime > 0) {
+      const effectiveEscTime = (runTime % 1000 === 0) ? Math.floor(esc.atTime / 1000) * 1000 : esc.atTime;
+      if (runTime < effectiveEscTime) continue;
+    }
     if (!matchesModel(run, esc.to)) continue;
     matches.push(esc);
   }
@@ -2775,7 +3890,10 @@ export function formatEscalationReason(esc) {
   const arrow = fromDisplay && toDisplay ? `${fromDisplay} → ${toDisplay}` : (toDisplay || fromDisplay || "escalation");
 
   if (esc.source === "escalation_unavailable" || esc.unavailable) {
-    return `escalation model unavailable → back to ${toDisplay || toModel}`;
+    const why = esc.apiErrorCode || esc.reason || null;
+    const statusPrefix = esc.apiErrorStatus != null ? `${esc.apiErrorStatus} ` : "";
+    const detail = why ? ` (${statusPrefix}${why})` : (esc.apiErrorStatus != null ? ` (${esc.apiErrorStatus})` : "");
+    return `escalation model unavailable → back to ${toDisplay || toModel}${detail}`;
   }
 
   if (esc.source === "failure_budget" || esc.budget) {
@@ -2824,21 +3942,78 @@ export function findRunEscalationReason(run, model = null) {
   return matched ? formatEscalationReason(matched) : null;
 }
 
-export function buildReportModel({ state = null, runs = [], events = [], phases = [], policy = {}, layout = null, workflow = null, progress = [], gateLog = null, gateLogFile = null, gateResume = null, now = null, skill = null, command = null, missionFallback = null, ownerAlive, notRunText = "", isAlive, expectedGateTotal = null, expectedGateLabel = null, interruptedReason = null } = {}) {
+export function buildReportModel({ state = null, runs = [], events = [], eventsFile = null, phases = [], policy = {}, layout = null, workflow = null, progress = [], gateLog = null, gateLogFile = null, gateResume = null, now = null, skill = null, command = null, missionFallback = null, ownerAlive, notRunText = "", isAlive, expectedGateTotal = null, expectedGateLabel = null, interruptedReason = null } = {}) {
   const eventList = Array.isArray(events) ? events : [];
   const progressList = Array.isArray(progress) ? progress : [];
   const phaseDefs = normalizePhases(phases);
-  const escalations = extractEscalations({ state, events: eventList, phases: phaseDefs });
+
+  // Backlog #6c: single pass over eventList builds ordered per-builder slices
+  // with original source indices preserved.
+  const gateEvents = [];
+  const gateIndices = [];
+  const precheckEvents = [];
+  const precheckIndices = [];
+  const quickRecheckEvents = [];
+  const quickRecheckIndices = [];
+  const baselineEvents = [];
+  const verifierSkippedEvents = [];
+  const verifierSkippedIndices = [];
+  const browserStatusEvents = [];
+  const operatorEventList = [];
+  const escalationEventList = [];
+  const diffStatEntries = [];
+  const completedPhaseNumbers = new Set();
+  let hasGlobalPhaseComplete = false;
+  for (let i = 0; i < eventList.length; i++) {
+    const e = eventList[i];
+    if (!e || typeof e !== "object") continue;
+    const srcIdx = Number.isInteger(e._sourceIndex) ? e._sourceIndex : i;
+    const t = e.type;
+    if (t === "gate_start" || t === "gate_progress" || t === "gate_result" || t === "gate_classification") {
+      gateEvents.push(e);
+      gateIndices.push(srcIdx);
+    } else if (t === "precheck_start" || t === "precheck" || t === "precheck_dispatch") {
+      precheckEvents.push(e);
+      precheckIndices.push(srcIdx);
+    } else if (t === "gate_quick_recheck_start" || t === "gate_quick_recheck") {
+      quickRecheckEvents.push(e);
+      quickRecheckIndices.push(srcIdx);
+    } else if (t === "baseline_start" || t === "baseline_progress" || t === "baseline_result") {
+      baselineEvents.push(e);
+    } else if (t === "verifier_skipped") {
+      verifierSkippedEvents.push(e);
+      verifierSkippedIndices.push(srcIdx);
+    } else if (t === "browser_status") {
+      browserStatusEvents.push(e);
+    } else if (t === "operator") {
+      operatorEventList.push(e);
+    } else if (t === "model_escalation") {
+      escalationEventList.push(e);
+    } else if (t === "diff_stat") {
+      diffStatEntries.push({ e, index: srcIdx });
+    } else if (t === "phase_complete") {
+      if (e.phase == null) hasGlobalPhaseComplete = true;
+      else completedPhaseNumbers.add(Number(e.phase));
+    }
+  }
+
+  const escalations = extractEscalations({ state, events: escalationEventList, phases: phaseDefs });
 
   // Enrich every run once: disk extras, display model, provider trouble and
   // the "session k of N" scope label.
   const allowance = configuredBudgetValue(policy?.continuation_allowance);
+  const roleSessionAllowance = (role) => {
+    const capExtra = configuredBudgetValue(layout?.caps?.[role]?.extra_sessions ?? policy?.caps?.[role]?.extra_sessions);
+    if (capExtra !== null) return capExtra;
+    return allowance;
+  };
   const enrichedRuns = (Array.isArray(runs) ? runs : []).map((raw) => {
     const run = enrichRun(raw);
     run.displayModel = modelDisplay(run);
     run.providerTrouble = providerTroubleLabel(run.note);
     const k = Number(run.sessionNumber);
-    run.sessionLabel = Number.isInteger(k) && k > 0 ? (allowance !== null ? `session ${k} of ${allowance + 1}` : `session ${k}`) : null;
+    const roleAllowance = roleSessionAllowance(roleOf(run));
+    run.sessionLabel = Number.isInteger(k) && k > 0 ? (roleAllowance !== null ? `session ${k} of ${roleAllowance + 1}` : `session ${k}`) : null;
     const matchedEsc = findMatchingEscalation(run, escalations);
     if (matchedEsc) {
       run.escalationReason = formatEscalationReason(matchedEsc);
@@ -2880,14 +4055,17 @@ export function buildReportModel({ state = null, runs = [], events = [], phases 
     const withFlag = (Array.isArray(enrichedRuns) ? enrichedRuns : []).find((r) => typeof r?.ownerAlive === "boolean");
     if (withFlag) resolvedOwnerAlive = withFlag.ownerAlive === true;
   }
-  const operatorEvents = buildOperatorEvents(eventList);
-  const gates = buildGateEntries(eventList);
-  const prechecks = buildPrecheckEntries(eventList);
-  const baselineCheck = buildBaselineCheckModel(eventList, state);
+  const operatorEvents = buildOperatorEvents(operatorEventList);
+  const gates = buildGateEntries(gateEvents, { indices: gateIndices });
+  const prechecks = buildPrecheckEntries(precheckEvents, { indices: precheckIndices });
+  const quickRechecks = buildQuickRecheckEntries(quickRecheckEvents, { indices: quickRecheckIndices });
+  const verifierSkipped = buildVerifierSkippedEntries(verifierSkippedEvents, { indices: verifierSkippedIndices });
+  const browserStatuses = buildBrowserStatusEntries(browserStatusEvents);
+  const baselineCheck = buildBaselineCheckModel(baselineEvents, state);
   const effectiveState = (state?.mission && missionFallback && !sameMission(state.mission, missionFallback))
     ? { mission: missionFallback, phase: "idle", step: "idle" }
     : state;
-  const statusInfo = classifyStatus(effectiveState, { operatorEvents, runs: enrichedRuns, ownerAlive: resolvedOwnerAlive, isAlive, gates, prechecks, baselineCheck, interruptedReason });
+  const statusInfo = classifyStatus(effectiveState, { operatorEvents, runs: enrichedRuns, ownerAlive: resolvedOwnerAlive, isAlive, gates, prechecks, quickRechecks, baselineCheck, interruptedReason });
   const TERMINAL_MISSION_STATUSES = new Set(["COMPLETED", "ESCALATED", "STOPPED", "CANCELLED", "INTERRUPTED"]);
   if (resolvedOwnerAlive === false || TERMINAL_MISSION_STATUSES.has(statusInfo.status)) {
     for (const g of gates) {
@@ -2895,6 +4073,9 @@ export function buildReportModel({ state = null, runs = [], events = [], phases 
     }
     for (const p of prechecks) {
       if (p.status === "running") p.status = "interrupted";
+    }
+    for (const q of quickRechecks) {
+      if (q.status === "running") q.status = "interrupted";
     }
     if (baselineCheck && baselineCheck.status === "running") {
       baselineCheck.status = "interrupted";
@@ -2916,27 +4097,22 @@ export function buildReportModel({ state = null, runs = [], events = [], phases 
     ? layoutGateCommands.filter(Boolean).join(" && ")
     : (typeof layoutGateCommands === "string" ? layoutGateCommands : null);
   const gateCommand = gates.map((g) => g.command).filter(Boolean).pop() ?? layoutGateCommand ?? null;
+  // Backlog #9: a running gate that lists its commands names the one actually
+  // running, never the previous gate's last command.
+  for (const g of gates) {
+    if (g.status === "running" && !g.command && Array.isArray(g.commands) && g.commands.length) g.command = runningGateCommand(g);
+  }
   if (gateCommand) {
     for (const g of gates) {
       if (!g.command) g.command = gateCommand;
     }
   }
 
-  // Parsed diff_stat rows (watcher.md rule 13), each keeping its source index
-  // and recorded attempt.
-  const changedFiles = [];
-  eventList.forEach((e, index) => {
-    if (!e || e.type !== "diff_stat") return;
-    const parsed = parseDiffStat(e.stat);
-    changedFiles.push({
-      ...parsed,
-      index,
-      phase: e.phase ?? null,
-      attempt: Number.isFinite(Number(e.attempt)) ? Number(e.attempt) : null,
-      taskRef: e.taskRef ?? null,
-      at: e.at ?? null,
-    });
-  });
+  // Lazy diff_stat rows (watcher.md rule 13): keep their source index and
+  // recorded attempt without eagerly expanding per-file lists or building
+  // unused display strings on the Markdown render path.
+  const rawEventsFile = eventsFile ?? (Array.isArray(events) ? (events[RAW_EVENTS_FILE] ?? null) : null);
+  const changedFilesLoader = buildChangedFilesLoader(diffStatEntries, rawEventsFile);
 
   const phaseIndex = Number.isFinite(Number(state?.phaseIndex)) ? Number(state.phaseIndex) : null;
 
@@ -2957,6 +4133,7 @@ export function buildReportModel({ state = null, runs = [], events = [], phases 
   }
   defs.sort((a, b) => a.position - b.position);
 
+  const defByPosition = new Map(defs.map((d) => [d.position, d]));
   const phasesOut = defs.map((def) => {
     const phaseRuns = implementationRuns.filter((r) => phaseNumberOf(r) === def.position);
     const attempts = buildAttempts(phaseRuns);
@@ -2966,7 +4143,7 @@ export function buildReportModel({ state = null, runs = [], events = [], phases 
       name: def.name,
       tasks: def.tasks,
       done: def.done,
-      status: phaseStatus(def, phaseRuns, { state, phaseIndex, status: statusInfo.status }),
+      status: "not_started",
       attempts,
       runs: phaseRuns,
     };
@@ -2975,28 +4152,131 @@ export function buildReportModel({ state = null, runs = [], events = [], phases 
   // Place each gate in the attempt whose time window contains its START. Runs
   // keep their recorded attempt and every row in an attempt is ordered by its
   // start time (renderer). Then hang the gate and changed-file rows off each
-  // attempt.
+  // attempt, and derive attempt/phase statuses from the complete row + event set.
+  const gatesByPhase = groupByKey(gates, (g) => g.phase);
+  const prechecksByPhase = groupByKey(prechecks, (p) => p.phase);
+  const quickRechecksByPhase = groupByKey(quickRechecks, (q) => q.phase);
+  const verifierSkippedByPhase = groupByKey(verifierSkipped, (v) => v.phase);
+  const pendingConfirmPhaseKey = state?.phaseRelatedGate?.pendingConfirmation?.phaseKey ?? null;
   for (const phase of phasesOut) {
-    const phaseGates = gates.filter((g) => g.phase === phase.number);
-    const phasePrechecks = prechecks.filter((p) => p.phase === phase.number);
-    const phaseChanged = changedFiles.filter((d) => d.phase === phase.number);
+    const phaseGates = gatesByPhase.get(phase.number) || [];
+    const phasePrechecks = prechecksByPhase.get(phase.number) || [];
+    const phaseQuickRechecks = quickRechecksByPhase.get(phase.number) || [];
+    const phaseVerifierSkipped = verifierSkippedByPhase.get(phase.number) || [];
     for (const g of phaseGates) g.attempt = attemptForGateStart(g, phase.attempts);
     for (const p of phasePrechecks) p.attempt = attemptForGateStart(p, phase.attempts);
+    for (const q of phaseQuickRechecks) q.attempt = attemptForGateStart(q, phase.attempts);
+    for (const v of phaseVerifierSkipped) v.attempt = attemptForGateStart(v, phase.attempts);
     phase.gates = phaseGates;
     phase.prechecks = phasePrechecks;
-    phase.changedFiles = phaseChanged;
-    phase.changedFilesText = phaseChanged.length ? phaseChanged[phaseChanged.length - 1].text : null;
-    for (const attempt of phase.attempts) {
+    phase.quickRechecks = phaseQuickRechecks;
+    phase.verifierSkipped = phaseVerifierSkipped;
+    const phaseNum = phase.number;
+    Object.defineProperties(phase, {
+      changedFiles: {
+        enumerable: true,
+        configurable: true,
+        get() { return changedFilesLoader.getForPhase(phaseNum); },
+      },
+      changedFilesText: {
+        enumerable: true,
+        configurable: true,
+        get() {
+          const list = changedFilesLoader.getForPhase(phaseNum);
+          return list.length ? list[list.length - 1].text : null;
+        },
+      },
+    });
+
+    const phaseCompleteEvent = hasGlobalPhaseComplete || completedPhaseNumbers.has(phase.number);
+    const pendingConfirmation = typeof pendingConfirmPhaseKey === "string"
+      && pendingConfirmPhaseKey.endsWith(`:phase-${phase.number - 1}`);
+    const phaseCompleted = Boolean(phase.done || phaseCompleteEvent);
+
+    const gatesByAttempt = groupByKey(phaseGates, (g) => g.attempt);
+    const prechecksByAttempt = groupByKey(phasePrechecks, (p) => p.attempt);
+    const quickRechecksByAttempt = groupByKey(phaseQuickRechecks, (q) => q.attempt);
+    const verifierSkippedByAttempt = groupByKey(phaseVerifierSkipped, (v) => v.attempt);
+    phase.attempts.forEach((attempt, idx) => {
       attempt.carriedForward = (attempt.carriedForward || []).map((t) => displayCarriedTask(t, phase));
-      attempt.changedFiles = phaseChanged.filter((d) => (attempt.rawNumbers || [attempt.number]).includes(d.attempt));
-      attempt.changedFilesText = attempt.changedFiles.length ? attempt.changedFiles[attempt.changedFiles.length - 1].text : null;
-      attempt.gates = phaseGates.filter((g) => g.attempt === attempt.number);
-      attempt.prechecks = phasePrechecks.filter((p) => p.attempt === attempt.number);
-    }
+      const rawNums = attempt.rawNumbers || [attempt.number];
+      let cachedAttemptChanged = null;
+      const getAttemptChanged = () => {
+        if (cachedAttemptChanged === null) {
+          cachedAttemptChanged = changedFilesLoader.getForPhase(phaseNum).filter((d) => rawNums.includes(d.attempt));
+        }
+        return cachedAttemptChanged;
+      };
+      Object.defineProperties(attempt, {
+        changedFiles: {
+          enumerable: true,
+          configurable: true,
+          get: getAttemptChanged,
+        },
+        changedFilesText: {
+          enumerable: true,
+          configurable: true,
+          get() {
+            const list = getAttemptChanged();
+            return list.length ? list[list.length - 1].text : null;
+          },
+        },
+      });
+      attempt.gates = gatesByAttempt.get(attempt.number) || [];
+      attempt.prechecks = prechecksByAttempt.get(attempt.number) || [];
+      attempt.quickRechecks = quickRechecksByAttempt.get(attempt.number) || [];
+      attempt.verifierSkipped = verifierSkippedByAttempt.get(attempt.number) || [];
+      const isLastAttempt = idx === phase.attempts.length - 1;
+      attempt.result = attemptResult(attempt.runs, {
+        gates: attempt.gates,
+        prechecks: attempt.prechecks,
+        quickRechecks: attempt.quickRechecks,
+        verifierSkipped: attempt.verifierSkipped,
+        phaseCompleted: phaseCompleted || statusInfo.status === "COMPLETED",
+        pendingConfirmation: isLastAttempt && pendingConfirmation,
+      });
+    });
+
+    const def = defByPosition.get(phase.number) || {
+      number: phase.headingNumber,
+      position: phase.number,
+      name: phase.name,
+      tasks: phase.tasks,
+      done: phase.done,
+    };
+    phase.status = phaseStatus(def, phase.runs, {
+      state,
+      phaseIndex,
+      status: statusInfo.status,
+      gates: phaseGates,
+      prechecks: phasePrechecks,
+      quickRechecks: phaseQuickRechecks,
+      verifierSkipped: phaseVerifierSkipped,
+      phaseCompleted,
+      pendingConfirmation,
+    });
   }
 
   const planning = buildPlanningRuns(planningRuns, { status: statusInfo.status, phaseCount: phaseDefs.length, allRuns: enrichedRuns });
-  const finalReview = buildFinalReview(finalReviewRuns, { status: statusInfo.status, skipped: Boolean(state?.finalReviewSkipped) });
+  for (const round of planning.rounds || []) {
+    for (const rName of ["planner", "plan_reviewer"]) {
+      const group = (round.runs || []).filter((r) => roleOf(r) === rName);
+      if (group.length <= 1) continue;
+      const roleAllowance = roleSessionAllowance(rName);
+      group.forEach((r, idx) => {
+        if (!r.sessionLabel) {
+          const k = idx + 1;
+          r.sessionLabel = roleAllowance !== null ? `session ${k} of ${roleAllowance + 1}` : `session ${k}`;
+        }
+      });
+    }
+  }
+  const finalReviewResetByOperator = operatorEventList.some((e) => e && e.reason === "reset" && (
+    e.scope === "global"
+    || e.scope === "final-review"
+    || /^final(?:-fix)?:/.test(String(e.contScope ?? e.key ?? ""))
+  ));
+  const finalReview = buildFinalReview(finalReviewRuns, { status: statusInfo.status, skipped: Boolean(state?.finalReviewSkipped), resetByOperator: finalReviewResetByOperator });
 
   const mission = typeof state?.mission === "string" && state.mission ? state.mission : null;
   const framework = state?.planningDetection?.framework ?? state?.framework ?? null;
@@ -3062,20 +4342,20 @@ export function buildReportModel({ state = null, runs = [], events = [], phases 
   const currentPhaseStartedAt = currentPhaseStarts.length
     ? Math.min(...currentPhaseStarts)
     : (Number.isFinite(Date.parse(state?.phaseStartedAt ?? "")) ? Date.parse(state.phaseStartedAt) : null);
-  const operatorResetBudgetDomains = operatorResetDomains(eventList, {
+  const operatorResetBudgetDomains = operatorResetDomains(operatorEventList, {
     phaseIndex,
     phaseName: currentPhaseName,
     phaseStartedAt: currentPhaseStartedAt,
   });
 
-  return {
+  const model = {
     mission,
     framework,
     status: statusInfo.status,
     statusInfo,
     stopLine: statusInfo.stopLine,
     planningOnlyDone: statusInfo.planningOnlyDone === true,
-    stage: classifyStage(state, planning, phasesOut, finalReview, enrichedRuns, baselineCheck),
+    stage: classifyStage(state, planning, phasesOut, finalReview, enrichedRuns, baselineCheck, gates),
     baselineCheck,
     phaseIndex,
     phaseNumber: phaseIndex != null ? phaseIndex + 1 : null,
@@ -3098,9 +4378,12 @@ export function buildReportModel({ state = null, runs = [], events = [], phases 
     gateCommand,
     gates,
     prechecks,
-    changedFiles,
+    quickRechecks,
+    verifierSkipped,
+    browserStatuses,
+    browserStatus: browserStatuses.length ? browserStatuses[browserStatuses.length - 1] : null,
     operatorEvents,
-    eventsLine: operatorEvents.length ? operatorEvents.map((e) => e.text).join(" → ") : null,
+    eventsLine: formatEventsLine(operatorEvents),
     providerTrouble: enrichedRuns
       .filter((r) => r.providerTrouble)
       .map((r) => ({ run: r.id ?? r.dirName ?? null, label: r.providerTrouble })),
@@ -3114,10 +4397,11 @@ export function buildReportModel({ state = null, runs = [], events = [], phases 
     operatorDecisions: Array.isArray(state?.operatorDecisions) ? state.operatorDecisions : [],
     manualTasks: Array.isArray(state?.manualTasks) ? state.manualTasks : [],
     rateLimitWait: state?.rateLimitWait ?? null,
+    quotaWait: state?.quotaWait ?? null,
     networkWait: state?.networkWait ?? null,
     liveProgress: decodeLiveProgress({ events: eventList, progress: progressList, gateCommand, limit: 10 }),
     ownerAlive: resolvedOwnerAlive,
-    current: detectCurrent({ runs: enrichedRuns, gates, prechecks, baselineCheck, status: statusInfo.status, gateLog, gateLogFile, gateResume, expectedTotal: expectedGateTotal, expectedLabel: expectedGateLabel, gateCommand, isAlive: resolvedOwnerAlive === true ? undefined : isAlive, ownerAlive: resolvedOwnerAlive }),
+    current: detectCurrent({ runs: enrichedRuns, gates, prechecks, quickRechecks, baselineCheck, status: statusInfo.status, gateLog, gateLogFile, gateResume, expectedTotal: expectedGateTotal, expectedLabel: expectedGateLabel, gateCommand, isAlive: resolvedOwnerAlive === true ? undefined : isAlive, ownerAlive: resolvedOwnerAlive }),
     isAlive: resolvedOwnerAlive === true ? null : (typeof isAlive === "function" ? isAlive : null),
     planning,
     phases: phasesOut,
@@ -3129,6 +4413,12 @@ export function buildReportModel({ state = null, runs = [], events = [], phases 
     _extractedEscalations: escalations,
     notRunText: typeof notRunText === "string" ? notRunText : "",
   };
+  Object.defineProperty(model, "changedFiles", {
+    enumerable: true,
+    configurable: true,
+    get() { return changedFilesLoader.getAll(); },
+  });
+  return model;
 }
 
 // ── Mission 094 task 1.3 — PIPELINE STATE + PLANNING STAGE rendering ────────
@@ -3282,14 +4572,16 @@ function orchestratorSpan(entry, nowMs) {
 // plus GATE/PRECHECK orchestrator rows): the wall span runs from the first
 // row's start to the last row's end — gate time included — falling back to
 // the summed durations when no timestamps are recorded.
-export function rowsTimeSummary({ runs = [], gates = [], prechecks = [] } = {}, now = null) {
+export function rowsTimeSummary({ runs = [], gates = [], prechecks = [], quickRechecks = [] } = {}, now = null, events = null, idleTimeIndex = null) {
   const nowMs = typeof now === "number" ? now : Date.parse(now ?? "");
   const nowFinite = Number.isFinite(nowMs) ? nowMs : null;
   let agentsMs = 0;
   let gateMs = 0;
   let precheckMs = 0;
+  let quickRecheckMs = 0;
   const starts = [];
   const ends = [];
+  const spans = [];
   for (const run of Array.isArray(runs) ? runs : []) {
     if (!run) continue;
     const startMs = Date.parse(run.started_at ?? run.startedAt);
@@ -3303,13 +4595,38 @@ export function rowsTimeSummary({ runs = [], gates = [], prechecks = [] } = {}, 
     agentsMs += duration || 0;
     if (Number.isFinite(startMs)) starts.push(startMs);
     if (Number.isFinite(endMs)) ends.push(endMs);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) spans.push([startMs, endMs]);
   }
-  for (const gate of Array.isArray(gates) ? gates : []) {
+  const hasEvents = Array.isArray(events) && events.length > 0;
+  const stops = hasEvents ? (idleTimeIndex ? idleTimeIndex.stops : stopMarkerTimes(events)) : [];
+  const gateList = Array.isArray(gates) ? gates : [];
+  let gateStarts = null;
+  for (const gate of gateList) {
     const span = orchestratorSpan(gate, nowFinite);
     if (!span) continue;
+    // An interrupted gate recorded no duration: it ran until the orchestrator
+    // exited / escalated / was stopped (the next such marker), not to nothing.
+    if (gate.status === "interrupted" && !(span.duration > 0) && span.start != null) {
+      if (gateStarts === null) {
+        gateStarts = gateList
+          .map((g) => orchestratorSpan(g, nowFinite)?.start)
+          .filter((t) => Number.isFinite(t))
+          .sort((a, b) => a - b);
+      }
+      let nextStart = Infinity;
+      for (let i = 0; i < gateStarts.length; i++) {
+        if (gateStarts[i] > span.start) { nextStart = gateStarts[i]; break; }
+      }
+      let killedAt;
+      for (let i = 0; i < stops.length; i++) {
+        if (stops[i] > span.start) { killedAt = stops[i]; break; }
+      }
+      if (killedAt != null && killedAt < nextStart) { span.end = killedAt; span.duration = killedAt - span.start; }
+    }
     gateMs += span.duration || 0;
     if (span.start != null) starts.push(span.start);
     if (span.end != null) ends.push(span.end);
+    if (span.start != null && span.end != null && span.end > span.start) spans.push([span.start, span.end]);
   }
   for (const precheck of Array.isArray(prechecks) ? prechecks : []) {
     const span = orchestratorSpan(precheck, nowFinite);
@@ -3317,27 +4634,125 @@ export function rowsTimeSummary({ runs = [], gates = [], prechecks = [] } = {}, 
     precheckMs += span.duration || 0;
     if (span.start != null) starts.push(span.start);
     if (span.end != null) ends.push(span.end);
+    if (span.start != null && span.end != null && span.end > span.start) spans.push([span.start, span.end]);
   }
-  let wallMs = agentsMs + gateMs + precheckMs;
+  for (const recheck of Array.isArray(quickRechecks) ? quickRechecks : []) {
+    const span = orchestratorSpan(recheck, nowFinite);
+    if (!span) continue;
+    quickRecheckMs += span.duration || 0;
+    if (span.start != null) starts.push(span.start);
+    if (span.end != null) ends.push(span.end);
+    if (span.start != null && span.end != null && span.end > span.start) spans.push([span.start, span.end]);
+  }
+  let wallMs = agentsMs + gateMs + precheckMs + quickRecheckMs;
   if (starts.length && ends.length) {
     const span = Math.max(...ends) - Math.min(...starts);
     if (Number.isFinite(span) && span >= 0) wallMs = span;
   }
-  return { wallMs, agentsMs, gateMs, precheckMs };
+  const { waitMs, stoppedMs } = idleTimeSplit(spans, events, stops, idleTimeIndex?.waits ?? null);
+  return { wallMs, agentsMs, gateMs, precheckMs, quickRecheckMs, waitMs, stoppedMs };
+}
+
+// Times (ms, ascending) when the orchestrator stopped driving the mission:
+// an exit, an escalation or an operator stop.
+function stopMarkerTimes(events) {
+  const out = [];
+  for (const e of Array.isArray(events) ? events : []) {
+    if (!e) continue;
+    if (e.type === "orchestrator_exit" || (e.type === "operator" && (e.reason === "stop" || e.reason === "escalation"))) {
+      const at = Date.parse(e.at);
+      if (Number.isFinite(at)) out.push(at);
+    }
+  }
+  return out.sort((a, b) => a - b);
+}
+
+// An uncovered stretch with no recorded stop event counts as "stopped" once
+// it is this long (the orchestrator was not driving the phase).
+const STOPPED_GAP_MIN_MS = 10 * 60 * 1000;
+
+// Backlog #19: the time between the rows of a phase/attempt that no agent,
+// gate or precheck covers, split into `wait` (network / rate-limit waits, from
+// the operator network_wait events) and `stopped` (orchestrator not running:
+// from an exit / escalation / operator stop to the next row, or any other long
+// silent gap). Without events nothing is attributed, so the header keeps the
+// plain agents/precheck/gate split.
+function idleTimeSplit(spans, events, stops, precomputedWaits = null) {
+  const list = Array.isArray(events) ? events : [];
+  if (!list.length || !spans.length) return { waitMs: 0, stoppedMs: 0 };
+  const sorted = spans.slice().sort((a, b) => a[0] - b[0]);
+  const gaps = [];
+  let covered = sorted[0][1];
+  for (let i = 1; i < sorted.length; i++) {
+    const s = sorted[i][0];
+    const e = sorted[i][1];
+    if (s > covered) gaps.push([covered, s]);
+    if (e > covered) covered = e;
+  }
+  if (!gaps.length) return { waitMs: 0, stoppedMs: 0 };
+  let waits = precomputedWaits;
+  if (waits === null) {
+    waits = [];
+    for (const e of list) {
+      const at = Date.parse(e?.at);
+      if (!Number.isFinite(at)) continue;
+      if (e.type === "operator" && e.reason === "network_wait") {
+        const sec = Number(e.waitSec);
+        if (Number.isFinite(sec) && sec > 0) waits.push([at, at + sec * 1000]);
+      }
+      if (e.type === "operator" && e.reason === "network_down") {
+        const from = Date.parse(e.from);
+        if (Number.isFinite(from) && from < at) waits.push([from, at]);
+      }
+    }
+  }
+  let waitMs = 0;
+  let stoppedMs = 0;
+  for (const [gs, ge] of gaps) {
+    let stop = null;
+    for (let i = 0; i < stops.length; i++) {
+      const t = stops[i];
+      if (t >= gs && t < ge) { stop = t; break; }
+      if (t >= ge) break;
+    }
+    if (!waits.length) {
+      if (stop != null) stoppedMs += Math.max(0, ge - Math.max(gs, stop));
+      else if (ge - gs >= STOPPED_GAP_MIN_MS) stoppedMs += ge - gs;
+      continue;
+    }
+    // Free parts of the gap after taking out the (merged) network waits.
+    const inGap = waits.map(([s, e]) => [Math.max(s, gs), Math.min(e, ge)]).filter(([s, e]) => e > s).sort((a, b) => a[0] - b[0]);
+    const free = [];
+    let cursor = gs;
+    for (const [s, e] of inGap) {
+      if (s > cursor) free.push([cursor, s]);
+      if (e > cursor) { waitMs += e - Math.max(s, cursor); cursor = e; }
+    }
+    if (cursor < ge) free.push([cursor, ge]);
+    for (const [s, e] of free) {
+      if (stop != null) stoppedMs += Math.max(0, e - Math.max(s, stop));
+      else if (e - s >= STOPPED_GAP_MIN_MS) stoppedMs += e - s;
+    }
+  }
+  return { waitMs, stoppedMs };
 }
 
 // `1h10m (agents 26m · precheck 1m · gate 37m)` — wall time with its split;
 // the parenthetical is dropped when only one kind of row is present.
-export function phaseTimeText({ runs = [], gates = [], prechecks = [] } = {}, now = null) {
+export function phaseTimeText({ runs = [], gates = [], prechecks = [], quickRechecks = [] } = {}, now = null, events = null, idleTimeIndex = null) {
   const hasRuns = (Array.isArray(runs) ? runs : []).length > 0;
   const hasGates = (Array.isArray(gates) ? gates : []).length > 0;
   const hasPrechecks = (Array.isArray(prechecks) ? prechecks : []).length > 0;
-  if (!hasRuns && !hasGates && !hasPrechecks) return "";
-  const s = rowsTimeSummary({ runs, gates, prechecks }, now);
+  const hasQuickRechecks = (Array.isArray(quickRechecks) ? quickRechecks : []).length > 0;
+  if (!hasRuns && !hasGates && !hasPrechecks && !hasQuickRechecks) return "";
+  const s = rowsTimeSummary({ runs, gates, prechecks, quickRechecks }, now, events, idleTimeIndex);
   const parts = [];
   if (hasRuns) parts.push(`agents ${formatCompactDuration(s.agentsMs)}`);
   if (hasPrechecks) parts.push(`precheck ${formatCompactDuration(s.precheckMs)}`);
+  if (hasQuickRechecks) parts.push(`quick re-check ${formatCompactDuration(s.quickRecheckMs)}`);
   if (hasGates) parts.push(`gate ${formatCompactDuration(s.gateMs)}`);
+  if (s.waitMs >= 60000) parts.push(`wait ${formatCompactDuration(s.waitMs)}`);
+  if (s.stoppedMs >= 60000) parts.push(`stopped ${formatCompactDuration(s.stoppedMs)}`);
   const wall = formatCompactDuration(s.wallMs);
   return parts.length > 1 ? `${wall} (${parts.join(" · ")})` : wall;
 }
@@ -3348,6 +4763,7 @@ function phaseTimeRows(phase) {
     runs: Array.isArray(phase?.runs) ? phase.runs : [],
     gates: Array.isArray(phase?.gates) ? phase.gates : attempts.flatMap((a) => a?.gates || []),
     prechecks: Array.isArray(phase?.prechecks) ? phase.prechecks : attempts.flatMap((a) => a?.prechecks || []),
+    quickRechecks: Array.isArray(phase?.quickRechecks) ? phase.quickRechecks : attempts.flatMap((a) => a?.quickRechecks || []),
   };
 }
 
@@ -3558,11 +4974,17 @@ export function planningNote(run, model) {
     const notes = Array.isArray(run.notes) ? run.notes.length : 0;
     if (notes) parts.push(`notes: ${notes} minor`);
   }
+  // Backlog 24: a normal first session is noise; show the label only for session > 1 or a capped run.
+  const sessionNo = Number(/^session (\d+)/.exec(run?.sessionLabel || "")?.[1]);
+  const showSession = sessionNo > 1 || String(run?.status || "") === "capped";
+  if (run?.sessionLabel && showSession && (!noteText || !noteText.includes(run.sessionLabel))) {
+    parts.push(run.sessionLabel);
+  }
   const slowSnapshot = slowSnapshotNote(run);
   if (slowSnapshot) parts.push(slowSnapshot);
   const escReason = run?.escalationReason ?? (model ? findRunEscalationReason(run, model) : null);
   if (escReason) parts.push(escReason);
-  const failureReason = failureReasonText(run, model?.runs);
+  const failureReason = failureReasonText(run, model?.runs, getRunsByRoleTask(model?.runs, model));
   if (failureReason) parts.push(failureReason);
   const staleReason = statusReason(run);
   if (staleReason) parts.push(staleReason);
@@ -3900,11 +5322,11 @@ export function renderBaselineCheckStage(model) {
     }
     out.push(`  BASELINE CHECK: ${bc.failedCount} checks already fail before the mission starts (list below).`);
     if (bc.hasInfraFailure) {
-      out.push("    Fix them first, then run: ap run   (Recommended)");
+      out.push("    Fix them, commit the fixes, then run: ap run   (Recommended)");
       out.push("  Note: Infrastructure failure(s) detected — fix the environment/command first (cannot be accepted).");
     } else {
       out.push("  Choose one:");
-      out.push("    1) Fix them first, then run: ap run   (Recommended)");
+      out.push("    1) Fix them, commit the fixes, then run: ap run   (Recommended)");
       out.push("    2) Continue with the old failures: ap run --accept-baseline");
     }
     const fixPath = bc.fixPromptPath || (model?.mission ? `.autopilot/missions/${model.mission}/BASELINE-FIX.md` : null);
@@ -3933,9 +5355,14 @@ export function renderPlanningStage(model, { widths = null, collectRows = null, 
   const stageRuns = runs.filter((r) => !isPostImplementationInterruptedPlanningRun(r, model?.phases?.length, model?.runs));
   const price = sumPrice(stageRuns);
   const duration = sumDurationMs(stageRuns);
-  const roundsCount = rounds.length;
-  const revision = typeof planning.revision === "number" ? planning.revision : 0;
-  const maxRevisions = Number(model?.layout?.retries?.plan_revisions ?? model?.policy?.max_plan_revisions);
+  const roundsCount = rounds.filter((round) => (round.runs || []).some((r) => roleOf(r) === "plan_reviewer")).length;
+  const inSpecOnly = planning.revision == null && typeof planning.specRevision === "number";
+  const revision = inSpecOnly
+    ? planning.specRevision
+    : (typeof planning.revision === "number" ? planning.revision : 0);
+  const planMaxRevisions = Number(model?.layout?.retries?.plan_revisions ?? model?.policy?.max_plan_revisions);
+  const specMaxRevisions = Number(model?.layout?.retries?.spec_revisions ?? model?.policy?.max_spec_revisions);
+  const maxRevisions = inSpecOnly && Number.isFinite(specMaxRevisions) ? specMaxRevisions : planMaxRevisions;
 
   // Rule 7 (backlog #7): nothing is shown before it starts - a planning stage
   // with no runs renders nothing, so no `○ NOT STARTED` placeholder.
@@ -3997,11 +5424,12 @@ export function renderPlanningStage(model, { widths = null, collectRows = null, 
   rounds.forEach((round, i) => {
     let header = `  Round ${round.number}`;
     if (typeof round.revision === "number" && round.revision > 0) {
-      const max = Number.isFinite(maxRevisions) ? ` of ${maxRevisions}` : "";
       const standaloneSpec = runs.some((run) => run?.taskRef?.startsWith("standalone-spec-"));
       const ref = round.runs?.find((run) => run?.taskRef)?.taskRef ?? "";
       const gate = ref.startsWith("standalone-spec-") ? "spec/codemap"
         : (standaloneSpec && ref.startsWith("standalone-planning-") ? "plan/tasks" : round.gate);
+      const roundMax = (gate === "spec/codemap" && Number.isFinite(specMaxRevisions)) ? specMaxRevisions : planMaxRevisions;
+      const max = Number.isFinite(roundMax) ? ` of ${roundMax}` : "";
       const gatePrefix = gate ? `${gate} ` : "";
       header += ` (${gatePrefix}revision ${round.revision}${max})`;
     }
@@ -4027,9 +5455,30 @@ function currentRunLabel(text) {
   return `${text}:`.padEnd(CURRENT_RUN_LABEL_PAD) + " ";
 }
 
+function formatQuotaWaitStatus(w) {
+  if (!w || typeof w !== "object") return null;
+  if (w.next || w.adapter || w.model) {
+    const next = w.next
+      || (w.model ? canonicalModelId({ adapter: w.adapter || "", model: w.model }) : null)
+      || (w.adapter ? `${w.adapter}/default` : "unknown");
+    const time = w.time
+      || (w.resumeAt ? formatStamp(w.resumeAt).slice(11, 16) : null)
+      || (w.resetAt ? formatStamp(w.resetAt).slice(11, 16) : null);
+    const dur = w.duration
+      || (w.waitMs != null && Number.isFinite(Number(w.waitMs)) ? formatWaitDuration(Number(w.waitMs)) : null);
+    return `WAITING FOR QUOTA RESET · next: ${next}${time ? ` at ${time}` : ""}${dur ? ` (in ${dur})` : ""}`;
+  }
+  if (w.time) return `RUNNING · waiting for rate limit reset at ${w.time}`;
+  return null;
+}
+
 function statusText(model) {
+  if ((!model?.status || model.status === "RUNNING") && model?.networkWait?.down) return `NETWORK DOWN since ${formatStamp(model.networkWait.downSince).slice(11, 16)} — waiting (next check in ${model.networkWait.waitSec}s)`;
   if ((!model?.status || model.status === "RUNNING") && model?.networkWait?.role) return `RUNNING · waiting for network (${model.networkWait.elapsedMin}/${model.networkWait.maxWaitMin} min, retrying ${model.networkWait.role})`;
-  if ((!model?.status || model.status === "RUNNING") && model?.rateLimitWait?.time) return `RUNNING · waiting for rate limit reset at ${model.rateLimitWait.time}`;
+  const quotaStatus = (!model?.status || model.status === "RUNNING")
+    ? formatQuotaWaitStatus(model?.quotaWait || model?.rateLimitWait)
+    : null;
+  if (quotaStatus) return quotaStatus;
   if (model?.status && model.status !== "RUNNING") return model.stopLine || model.status;
   return model?.status || "RUNNING";
 }
@@ -4077,6 +5526,21 @@ function attemptText(attempt, model) {
   return `attempt ${attempt} of ${limit}`;
 }
 
+function finalGateRunningBeforeReview(model) {
+  const g = finalGateOf(model?.gates);
+  return Boolean(g && g.status === "running" && !(model?.finalReview?.runs?.length));
+}
+
+function formatFinalFixRoundPhrase(used, limit, { plural = false, afterReset = false } = {}) {
+  const noun = plural ? "fix rounds" : "fix round";
+  if (!(Number.isFinite(limit) && limit > 0)) return `${noun} ${used}`;
+  if (used > limit) {
+    const suffix = afterReset ? ", after reset" : "";
+    return plural ? `${noun} ${used} (limit ${limit}${suffix})` : `${noun} ${used} (limit ${limit}${suffix})`;
+  }
+  return `${noun} ${used} of ${limit}`;
+}
+
 export function stageText(model) {
   // Backlog #43: a finished mission has no current stage — the PIPELINE
   // STATE line reads `Stage: done` (never a stale phase/attempt or a
@@ -4096,8 +5560,9 @@ export function stageText(model) {
     const limit = Number(model?.policy?.final_review_fix_rounds);
     const used = Number(model?.finalReview?.fixRoundsUsed);
     if (Number.isFinite(limit) && limit > 0 && Number.isFinite(used) && used > 0) {
-      return `FINAL REVIEW · fix round ${used} of ${limit}`;
+      return `FINAL REVIEW · ${formatFinalFixRoundPhrase(used, limit, { afterReset: Boolean(model?.finalReview?.resetByOperator) })}`;
     }
+    if (finalGateRunningBeforeReview(model)) return "FINAL REVIEW (final gate)";
     return "FINAL REVIEW";
   }
   if (stage !== "IMPLEMENTATION") return "STARTING";
@@ -4159,8 +5624,7 @@ function missionDowntimeMs(model, start, end) {
     const at = Date.parse(run?.interrupted_at);
     if (Number.isFinite(at)) interruptions.push(at);
   }
-  for (const e of Array.isArray(model?.events) ? model.events : []) {
-    if (e?.type !== "orchestrator_exit") continue;
+  for (const e of getEventsByType(model?.events, model)?.get("orchestrator_exit") || []) {
     const at = Date.parse(e.at);
     if (Number.isFinite(at)) interruptions.push(at);
   }
@@ -4242,6 +5706,10 @@ function retriesText(model) {
   const implPart = formatBudgetOrFallback(model, "implementation", "implementation", "implementationFailureBudget");
   if (implPart) parts.push(implPart);
 
+  // precheck
+  const precheckPart = formatBudgetOrFallback(model, "precheck", "precheck", "precheckFailureBudget");
+  if (precheckPart) parts.push(precheckPart);
+
   // verification
   const verifPart = formatBudgetOrFallback(model, "verification", "verification", "verificationFailureBudget");
   if (verifPart) parts.push(verifPart);
@@ -4249,8 +5717,14 @@ function retriesText(model) {
   // final_review_fix_rounds — used = model.finalReview.fixRoundsUsed (0 when absent), limit from layout/policy
   const frLimit = layoutRetries?.final_review_fix_rounds ?? policy?.final_review_fix_rounds;
   if (frLimit !== undefined && frLimit !== null && Number.isFinite(Number(frLimit))) {
+    const frLimitNum = Number(frLimit);
     const frUsed = Number(model?.finalReview?.fixRoundsUsed) || 0;
-    parts.push(`final_review_fix_rounds=${frUsed}/${frLimit}`);
+    if (frLimitNum > 0 && frUsed > frLimitNum) {
+      const suffix = model?.finalReview?.resetByOperator ? ", after reset" : "";
+      parts.push(`final_review_fix_rounds=${frUsed} (limit ${frLimitNum}${suffix})`);
+    } else {
+      parts.push(`final_review_fix_rounds=${frUsed}/${frLimit}`);
+    }
   }
 
   // extra_sessions_per_task — limit only
@@ -4451,6 +5925,16 @@ function startedHeaderText(model) {
   return startFmt;
 }
 
+// `Browser:` header line (+ indented `fix:` line) from the latest
+// `browser_status` event; nothing before the first verifier check.
+function browserHeaderLines(model) {
+  const b = model?.browserStatus;
+  if (!b || typeof b.line !== "string") return [];
+  const lines = [label("Browser") + b.line];
+  if (b.fix) lines.push(" ".repeat(label("Browser").length) + `fix: ${b.fix}`);
+  return lines;
+}
+
 // `=== [<stamp> — ]PIPELINE STATE ===` block (watcher.md Sections): mission,
 // started, status, command, stage, retries, totals, caps, skill copy and the Events
 // line. No current-run detail leaks in here.
@@ -4465,6 +5949,7 @@ export function renderPipelineState(model, { stamp = null } = {}) {
     label("Status") + statusText(model),
     ...(commandLine ? [label("Command") + commandLine] : []),
     label("Stage") + stageText(model),
+    ...browserHeaderLines(model),
     label("Retries") + retriesText(model),
     label("Total") + totalText(model),
     label("Caps") + capsText(model),
@@ -4501,13 +5986,21 @@ export function highUsageText(run, model, { noteHint = null } = {}) {
   const caps = model?.policy?.caps && typeof model.policy.caps === "object" ? model.policy.caps : {};
   const cap = caps[roleOf(run)] || {};
   const limit = Number(cap.max_tokens ?? cap.maxTokens);
-  const used = Number(run?.usage?.priceWeighted);
-  if (!Number.isFinite(limit) || limit <= 0 || !Number.isFinite(used)) return null;
-  if (used / limit < 0.7) return null;
-  if (isFinalReviewCodeReviewerRow(run, noteHint)) {
-    return `⚠ high usage (${formatTokens(used)}; final review is turn-capped)`;
+  // Backlog #4: the cap is enforced on the largest single-turn context, not on
+  // the price-weighted total, so warn on that measure. No context data -> no claim.
+  let context = null;
+  for (const key of ["peakContext", "maxSingleTurnContext"]) {
+    const n = Number(run?.usage?.[key]);
+    if (Number.isFinite(n) && n > 0) { context = n; break; }
   }
-  return `⚠ high usage (${formatTokens(used)} of ${formatTokens(limit)} cap)`;
+  if (!Number.isFinite(limit) || limit <= 0 || context == null) return null;
+  if (context / limit < 0.7) return null;
+  if (isFinalReviewCodeReviewerRow(run, noteHint)) {
+    const weighted = Number(run?.usage?.priceWeighted);
+    const shown = Number.isFinite(weighted) ? weighted : context;
+    return `⚠ high usage (${formatTokens(shown)}; final review is turn-capped)`;
+  }
+  return `⚠ near cap (context ${formatTokens(context)} of ${formatTokens(limit)})`;
 }
 
 // Failure classes in plain lower words for the run NOTE (backlog #29). The
@@ -4533,6 +6026,7 @@ const FAILURE_CLASS_LABELS = {
   NETWORK_UNAVAILABLE: "network unavailable",
   RATE_LIMITED: "rate limited",
   AUTH_REQUIRED: "authentication required (log in)",
+  ACCOUNT_ACCESS_REFUSED: "account/subscription access refused",
   PROVIDER_ERROR: "provider error",
   IDLE_HANG: "idle hang",
   IMPLEMENTATION_REJECTED: "implementation rejected",
@@ -4557,32 +6051,35 @@ export function failureClassText(cls) {
 // name the fallback model the orchestrator switched to after a failure
 // (backlog #29). Returns null when there is no such run. The task scope must be
 // known (`taskRef`), so a run without one is never matched across tasks.
-function nextRunOf(run, runs) {
+function nextRunOf(run, runs, runsByRoleTask = null) {
   const taskRef = runRef(run);
   if (taskRef == null) return null;
   const role = roleOf(run);
   const start = Date.parse(run?.started_at ?? run?.startedAt);
   const phase = phaseNumberOf(run);
-  const candidates = (Array.isArray(runs) ? runs : [])
-    .filter((r) => r && r !== run)
-    .filter((r) => roleOf(r) === role && runRef(r) === taskRef)
-    .filter((r) => phase == null || phaseNumberOf(r) == null || phaseNumberOf(r) === phase)
-    .map((r) => ({ r, at: Date.parse(r.started_at ?? r.startedAt) }))
-    .filter((x) => Number.isFinite(x.at) && (!Number.isFinite(start) || x.at > start));
-  candidates.sort((a, b) => a.at - b.at);
-  return candidates.length ? candidates[0].r : null;
+  const index = runsByRoleTask || buildRunsByRoleTask(runs);
+  const bucket = index?.get(`${role}|${taskRef}`);
+  if (!bucket || !bucket.length) return null;
+  for (let i = 0; i < bucket.length; i++) {
+    const x = bucket[i];
+    if (x.r === run) continue;
+    if (Number.isFinite(start) && x.at <= start) continue;
+    if (phase != null && x.phase != null && x.phase !== phase) continue;
+    return x.r;
+  }
+  return null;
 }
 
 // The failure reason a FAILED/KILLED/INTERRUPTED row carries in its NOTE
 // (backlog #29): the failure class in plain lower words, plus `→ <model>` only
 // when the NEXT run of the same role and task uses a different model. Returns
 // null for any other status or when result.json carries no failure class.
-export function failureReasonText(run, runs) {
+export function failureReasonText(run, runs, runsByRoleTask = null) {
   const label = failureClassText(run?.failureClass);
   if (!label) return null;
   const status = String(run?.status || "").toLowerCase();
   if (!["failed", "killed", "interrupted"].includes(status)) return null;
-  const next = nextRunOf(run, runs);
+  const next = nextRunOf(run, runs, runsByRoleTask);
   const nextModel = next ? modelDisplay(next) : null;
   const ownModel = modelDisplay(run);
   if (nextModel && nextModel !== "-" && nextModel !== ownModel) return `${label} → ${nextModel}`;
@@ -4598,13 +6095,14 @@ function orchestratorKilledText(run, model) {
   if (!["interrupted", "killed"].includes(status)) return null;
   const reason = String(run?.interruption_reason ?? "");
   if (/sigterm|sigkill|stale|dead process|killed|orchestrat/i.test(reason)) return "orchestrator killed";
+  const exitEvents = getEventsByType(model?.events, model)?.get("orchestrator_exit");
+  if (!exitEvents || !exitEvents.length) return null;
   const start = Date.parse(run?.started_at ?? run?.startedAt);
   const end = Date.parse(run?.interrupted_at);
-  const next = nextRunOf(run, model?.runs);
+  const next = nextRunOf(run, model?.runs, getRunsByRoleTask(model?.runs, model));
   const nextStart = Date.parse(next?.started_at ?? next?.startedAt);
   if (Number.isFinite(start)) {
-    for (const e of Array.isArray(model?.events) ? model.events : []) {
-      if (e?.type !== "orchestrator_exit") continue;
+    for (const e of exitEvents) {
       const at = Date.parse(e.at);
       if (!Number.isFinite(at) || at < start) continue;
       if (Number.isFinite(end) && at > end + 60000) continue;
@@ -4628,13 +6126,15 @@ function sameRunScope(a, b) {
 function retryText(run, model) {
   const start = Date.parse(run?.started_at ?? run?.startedAt);
   if (!Number.isFinite(start)) return null;
-  const prior = (Array.isArray(model?.runs) ? model.runs : [])
-    .filter((r) => r && r !== run && sameRunScope(r, run))
-    .map((r) => ({ r, at: Date.parse(r.started_at ?? r.startedAt) }))
-    .filter((x) => Number.isFinite(x.at) && x.at < start)
-    .sort((a, b) => b.at - a.at);
-  if (!prior.length) return null;
-  const last = prior[0].r;
+  const key = `${roleOf(run)}|${runRef(run)}|${phaseNumberOf(run) ?? ""}|${String(run?.sessionNumber ?? "")}`;
+  const bucket = getRunsByScope(model?.runs, model)?.get(key);
+  if (!bucket || !bucket.length) return null;
+  let last = null;
+  for (let i = 0; i < bucket.length; i++) {
+    const x = bucket[i];
+    if (x.r !== run && x.at < start) { last = x.r; break; }
+  }
+  if (!last) return null;
   return ["interrupted", "killed"].includes(String(splitStatusLabel(last?.status).status || "").toLowerCase())
     && orchestratorKilledText(last, model)
     ? "retry"
@@ -4745,7 +6245,9 @@ export function implementationNote(run, model, noteHint = null) {
       parts.push(rerunReason);
     }
   }
-  if (run?.sessionLabel) parts.push(run.sessionLabel);
+  // Backlog 24: show the label only for session > 1 or a capped run.
+  const sessionNo = Number(/^session (\d+)/.exec(run?.sessionLabel || "")?.[1]);
+  if (run?.sessionLabel && (sessionNo > 1 || String(run?.status || "") === "capped")) parts.push(run.sessionLabel);
   const escReason = run?.escalationReason ?? (model ? findRunEscalationReason(run, model) : null);
   if (escReason) parts.push(escReason);
   const staleReason = statusReason(run);
@@ -4754,13 +6256,15 @@ export function implementationNote(run, model, noteHint = null) {
   // While the owner-dead label already says `orchestrator not running`, do not
   // repeat the same fact; the lasting reason takes over once it is alive.
   if (killedReason && killedReason !== staleReason && !/orchestrat/i.test(staleReason || "")) parts.push(killedReason);
-  const failureReason = failureReasonText(run, model?.runs);
+  const failureReason = failureReasonText(run, model?.runs, getRunsByRoleTask(model?.runs, model));
   if (failureReason) parts.push(failureReason);
   const retry = retryText(run, model);
   if (retry) parts.push(retry);
   if (run?.retryAfterEscalation) parts.push("retry after escalation");
   const high = highUsageText(run, model, { noteHint });
   if (high) parts.push(high);
+  const noBrowser = noteHint === "final review" ? null : browserCheckNoteTag(run, model);
+  if (noBrowser) parts.push(noBrowser);
   return parts.join(" · ");
 }
 
@@ -4796,20 +6300,73 @@ function gateCountsOf(gate) {
   const lf = gate.logFile ?? gate.log ?? gate.logPath ?? gate.path ?? gate.gateLog ?? null;
   if (typeof lf === "string" && lf) {
     try {
-      const text = fs.readFileSync(lf, "utf8");
-      const c = parseGateCountsFromLog(text);
+      const c = gateLogCounts(lf);
       if (c) return c;
     } catch {}
   }
   return null;
 }
+function gateEffectiveLabel(gate) {
+  if (!gate || typeof gate !== "object") return null;
+  if (gate.fullConfirmation === true) {
+    return formatFullConfirmationLabel(gate);
+  }
+  if (gate.relatedGate && typeof gate.relatedGate === "object") {
+    const carriedSuffix = formatRelatedAnchorSuffix(gate.relatedGate.carriedFrom);
+    const fileCount = Number.isFinite(Number(gate.relatedGate.fileCount))
+      ? Math.max(0, Math.floor(Number(gate.relatedGate.fileCount)))
+      : (Array.isArray(gate.relatedGate.files) ? gate.relatedGate.files.length : 0);
+    const base = gate.label || formatRelatedGateLabel(fileCount, {
+      pendingConfirmation: true,
+      dataFiles: gate.relatedGate.dataFiles ?? null,
+      pathReaders: gate.relatedGate.pathReaders ?? null,
+      pathReaderCount: gate.relatedGate.pathReaderCount ?? null,
+      sinceGreenCheckpoint: Boolean(gate.relatedGate.sinceGreenCheckpoint),
+    });
+    const greenSuffix = gate.relatedGate.sinceGreenCheckpoint ? " · since green checkpoint" : "";
+    const withCarried = carriedSuffix && !base.includes(carriedSuffix) ? `${base}${carriedSuffix}` : base;
+    return greenSuffix && !withCarried.includes(greenSuffix) ? `${withCarried}${greenSuffix}` : withCarried;
+  }
+  const fullReasonLabel = formatFullGateReasonLabel(gate.fullReason);
+  if (fullReasonLabel) {
+    return (gate.label && gate.label !== fullReasonLabel)
+      ? `${fullReasonLabel} · ${gate.label}`
+      : fullReasonLabel;
+  }
+  return gate.label || null;
+}
+
+function gateDocsOnlySkipPrefix(gate) {
+  if (!gate?.docsOnlySkip) return null;
+  return typeof gate.docsOnlySkip === "string"
+    ? `${DOCS_ONLY_SKIP_NOTE} (green ref ${gate.docsOnlySkip})`
+    : DOCS_ONLY_SKIP_NOTE;
+}
+
+function gateReusedPrefix(gate) {
+  if (gate?.reused !== true) return null;
+  const from = gate.reusedFrom;
+  const orig = from
+    ? ` — original run ${from.at ? formatStamp(from.at) : "?"}${from.durationMs != null ? `, ${formatClock(from.durationMs)}` : ""}`
+    : "";
+  return `REUSED (resume — no run)${orig}`;
+}
+
+export function gateRowLabel(gate) {
+  if (!gate || typeof gate !== "object") return null;
+  const parts = [
+    gateReusedPrefix(gate),
+    gateDocsOnlySkipPrefix(gate),
+    gateEffectiveLabel(gate),
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function gateRow(gate, model, task, tracker = null) {
   const running = gate.status === "running";
   const p = gate.progress || {};
   const cmd = gate.command ? ` (${gate.command})` : "";
-  const effectiveLabel = gate.fullConfirmation === true
-    ? formatFullConfirmationLabel(gate)
-    : (gate.label || (gate.relatedGate ? formatRelatedGateLabel(gate.relatedGate.fileCount ?? 0, { pendingConfirmation: true }) : null));
+  const effectiveLabel = gateEffectiveLabel(gate);
   const suiteLabel = effectiveLabel || "full test suite";
   let note;
   if (gate.status === "completed") {
@@ -4860,23 +6417,62 @@ export function gateRow(gate, model, task, tracker = null) {
   } else {
     note = `${suiteLabel}${cmd} · runs before verify`;
   }
-  if (gate.results?.length && (gate.commands?.length || gate.results.some(r => r.logFile || r.tail || r.exitCode != null))) {
+  if (gate.results?.length && (gate.commands?.length || gate.results.some(r => r.logFile || r.tail || r._hadTail || r.exitCode != null || r._summaryCounts !== undefined || r._summaryFailureLines !== undefined))) {
     const cmdText = gateCommandLines(gate.commands, gate.results).join(" · ");
     note = effectiveLabel ? `${effectiveLabel} · ${cmdText}` : cmdText;
   }
-  if (gate.docsOnlySkip) note = `${DOCS_ONLY_SKIP_NOTE} (green ref ${gate.docsOnlySkip}) · ${note}`;
-  if (gate.ok === false && gate.redGate?.classification) {
+  const docsSkipPrefix = gateDocsOnlySkipPrefix(gate);
+  if (docsSkipPrefix) note = `${docsSkipPrefix} · ${note}`;
+  const isExonerated = gate.redGate?.classification === "BASELINE_EXONERATED"
+    || gate.baselineExonerated === true
+    || hasLegacyBaselineExoneratedText(gate);
+  if (gate.ok === false && isExonerated) {
+    const flakyFromResults = Array.isArray(gate.results)
+      ? gate.results.flatMap((r) => (Array.isArray(r?.flakyFiles) ? r.flakyFiles : []))
+      : [];
+    const flakyFiles = Array.isArray(gate.redGate?.flakyFiles) && gate.redGate.flakyFiles.length
+      ? gate.redGate.flakyFiles
+      : (Array.isArray(gate.flakyFiles) && gate.flakyFiles.length ? gate.flakyFiles : flakyFromResults);
+    const preExistingCount = gate.redGate?.preExistingCount ?? gate.preExistingCount ?? null;
+    const header = formatExoneratedGateHeader({
+      reason: gate.redGate?.reason ?? gate.reason ?? null,
+      flakyFiles,
+      preExistingCount,
+      preExistingFailures: gate.redGate?.preExistingFailures ?? gate.preExistingFailures ?? null,
+      preExistingCheckCount: gate.redGate?.preExistingCheckCount ?? null,
+    });
+    note = note ? `${header} · ${note}` : header;
+  } else if (gate.ok === false && gate.redGate?.classification) {
     const header = gate.redGate.classification === "ISOLATED"
       ? "GATE FAIL — verification continued (isolated)"
-      : gate.redGate.classification === "BASELINE_EXONERATED"
-        ? "GATE FAIL — verification continued (pre-existing failures only)"
-        : `GATE FAIL — verification skipped (blocking: ${gate.redGate.reason || "unknown"})`;
+      : `GATE FAIL — verification skipped (blocking: ${gate.redGate.reason || "unknown"})`;
     note = note ? `${header} · ${note}` : header;
+  } else if (gate.ok === true) {
+    const flakyFromResults = Array.isArray(gate.results)
+      ? gate.results.flatMap((r) => (Array.isArray(r?.flakyFiles) ? r.flakyFiles : []))
+      : [];
+    if (flakyFromResults.length > 0) {
+      const header = formatExoneratedGateHeader({ flakyFiles: flakyFromResults, preExistingCount: 0 });
+      note = note ? `${header} · ${note}` : header;
+    }
+  }
+  if (gate.ok === false) {
+    const inventory = gate.results?.find(r => r.inventory?.artifactPath)?.inventory;
+    if (inventory) {
+      const counts = inventory.totals ? `${inventory.totals.failedFiles} failed files / ${inventory.totals.failedTests} failed tests` : `inventory incomplete: ${inventory.inventoryReason}`;
+      const artifact = `logs/${path.basename(inventory.artifactPath)}`;
+      note += ` · ${counts} · artifact: [${artifact}](${artifact})`;
+    }
   }
   let duration = gate.durationMs != null ? formatClock(gate.durationMs) : "-";
   if (running && model?.now && gate.at) {
     const live = durationCell({ status: "running", started_at: gate.at }, model.now);
     if (live !== "-") duration = live;
+  }
+  const reusedPrefix = gateReusedPrefix(gate);
+  if (reusedPrefix) {
+    note = `${reusedPrefix} · ${note}`;
+    duration = "-";
   }
   const capped = applyTaskCap(task ?? "-", note);
   return {
@@ -5000,6 +6596,100 @@ export function precheckRow(precheck, model, task, tracker = null) {
   };
 }
 
+function parseRecheckCount(v) {
+  if (v == null || v === "" || typeof v === "boolean") return null;
+  if (typeof v === "string" && !v.trim()) return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
+export function quickRecheckRow(recheck, model, task, tracker = null) {
+  const running = recheck.status === "running";
+  const sel = parseRecheckCount(recheck.selectedFileCount);
+  const fail = parseRecheckCount(recheck.failedFileCount);
+  const passedExplicit = parseRecheckCount(recheck.passedFileCount);
+  const logDisplay = formatQuickRecheckLogPath(recheck.logFile ?? null);
+  const logPart = logDisplay ? `log: [${logDisplay}](${logDisplay})` : null;
+  const primaryCmd = (Array.isArray(recheck.failedCommands) && recheck.failedCommands.length ? recheck.failedCommands[0] : null)
+    || recheck.command
+    || (Array.isArray(recheck.commands) && recheck.commands.length ? recheck.commands[0] : null);
+  const cmdLabel = primaryCmd ? shortenGateCommand(primaryCmd) : null;
+
+  const noteParts = [];
+  if (recheck.status === "completed") {
+    if (recheck.skipped === true) {
+      noteParts.push(recheck.reason ? `skipped: ${recheck.reason}` : "skipped");
+    } else if (recheck.ok === true) {
+      if (sel != null && sel > 0) {
+        const failedCount = fail != null ? fail : 0;
+        const passedCount = passedExplicit != null ? passedExplicit : Math.max(0, sel - failedCount);
+        noteParts.push(`${passedCount} passed / ${failedCount} failed (${sel} selected)`);
+      } else if (cmdLabel) {
+        noteParts.push(cmdLabel);
+      }
+      noteParts.push("subset check only");
+      if (logPart) noteParts.push(logPart);
+    } else {
+      if (fail != null && fail > 0 && sel != null && sel > 0) {
+        const passedCount = passedExplicit != null ? passedExplicit : Math.max(0, sel - fail);
+        noteParts.push(`${fail} failed / ${passedCount} passed (${sel} selected)`);
+      } else if (fail != null && fail > 0) {
+        noteParts.push(`${fail} failed ${fail === 1 ? "file" : "files"}`);
+      } else if (sel != null && sel > 0) {
+        noteParts.push(`${sel} selected`);
+      } else if (cmdLabel) {
+        noteParts.push(cmdLabel);
+      }
+      noteParts.push("returned to implementer");
+      if (logPart) noteParts.push(logPart);
+    }
+  } else if (running) {
+    if (sel != null && sel > 0) noteParts.push(`${sel} ${sel === 1 ? "file" : "files"} selected`);
+    else if (cmdLabel) noteParts.push(cmdLabel);
+    noteParts.push("running");
+    if (logPart) noteParts.push(logPart);
+  } else if (recheck.status === "interrupted") {
+    if (sel != null && sel > 0) noteParts.push(`${sel} selected`);
+    else if (cmdLabel) noteParts.push(cmdLabel);
+    noteParts.push("interrupted");
+    if (logPart) noteParts.push(logPart);
+  } else if (cmdLabel) {
+    noteParts.push(cmdLabel);
+  }
+  const note = noteParts.join(" · ");
+
+  let durationMs = recheck.durationMs;
+  if (
+    durationMs == null
+    && recheck.at
+    && recheck.resultAt
+    && (recheck.startIndex == null || recheck.resultIndex == null || recheck.startIndex !== recheck.resultIndex)
+  ) {
+    const startMs = Date.parse(recheck.at);
+    const endMs = Date.parse(recheck.resultAt);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+      durationMs = endMs - startMs;
+    }
+  }
+  let duration = durationMs != null ? formatClock(durationMs) : "-";
+  if (running && model?.now && recheck.at) {
+    const live = durationCell({ status: "running", started_at: recheck.at }, model.now);
+    if (live !== "-") duration = live;
+  }
+  const capped = applyTaskCap(task ?? "-", note);
+  return {
+    running,
+    task: capped.task,
+    role: "RECHECK (orchestrator)",
+    model: "-",
+    status: quickRecheckStatusText(recheck),
+    duration,
+    snapshot: "-", price: "-", tokens: "-", context: "-", turns: "-",
+    started: startedCell(recheck.at ? recheck.at : (recheck.resultAt ? recheck.resultAt : null), tracker, model?.missionStartedAt),
+    note: capped.note,
+  };
+}
+
 export function renderPrecheckErrors(precheck, { indent = "      " } = {}) {
   if (!precheck || precheck.status !== "completed" || precheck.ok !== false) return [];
   const targetByFile = new Map();
@@ -5054,6 +6744,26 @@ export function renderPrecheckErrors(precheck, { indent = "      " } = {}) {
 // start time, each in the attempt whose window contains that start. Each entry
 // carries its own run's findings so the renderer can hang the `findings →`
 // block directly under the row that produced it (bug c).
+export function verifierSkippedRow(entry, model, task, tracker = null) {
+  const files = Number.isFinite(Number(entry?.files)) ? Number(entry.files) : 0;
+  const base = entry?.reason && entry.reason !== "test_only_fix_after_confirmation_fail"
+    ? `${entry.reason} (${files} files)`
+    : `test-only fix after FULL CONFIRMATION FAIL (${files} files)`;
+  const note = entry?.verifierRunId ? `${base} · reused approval ${entry.verifierRunId}` : base;
+  const capped = applyTaskCap(task ?? "-", note);
+  return {
+    running: false,
+    task: capped.task,
+    role: "VERIFIER (skipped)",
+    model: "-",
+    status: "SKIPPED",
+    duration: "-",
+    snapshot: "-", price: "-", tokens: "-", context: "-", turns: "-",
+    started: startedCell(entry?.at ?? null, tracker, model?.missionStartedAt),
+    note: capped.note,
+  };
+}
+
 function attemptRows(attempt, model, phase, tracker = null) {
   const allRefs = phaseTaskRefs(phase);
   const range = taskRange(allRefs);
@@ -5079,11 +6789,21 @@ function attemptRows(attempt, model, phase, tracker = null) {
   for (const p of attempt.prechecks || []) {
     entries.push({ ts: Date.parse(p.at ?? p.resultAt) || 0, seq: entries.length, precheck: p, task: range ?? "-", extraNote: null, findings: [] });
   }
+  for (const q of attempt.quickRechecks || []) {
+    entries.push({ ts: Date.parse(q.at ?? q.resultAt) || 0, seq: entries.length, quickRecheck: q, task: range ?? "-", extraNote: null, findings: [] });
+  }
+  const lastGateBeforeConfirm = [...(attempt.gates || [])].reverse().find((g) => g.fullConfirmation !== true);
+  const fallbackVTs = lastGateBeforeConfirm ? (Date.parse(lastGateBeforeConfirm.resultAt ?? lastGateBeforeConfirm.at) || 0) : 0;
+  for (const v of attempt.verifierSkipped || []) {
+    entries.push({ ts: Date.parse(v.at) || fallbackVTs, seq: entries.length, verifierSkipped: v, task: range ?? "-", extraNote: null, findings: [] });
+  }
   entries.sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq));
   for (const e of entries) {
     if (e.run) e.row = implementationRow(e.run, model, { task: e.task, extraNote: e.extraNote, tracker });
     else if (e.gate) e.row = gateRow(e.gate, model, e.task, tracker);
     else if (e.precheck) e.row = precheckRow(e.precheck, model, e.task, tracker);
+    else if (e.quickRecheck) e.row = quickRecheckRow(e.quickRecheck, model, e.task, tracker);
+    else if (e.verifierSkipped) e.row = verifierSkippedRow(e.verifierSkipped, model, e.task, tracker);
   }
   return entries;
 }
@@ -5145,6 +6865,33 @@ function phaseFindingTasksRecord(model, phase) {
   return null;
 }
 
+function formatPlannedEntryReason(entry) {
+  if (!entry || typeof entry !== "object") return "planned";
+  const globLabel = (glob) => String(glob).split("/").filter((part) => part && !/[*?]/.test(part)).at(-1) || String(glob);
+  const globs = Array.isArray(entry.matchedGlobs) ? entry.matchedGlobs.filter(Boolean) : [];
+  const reasons = Array.isArray(entry.reasons)
+    ? entry.reasons
+    : (typeof entry.reason === "string" && entry.reason ? [entry.reason] : []);
+  const labels = [...new Set(globs.map(globLabel))];
+  if (reasons.includes("final_phase") && !labels.includes("final")) labels.push("final");
+  if (reasons.includes("periodic_cadence") && !labels.includes("periodic")) labels.push("periodic");
+  if (!labels.length && reasons.includes("risk_path")) labels.push("risk");
+  if (!labels.length && reasons.length) labels.push(...reasons);
+  return labels.length ? labels.join(", ") : "planned";
+}
+
+function fastGateScheduleLine(model) {
+  const fg = model?.state?.fastGate;
+  if (!fg || fg.cadence !== "risk_or_final") return null;
+  const line = typeof fg.plannedScheduleLine === "string" && fg.plannedScheduleLine.trim()
+    ? fg.plannedScheduleLine.trim()
+    : formatPlannedFullScheduleLine(Array.isArray(fg.plannedSchedule) ? fg.plannedSchedule : [], {
+        cadence: fg.cadence,
+        everyNPhases: Number.isFinite(Number(fg.everyNPhases)) ? Number(fg.everyNPhases) : 0,
+      });
+  return `  Fast gate:    ${line}`;
+}
+
 // The single `next:` line under the running phase's table (backlog #9): the
 // next implementation task, then the still-missing attempt steps in order
 // (phase review -> full test suite -> phase verify). Nothing is shown during
@@ -5154,7 +6901,46 @@ export function nextStepsLine(model, phase, attempt) {
   if (model?.stage !== "IMPLEMENTATION") return null;
   const current = model?.current;
   if (!current) return null;
-  if (current.role === "verifier") return null;
+  const fg = model?.state?.fastGate;
+  const isRiskOrFinal = fg?.cadence === "risk_or_final";
+  const plannedSchedule = isRiskOrFinal && Array.isArray(fg?.plannedSchedule) ? fg.plannedSchedule : [];
+  const curPhaseNum = phase?.headingNumber ?? phase?.number ?? model?.phaseNumber ?? null;
+  const curPhasePos = phase?.number ?? model?.phaseNumber ?? null;
+  const curPhaseIdx = curPhasePos != null ? curPhasePos - 1 : (Number.isInteger(model?.phaseIndex) ? model.phaseIndex : null);
+  const matchesPlanned = (e) => {
+    if (!e || typeof e !== "object") return false;
+    if (curPhaseIdx != null && Number.isInteger(e.phaseIndex)) {
+      return e.phaseIndex === curPhaseIdx;
+    }
+    if (curPhaseNum != null && e.phaseNumber === curPhaseNum) return true;
+    if (curPhasePos != null && e.phaseNumber === curPhasePos) return true;
+    return false;
+  };
+  const currentPlannedEntry = isRiskOrFinal ? (plannedSchedule.find(matchesPlanned) ?? null) : null;
+  const nextPlannedEntry = isRiskOrFinal && !currentPlannedEntry
+    ? (plannedSchedule.find((e) => {
+        if (!e || typeof e !== "object") return false;
+        if (curPhaseIdx != null && Number.isInteger(e.phaseIndex)) return e.phaseIndex > curPhaseIdx;
+        if (curPhaseNum != null && Number.isFinite(Number(e.phaseNumber))) return Number(e.phaseNumber) > Number(curPhaseNum);
+        return false;
+      }) ?? null)
+    : null;
+  const allRuns = attempt?.runs || [];
+  const allGates = attempt?.gates || [];
+  const runStart = (r) => Date.parse(r?.started_at ?? r?.startedAt);
+  // A failed gate only starts a new pipeline once an implementer actually returns.
+  const retryAfter = allGates.reduce((latest, g) => {
+    const end = Date.parse(g?.resultAt ?? g?.at);
+    if (g?.status === "completed" && g.ok === false && !isGatePassing(g)
+      && Number.isFinite(end) && allRuns.some((r) => roleOf(r) === "implementer" && runStart(r) > end)) {
+      return Math.max(latest, end);
+    }
+    return latest;
+  }, 0);
+  const runs = retryAfter ? allRuns.filter((r) => runStart(r) > retryAfter) : allRuns;
+  const gates = retryAfter ? allGates.filter((g) => Date.parse(g.at ?? g.resultAt) > retryAfter) : allGates;
+  const hasFullGate = gates.some((g) => g && (g.fullConfirmation === true || (!g.relatedGate && !g.docsOnlySkip)));
+  if (current.role === "verifier" && (!isRiskOrFinal || !currentPlannedEntry || hasFullGate)) return null;
   const parts = [];
   if (current.kind === "run" && current.role === "implementer" && current.taskRef) {
     const refs = (phase?.tasks || []).length ? phaseTaskDisplayRefs(phase) : phaseTaskRefs(phase);
@@ -5181,7 +6967,7 @@ export function nextStepsLine(model, phase, attempt) {
         }
         remainingToRun = refs.slice(i + 1).filter((ref) => affectedRefs.has(ref));
       } else {
-        const carriedSet = attemptCarriedTasks(attempt, phase);
+        const carriedSet = attemptCarriedTasks(retryAfter ? { runs } : attempt, phase);
         remainingToRun = refs.slice(i + 1).filter((ref) => !carriedSet.has(ref));
       }
 
@@ -5192,12 +6978,24 @@ export function nextStepsLine(model, phase, attempt) {
       }
     }
   }
-  const runs = attempt?.runs || [];
   if (!runs.some((r) => roleOf(r) === "code_reviewer")) parts.push("phase review");
-  if (!(attempt?.gates || []).length) parts.push("full test suite");
-  if (!runs.some((r) => roleOf(r) === "verifier")) parts.push("phase verify");
+  if (!gates.length) parts.push(isRiskOrFinal ? "related gate" : "full test suite");
+  const hasVerifierOrSkipped = runs.some((r) => roleOf(r) === "verifier")
+    || (attempt?.verifierSkipped || []).some((v) => !retryAfter || Date.parse(v.at) > retryAfter)
+    || gates.some((g) => g.fullConfirmation === true);
+  if (!hasVerifierOrSkipped) parts.push("phase verify");
+  if (isRiskOrFinal && currentPlannedEntry && !hasFullGate) {
+    parts.push(`FULL (${formatPlannedEntryReason(currentPlannedEntry)})`);
+  }
   if (!parts.length) return null;
-  return `next: ${parts.join(" → ")}`;
+  let suffix = "";
+  if (isRiskOrFinal && !currentPlannedEntry && nextPlannedEntry) {
+    const nextNum = nextPlannedEntry.phaseNumber ?? (Number.isInteger(nextPlannedEntry.phaseIndex) ? nextPlannedEntry.phaseIndex + 1 : null);
+    if (nextNum != null) {
+      suffix = ` (next planned FULL: P${nextNum} · ${formatPlannedEntryReason(nextPlannedEntry)})`;
+    }
+  }
+  return `next: ${parts.join(" → ")}${suffix}`;
 }
 
 // The mission-wide task refs in phase order (final-review task range).
@@ -5222,7 +7020,7 @@ function phaseHeader(phase, model) {
   const total = Array.isArray(model?.phases) ? model.phases.length : 0;
   const name = stripPhasePrefix(phase.name);
   const head = `  Phase ${phaseNumberLabel(phase.headingNumber, phase.number, total)}${name ? ` — ${name}` : ""}`;
-  const timeText = phaseTimeText(phaseTimeRows(phase), model?.now);
+  const timeText = phaseTimeText(phaseTimeRows(phase), model?.now, model?.events, model?.[RENDER_INDEXES]?.idleTimeIndex ?? null);
   if (phase.status === "passed") {
     if (!(phase.runs || []).length) return `${head}  ✓ PASSED`;
     return `${head}  ✓ PASSED · ${formatTokens(sumPrice(phase.runs))} · ${timeText || formatClock(sumDurationMs(phase.runs))}`;
@@ -5253,8 +7051,10 @@ function phaseHeader(phase, model) {
 function attemptHeader(attempt, phase, index, model, isLast = false) {
   const price = sumPrice(attempt.runs || []);
   const timeText = phaseTimeText(
-    { runs: attempt.runs || [], gates: attempt.gates || [], prechecks: attempt.prechecks || [] },
+    { runs: attempt.runs || [], gates: attempt.gates || [], prechecks: attempt.prechecks || [], quickRechecks: attempt.quickRechecks || [] },
     model?.now,
+    model?.events,
+    model?.[RENDER_INDEXES]?.idleTimeIndex ?? null,
   );
   const withTime = (base) => (timeText ? `${base} · ${timeText}` : base);
   if (attempt.result === "DENIED") {
@@ -5300,7 +7100,7 @@ function restoreGlobalFindingNumbers(attempt, previousAttempt) {
     const reason = run.reason.replace(/review findings? F\d+(?:, F\d+)*(?: \(\+\d+\))?/, `review finding${ids.length === 1 ? "" : "s"} ${ids.slice(0, 3).join(", ")}${suffix}`);
     return { ...run, reason };
   });
-  return { ...attempt, runs };
+  return Object.create(attempt, { runs: { value: runs, enumerable: true, configurable: true, writable: true } });
 }
 
 // `=== IMPLEMENTATION STAGE ===` with one block per phase: a `✓/●/○` header
@@ -5316,6 +7116,16 @@ export function renderImplementationStage(model, { widths = null, collectRows = 
   if (!started.length) return "";
   const dayTracker = tracker || { lastDay: dateDay(model?.missionStartedAt) };
   const out = ["=== IMPLEMENTATION STAGE ==="];
+  const fgLine = fastGateScheduleLine(model);
+  if (fgLine) out.push(fgLine);
+  const isRiskOrFinal = model?.state?.fastGate?.cadence === "risk_or_final";
+  if (isRiskOrFinal && Array.isArray(model?.state?.fastGate?.corruptManifestWarnings) && model.state.fastGate.corruptManifestWarnings.length) {
+    const warnings = model.state.fastGate.corruptManifestWarnings
+      .map((w) => (w?.file ? `${w.file}${w.reason ? ` (${w.reason})` : ""}` : null))
+      .filter(Boolean)
+      .join(", ");
+    if (warnings) out.push(`  ⚠ Corrupt checkpoint manifest(s): ${warnings}`);
+  }
   started.forEach((phase, phaseIndex) => {
     // Backlog #35e: the first phase header follows the section header with no
     // blank line; the blank line separates later phases from their predecessor.
@@ -5330,6 +7140,7 @@ export function renderImplementationStage(model, { widths = null, collectRows = 
     const tableIndent = showAttemptHeaders ? "      " : "    ";
     const detailIndent = showAttemptHeaders ? "        " : "      ";
     const passIndex = attempts.findIndex((a) => a.result === "PASS");
+    let emittedNext = false;
     attempts.forEach((attempt, i) => {
       const isLast = i === attempts.length - 1;
       const findingsPassed = phase.status === "passed" || (passIndex !== -1 && i <= passIndex);
@@ -5392,10 +7203,30 @@ export function renderImplementationStage(model, { widths = null, collectRows = 
           // Table -> one blank line -> `next:` (last line under the running phase).
           out.push("");
           out.push(`${tableIndent}${nextLine}`);
+          emittedNext = true;
           return;
         }
       }
     });
+    if (!emittedNext && isRiskOrFinal) {
+      const cpEvents = getEventsByType(model?.events, model)?.get("fast_gate_checkpoint") || [];
+      let cpEvent = null;
+      for (let i = cpEvents.length - 1; i >= 0; i--) {
+        if (Number(cpEvents[i]?.phase) === phase.number) { cpEvent = cpEvents[i]; break; }
+      }
+      if (cpEvent) {
+        const reason = typeof cpEvent.reason === "string" && cpEvent.reason.trim() ? cpEvent.reason.trim() : null;
+        const globs = cpEvent.fullConfirmed === true && Array.isArray(cpEvent.matchedRiskGlobs) && cpEvent.matchedRiskGlobs.length
+          ? `risk=${cpEvent.matchedRiskGlobs.join(", ")}`
+          : null;
+        const digest = typeof cpEvent.treeDigest === "string" && cpEvent.treeDigest.trim()
+          ? `treeDigest=${cpEvent.treeDigest.trim().slice(0, 12)}`
+          : null;
+        const status = cpEvent.fullConfirmed === true ? "FULL confirmed" : "skipped FULL";
+        const detail = [reason, globs, digest].filter(Boolean).join(" · ");
+        out.push(`    fast-gate → ${status}${detail ? ` (${detail})` : ""}`);
+      }
+    }
     if (model?.stage === "IMPLEMENTATION" && phase.number === model?.phaseNumber && phase.status === "in_progress" && model.notRunText) {
       out.push("");
       for (const line of model.notRunText.split("\n")) {
@@ -5422,7 +7253,9 @@ export function renderFinalReviewStage(model, { widths = null, collectRows = nul
   // stage starts - no `○ NOT STARTED` placeholder while implementation runs.
   if (fr.status === "not_started" && !runs.length && !finalGates.length) return "";
 
-  const fixRoundsUsed = (fr.rounds || []).filter((r) => (r.runs || []).some((x) => IMPLEMENTATION_ROLES.has(roleOf(x)))).length;
+  const fixRoundsUsed = (fr.rounds || []).filter(isFinalReviewFixRound).length;
+  const afterReset = Boolean(fr.resetByOperator);
+  const fixText = ` (${formatFinalFixRoundPhrase(fixRoundsUsed, limit, { plural: true, afterReset })})`;
   let head;
   if (fr.status === "passed") {
     const ends = runs
@@ -5435,7 +7268,6 @@ export function renderFinalReviewStage(model, { widths = null, collectRows = nul
       const last = ends.reduce((max, e) => (e.at > max.at ? e : max), ends[0]);
       atText = ` at ${formatStamp(last.stamp)}`;
     }
-    const fixText = limit ? ` (fix rounds ${fixRoundsUsed} of ${limit})` : ` (fix rounds ${fixRoundsUsed})`;
     head = `=== FINAL REVIEW STAGE ===  ✓ PASSED${atText} · ${formatTokens(sumPrice(runs))} · ${stageSpanClock(runs)}${fixText}`;
   } else {
     const terminal = terminalStageMarker(fr.status, sumPrice(runs));
@@ -5443,7 +7275,7 @@ export function renderFinalReviewStage(model, { widths = null, collectRows = nul
       head = `=== FINAL REVIEW STAGE ===  ${terminal.marker}${terminal.detail}`;
     } else if (fr.status === "in_progress" || runs.some(isRunning)) {
       if (model?.status === "COMPLETED") {
-        head = `=== FINAL REVIEW STAGE ===  ✓ PASSED · ${formatTokens(sumPrice(runs))} · ${stageSpanClock(runs)}${limit ? ` (fix rounds ${fixRoundsUsed} of ${limit})` : ` (fix rounds ${fixRoundsUsed})`}`;
+        head = `=== FINAL REVIEW STAGE ===  ✓ PASSED · ${formatTokens(sumPrice(runs))} · ${stageSpanClock(runs)}${fixText}`;
       } else {
         head = `=== FINAL REVIEW STAGE ===  ● IN PROGRESS · ${formatTokens(sumPrice(runs))} so far`;
       }
@@ -5455,9 +7287,39 @@ export function renderFinalReviewStage(model, { widths = null, collectRows = nul
   const range = missionTaskRange(model);
   const allRefs = missionTaskRefs(model);
   const hasImplRounds = (fr.rounds || []).some((r) => (r.runs || []).some((x) => IMPLEMENTATION_ROLES.has(roleOf(x))));
+  // Backlog #10: a "final gate" run that started after a fix round began is the
+  // gate re-run following that fix, so it is shown inside that fix round (time
+  // order: gate -> fix round -> gate) instead of above it.
+  const gateTs = (g) => Date.parse(g.at ?? g.resultAt) || 0;
+  const fixStartTs = (round) => Math.min(...(round.runs || []).filter((x) => IMPLEMENTATION_ROLES.has(roleOf(x))).map((x) => Date.parse(x.started_at ?? x.startedAt) || 0));
+  const fixRoundStarts = (fr.rounds || []).map((r) => ((r.runs || []).some((x) => IMPLEMENTATION_ROLES.has(roleOf(x))) ? fixStartTs(r) : null));
+  const firstFixStart = fixRoundStarts.filter((t) => t != null && t > 0).reduce((m, t) => Math.min(m, t), Infinity);
+  const labelledFinalGates = hasImplRounds ? finalGates.filter((g) => g.label === "final gate") : finalGates;
   const preReviewFinalGates = hasImplRounds
-    ? finalGates.filter((g) => g.label === "final gate")
+    ? labelledFinalGates.filter((g) => !(gateTs(g) > firstFixStart))
     : finalGates;
+  const gatesAfterFix = hasImplRounds ? labelledFinalGates.filter((g) => gateTs(g) > firstFixStart) : [];
+  const gatesForFixRound = (roundIndex) => {
+    const start = fixRoundStarts[roundIndex];
+    if (start == null) return [];
+    const nextStart = fixRoundStarts.slice(roundIndex + 1).find((t) => t != null);
+    return gatesAfterFix.filter((g) => gateTs(g) >= start && (nextStart == null || gateTs(g) < nextStart));
+  };
+  const failedGateCommand = (g) => {
+    const failed = (g.results || []).find((x) => x && x.ok === false);
+    return failed?.command ?? g.command ?? g.commands?.[0] ?? null;
+  };
+  // What triggered the fix round: a failed final gate (no reviewer ran in this round) or review findings.
+  const fixTrigger = (roundIndex, hadReviewers) => {
+    if (hadReviewers) return " — final review findings";
+    const start = fixRoundStarts[roundIndex] ?? 0;
+    const failedGate = labelledFinalGates
+      .filter((g) => gateTs(g) <= start && g.status !== "running" && g.ok === false && !isGatePassing(g))
+      .sort((x, y) => gateTs(y) - gateTs(x))[0];
+    if (!failedGate) return "";
+    const cmd = failedGateCommand(failedGate);
+    return cmd ? ` — final gate failed (${cmd})` : " — final gate failed";
+  };
   const fixRoundFinalGates = hasImplRounds
     ? finalGates.filter((g) => g.label !== "final gate")
     : [];
@@ -5477,15 +7339,22 @@ export function renderFinalReviewStage(model, { widths = null, collectRows = nul
     out.push("  Final gate");
     out.push(...renderRows(preReviewFinalGates.map((g) => gateRow(g, model, range ?? "-", dayTracker)), { widths, collectRows }));
   }
-  let fix = 0;
+  let reviewFix = 0;
+  let gateFix = 0;
+  let reviewRoundNo = 0;
   (fr.rounds || []).forEach((round, roundIndex) => {
     const reviewers = (round.runs || []).filter((r) => REVIEW_ROLES.has(roleOf(r)));
     const implRuns = (round.runs || []).filter((r) => IMPLEMENTATION_ROLES.has(roleOf(r)));
-    out.push(`  Round ${round.number}`);
-    out.push(...renderRows(reviewers.map((r) => {
-      const scoped = scopeOf(r);
-      return implementationRow(r, model, { task: scoped.task, extraNote: scoped.notePart, noteHint: "final review", tracker: dayTracker });
-    }), { widths, collectRows }));
+    // Backlog #10: a review round exists only once a reviewer ran in it (a fix
+    // pass that follows a failed final gate has no review round of its own).
+    if (reviewers.length) {
+      reviewRoundNo += 1;
+      out.push(`  Round ${reviewRoundNo}`);
+      out.push(...renderRows(reviewers.map((r) => {
+        const scoped = scopeOf(r);
+        return implementationRow(r, model, { task: scoped.task, extraNote: scoped.notePart, noteHint: "final review", tracker: dayTracker });
+      }), { widths, collectRows }));
+    }
     const findingsPassed = fr.status === "passed" || (fr.rounds || []).slice(roundIndex + 1).some(roundApproved);
     if (!findingsPassed) {
       for (const r of reviewers) {
@@ -5496,14 +7365,22 @@ export function renderFinalReviewStage(model, { widths = null, collectRows = nul
       }
     }
     if (implRuns.length) {
-      fix += 1;
-      out.push(limit ? `  Fix round ${fix} of ${limit}` : `  Fix round ${fix}`);
+      let heading;
+      if (reviewers.length > 0) {
+        reviewFix += 1;
+        const phrase = formatFinalFixRoundPhrase(reviewFix, limit, { afterReset });
+        heading = `  ${phrase[0].toUpperCase()}${phrase.slice(1)}`;
+      } else {
+        gateFix += 1;
+        heading = (limit && gateFix <= limit) ? `  Fix round ${gateFix} of ${limit}` : `  Fix round ${gateFix}`;
+      }
+      out.push(heading + fixTrigger(roundIndex, reviewers.length > 0));
       const entries = [
         ...implRuns.map((r) => {
           const scoped = scopeOf(r);
           return { ts: Date.parse(r.started_at ?? r.startedAt) || 0, seq: 0, run: r, task: scoped.task, extraNote: scoped.notePart };
         }),
-        ...fixRoundFinalGates.map((g) => ({ ts: Date.parse(g.at ?? g.resultAt) || 0, seq: 1, gate: g, task: range ?? "-", extraNote: null })),
+        ...[...fixRoundFinalGates, ...gatesForFixRound(roundIndex)].map((g) => ({ ts: Date.parse(g.at ?? g.resultAt) || 0, seq: 1, gate: g, task: range ?? "-", extraNote: null })),
       ];
       entries.sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq));
       for (const e of entries) {
@@ -5550,8 +7427,10 @@ export function currentStageText(model) {
   if (stage === "FINAL REVIEW") {
     const limit = Number(model?.policy?.final_review_fix_rounds);
     const used = Number(model?.finalReview?.fixRoundsUsed);
-    let text = "FINAL REVIEW";
-    if (Number.isFinite(limit) && limit > 0 && Number.isFinite(used) && used > 0) text += ` · fix round ${used} of ${limit}`;
+    let text = finalGateRunningBeforeReview(model) ? "FINAL REVIEW (final gate)" : "FINAL REVIEW";
+    if (Number.isFinite(limit) && limit > 0 && Number.isFinite(used) && used > 0) {
+      text += ` · ${formatFinalFixRoundPhrase(used, limit, { afterReset: Boolean(model?.finalReview?.resetByOperator) })}`;
+    }
     return text;
   }
   const phase = model?.phaseNumber;
@@ -5601,6 +7480,19 @@ function currentPidAlive(current, model) {
   return undefined;
 }
 
+function currentGateRunLabel(current) {
+  if (current?.kind === "baseline") {
+    return `BASELINE (orchestrator, no agent) · check ${current.checkNumber} of ${current.checkTotal} · ${current.checkKind}`;
+  }
+  const gateLike = current && typeof current === "object"
+    ? (current.status ? current : { ...current, status: "running" })
+    : null;
+  const label = gateRowLabel(gateLike);
+  return label
+    ? `GATE (orchestrator, no agent) · ${label}`
+    : "GATE (orchestrator, no agent)";
+}
+
 export function renderCurrentRun(model) {
   const current = model?.current;
   if (!current) return "";
@@ -5610,9 +7502,12 @@ export function renderCurrentRun(model) {
 
   if (current.kind === "precheck") {
     out.push(currentRunLabel("stage") + currentStageText(model));
-    const cmd = current.command || (Array.isArray(current.commands) && current.commands[0]) || "(orchestrator precheck)";
+    const rawCmd = current.command || (Array.isArray(current.commands) && current.commands[0]) || "(orchestrator precheck)";
+    const cmd = shortenGateCommand(rawCmd);
     out.push(currentRunLabel("run") + `PRECHECK (orchestrator) · ${cmd} · ${pidAlive === false ? "INTERRUPTED" : "RUNNING"}`);
-    const fullCmd = Array.isArray(current.commands) && current.commands.length > 1 ? current.commands.join(" && ") : cmd;
+    const fullCmd = Array.isArray(current.commands) && current.commands.length > 1
+      ? current.commands.map((c) => shortenGateCommand(c)).join(" && ")
+      : cmd;
     out.push(currentRunLabel("command") + fullCmd);
     let status = pidAlive === false ? "INTERRUPTED" : "RUNNING";
     if (current.pid != null) status += pidAlive === false ? ` · pid ${current.pid} (dead)` : ` · pid ${current.pid} (alive)`;
@@ -5623,13 +7518,34 @@ export function renderCurrentRun(model) {
     return out.join("\n");
   }
 
+  if (current.kind === "quick_recheck") {
+    out.push(currentRunLabel("stage") + currentStageText(model));
+    const countText = current.selectedFileCount != null && current.selectedFileCount > 0
+      ? ` (${current.selectedFileCount} ${current.selectedFileCount === 1 ? "file" : "files"})`
+      : "";
+    const statusWord = pidAlive === false ? "INTERRUPTED" : "RUNNING";
+    out.push(currentRunLabel("run") + `QUICK RE-CHECK (orchestrator, no agent)${countText} · ${statusWord}`);
+    const fullCmd = Array.isArray(current.commands) && current.commands.length > 1
+      ? current.commands.map((c) => shortenGateCommand(c)).join(" && ")
+      : shortenGateCommand(current.command || (Array.isArray(current.commands) && current.commands[0]) || "(orchestrator quick re-check)");
+    out.push(currentRunLabel("command") + fullCmd);
+    let status = statusWord;
+    if (current.pid != null) status += pidAlive === false ? ` · pid ${current.pid} (dead)` : ` · pid ${current.pid} (alive)`;
+    out.push(currentRunLabel("status") + status);
+    const started = current.startedAt ? formatStamp(current.startedAt) : null;
+    const elapsed = elapsedSince(current.startedAt, now);
+    out.push(currentRunLabel("started") + (started || "-") + (elapsed ? ` · elapsed ${elapsed}` : ""));
+    if (current.logFile) {
+      out.push(currentRunLabel("log") + formatQuickRecheckLogPath(current.logFile));
+    }
+    return out.join("\n");
+  }
+
   if (current.kind === "gate" || current.kind === "baseline") {
     out.push(currentRunLabel("stage") + currentStageText(model));
-    out.push(currentRunLabel("run") + (current.kind === "baseline"
-      ? `BASELINE (orchestrator, no agent) · check ${current.checkNumber} of ${current.checkTotal} · ${current.checkKind}`
-      : "GATE (orchestrator full suite, no agent)"));
+    out.push(currentRunLabel("run") + currentGateRunLabel(current));
     const cmd = current.command || model?.gateCommand || "(orchestrator gate)";
-    out.push(currentRunLabel("command") + cmd);
+    out.push(currentRunLabel("command") + shortenGateCommand(cmd));
     let status = pidAlive === false ? "INTERRUPTED" : "RUNNING";
     if (current.pid != null) status += pidAlive === false ? ` · pid ${current.pid} (dead)` : ` · pid ${current.pid} (alive)`;
     out.push(currentRunLabel("status") + status);
@@ -5637,6 +7553,10 @@ export function renderCurrentRun(model) {
     const elapsed = elapsedSince(current.startedAt, now);
     out.push(currentRunLabel("started") + (started || "-") + (elapsed ? ` · elapsed ${elapsed}` : ""));
     const p = current.progress || {};
+    const isRelatedGate = Boolean(current.relatedGate && current.fullConfirmation !== true);
+    const effectiveExpectedTotal = (isRelatedGate && !p.expectedTotalFromResumedGate)
+      ? null
+      : p.expectedTotal;
     if (p.unit === "test files" || p.done != null || p.summary != null) {
       const indent = " ".repeat(currentRunLabel("progress").length);
       const resumedSkipped = Number.isFinite(Number(p.resumedSkipped)) && Number(p.resumedSkipped) > 0
@@ -5655,10 +7575,10 @@ export function renderCurrentRun(model) {
           if (Number(t.skipped) > 0) parts.push(`${Number(t.skipped)} skipped`);
           out.push(`${indent}tests: ${parts.join(" · ")} (${Number(t.total ?? t.passed)})`);
         }
-      } else if (p.expectedTotal != null && Number(p.expectedTotal) > 0) {
+      } else if (effectiveExpectedTotal != null && Number(effectiveExpectedTotal) > 0) {
         const doneCount = Number(p.done || 0) + resumedSkipped;
         const passedCount = Number(p.passed || 0) + resumedSkipped;
-        const shownTotal = Math.max(Number(p.expectedTotal), doneCount);
+        const shownTotal = Math.max(Number(effectiveExpectedTotal), doneCount);
         out.push(currentRunLabel("progress") + `${doneCount}/~${shownTotal} test files · ${passedCount} passed · ${p.failed} failed · ${p.skipped} skipped`);
         if (p.expectedTotalFromResumedGate) {
           out.push(`${indent}(~${shownTotal} = total of this resumed gate)`);
@@ -5676,7 +7596,15 @@ export function renderCurrentRun(model) {
       } else {
         const doneCount = Number(p.done || 0) + resumedSkipped;
         const passedCount = Number(p.passed || 0) + resumedSkipped;
-        out.push(currentRunLabel("progress") + `${doneCount} test files done · ${passedCount} passed · ${p.failed} failed · ${p.skipped} skipped (total unknown yet)`);
+        const failedCount = Number(p.failed || 0);
+        const skippedCount = Number(p.skipped || 0);
+        if (isRelatedGate) {
+          const parts = [`${doneCount} test files`, `${passedCount} passed`, `${failedCount} failed`];
+          if (skippedCount > 0) parts.push(`${skippedCount} skipped`);
+          out.push(currentRunLabel("progress") + parts.join(" · "));
+        } else {
+          out.push(currentRunLabel("progress") + `${doneCount} test files done · ${passedCount} passed · ${failedCount} failed · ${skippedCount} skipped (total unknown yet)`);
+        }
         if (resumedSkipped > 0) {
           out.push(`${indent}(includes ${resumedSkipped} passed files skipped from the interrupted run)`);
         }
@@ -5859,39 +7787,40 @@ export function renderManualTasks(model) {
 
 // The whole report. Tasks 1.5 append the current-run and live-progress sections.
 export function renderReport(model, { stamp = null } = {}) {
+  const indexedModel = withRenderIndexes(model);
   // Backlog #23: one width per column for the whole report. Collect every
   // table's rows first (the stage renderers are pure), then render each stage
   // with that shared width set so rounds/phases never change the alignment.
   const allRows = [];
   const collectRows = (rows) => allRows.push(...rows);
-  const collectTracker = { lastDay: dateDay(model?.missionStartedAt) };
-  renderPlanningStage(model, { collectRows, tracker: collectTracker });
-  renderImplementationStage(model, { collectRows, tracker: collectTracker });
-  renderFinalReviewStage(model, { collectRows, tracker: collectTracker });
+  const collectTracker = { lastDay: dateDay(indexedModel?.missionStartedAt) };
+  renderPlanningStage(indexedModel, { collectRows, tracker: collectTracker });
+  renderImplementationStage(indexedModel, { collectRows, tracker: collectTracker });
+  renderFinalReviewStage(indexedModel, { collectRows, tracker: collectTracker });
   const widths = reportColumnWidths(allRows);
   // Rule 7 (backlog #7): a stage section that has not started renders nothing
   // and is omitted, so a planning-stage report carries no IMPLEMENTATION or
   // FINAL REVIEW header.
-  const renderTracker = { lastDay: dateDay(model?.missionStartedAt) };
+  const renderTracker = { lastDay: dateDay(indexedModel?.missionStartedAt) };
   const stages = [
-    renderPipelineState(model, { stamp }),
-    renderBaselineCheckStage(model),
-    renderPlanningStage(model, { widths, tracker: renderTracker }),
-    renderImplementationStage(model, { widths, tracker: renderTracker }),
-    renderFinalReviewStage(model, { widths, tracker: renderTracker }),
+    renderPipelineState(indexedModel, { stamp }),
+    renderBaselineCheckStage(indexedModel),
+    renderPlanningStage(indexedModel, { widths, tracker: renderTracker }),
+    renderImplementationStage(indexedModel, { widths, tracker: renderTracker }),
+    renderFinalReviewStage(indexedModel, { widths, tracker: renderTracker }),
   ].filter((section) => section && section.trim());
   const sections = [stages.join("\n\n")];
-  const current = renderCurrentRun(model);
+  const current = renderCurrentRun(indexedModel);
   if (current) sections.push("", current);
-  const progress = renderLiveProgress(model);
+  const progress = renderLiveProgress(indexedModel);
   if (progress) sections.push("", progress);
-  const passNotes = renderPlanPassNotes(model);
+  const passNotes = renderPlanPassNotes(indexedModel);
   if (passNotes) sections.push("", passNotes);
-  const decisions = renderOperatorDecisions(model);
+  const decisions = renderOperatorDecisions(indexedModel);
   if (decisions) sections.push("", decisions);
-  const manual = renderManualTasks(model);
+  const manual = renderManualTasks(indexedModel);
   if (manual) sections.push("", manual);
-  const acceptedOffline = renderAcceptedOfflineLimit(model);
+  const acceptedOffline = renderAcceptedOfflineLimit(indexedModel);
   if (acceptedOffline) sections.push("", acceptedOffline);
   return sections.join("\n");
 }

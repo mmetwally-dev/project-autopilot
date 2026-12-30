@@ -61,9 +61,9 @@ test("(a) legacy runtime config with old shipped defaults migrates to new defaul
   assert.equal(config.caps.implementer.wrap_up_at_tokens, 180000, "implementer wrap_up_at_tokens must be 180000");
   assert.equal(config.caps.code_reviewer.max_tokens, 250000, "code_reviewer max_tokens must be 250000");
   assert.equal(config.caps.code_reviewer.wrap_up_at_tokens, 225000, "code_reviewer wrap_up_at_tokens must be 225000");
-  assert.equal(config.caps.verifier.max_tokens, 200000, "verifier max_tokens must be 200000");
-  assert.equal(config.caps.verifier.wrap_up_at_tokens, 180000, "verifier wrap_up_at_tokens must be 180000");
-  assert.equal(config.advanced.handoff_wrapup_tokens, 180000, "advanced handoff_wrapup_tokens must be 180000");
+  assert.equal(config.caps.verifier.max_tokens, 250000, "verifier max_tokens must be 250000");
+  assert.equal(config.caps.verifier.wrap_up_at_tokens, 225000, "verifier wrap_up_at_tokens must be 225000");
+  assert.equal(config.advanced.handoff_wrapup_tokens, undefined, "legacy handoff key omitted");
 });
 
 test("(a) v4 layout config with old shipped defaults migrates to new defaults", () => {
@@ -87,9 +87,9 @@ test("(a) v4 layout config with old shipped defaults migrates to new defaults", 
   assert.equal(config.caps.implementer.wrap_up_at_tokens, 180000, "implementer wrap_up_at_tokens must be 180000");
   assert.equal(config.caps.code_reviewer.max_tokens, 250000, "code_reviewer max_tokens must be 250000");
   assert.equal(config.caps.code_reviewer.wrap_up_at_tokens, 225000, "code_reviewer wrap_up_at_tokens must be 225000");
-  assert.equal(config.caps.verifier.max_tokens, 200000, "verifier max_tokens must be 200000");
-  assert.equal(config.caps.verifier.wrap_up_at_tokens, 180000, "verifier wrap_up_at_tokens must be 180000");
-  assert.equal(config.advanced.handoff_wrapup_tokens, 180000, "advanced handoff_wrapup_tokens must be 180000");
+  assert.equal(config.caps.verifier.max_tokens, 250000, "verifier max_tokens must be 250000");
+  assert.equal(config.caps.verifier.wrap_up_at_tokens, 225000, "verifier wrap_up_at_tokens must be 225000");
+  assert.equal(config.advanced.handoff_wrapup_tokens, undefined, "legacy handoff key omitted");
 });
 
 test("(a) mergeRoleCaps migrates old shipped defaults", () => {
@@ -99,8 +99,8 @@ test("(a) mergeRoleCaps migrates old shipped defaults", () => {
   });
   assert.equal(merged.code_reviewer.max_tokens, 250000, "code_reviewer max_tokens must be 250000");
   assert.equal(merged.code_reviewer.wrap_up_tokens_threshold, 225000, "code_reviewer wrap_up_tokens_threshold must be 225000");
-  assert.equal(merged.verifier.max_tokens, 200000, "verifier max_tokens must be 200000");
-  assert.equal(merged.verifier.wrap_up_tokens_threshold, 180000, "verifier wrap_up_tokens_threshold must be 180000");
+  assert.equal(merged.verifier.max_tokens, 250000, "verifier max_tokens must be 250000");
+  assert.equal(merged.verifier.wrap_up_tokens_threshold, 225000, "verifier wrap_up_tokens_threshold must be 225000");
 });
 
 // ---------------------------------------------------------------------------
@@ -359,8 +359,8 @@ test("ap config fill moves old shipped cap defaults to new defaults in v4 config
     assert.deepEqual(findChange("caps.implementer.wrap_up_at_tokens"), { path: "caps.implementer.wrap_up_at_tokens", from: 160000, to: 180000 });
     assert.deepEqual(findChange("caps.code_reviewer.max_tokens"), { path: "caps.code_reviewer.max_tokens", from: 150000, to: 250000 });
     assert.deepEqual(findChange("caps.code_reviewer.wrap_up_at_tokens"), { path: "caps.code_reviewer.wrap_up_at_tokens", from: 135000, to: 225000 });
-    assert.deepEqual(findChange("caps.verifier.max_tokens"), { path: "caps.verifier.max_tokens", from: 150000, to: 200000 });
-    assert.deepEqual(findChange("caps.verifier.wrap_up_at_tokens"), { path: "caps.verifier.wrap_up_at_tokens", from: 135000, to: 180000 });
+    assert.deepEqual(findChange("caps.verifier.max_tokens"), { path: "caps.verifier.max_tokens", from: 150000, to: 250000 });
+    assert.deepEqual(findChange("caps.verifier.wrap_up_at_tokens"), { path: "caps.verifier.wrap_up_at_tokens", from: 135000, to: 225000 });
     assert.deepEqual(findChange("advanced.handoff_wrapup_tokens"), { path: "advanced.handoff_wrapup_tokens", from: 160000, to: 180000 });
 
     // (b) real run -> file now has 200000/180000, 250000/225000, 200000/180000, advanced 180000, a .bak file exists
@@ -375,9 +375,9 @@ test("ap config fill moves old shipped cap defaults to new defaults in v4 config
     assert.equal(writtenConfig.caps.implementer.wrap_up_at_tokens, 180000);
     assert.equal(writtenConfig.caps.code_reviewer.max_tokens, 250000);
     assert.equal(writtenConfig.caps.code_reviewer.wrap_up_at_tokens, 225000);
-    assert.equal(writtenConfig.caps.verifier.max_tokens, 200000);
-    assert.equal(writtenConfig.caps.verifier.wrap_up_at_tokens, 180000);
-    assert.equal(writtenConfig.advanced.handoff_wrapup_tokens, 180000);
+    assert.equal(writtenConfig.caps.verifier.max_tokens, 250000);
+    assert.equal(writtenConfig.caps.verifier.wrap_up_at_tokens, 225000);
+    assert.equal(writtenConfig.advanced.handoff_wrapup_tokens, undefined);
 
     // (c) second run -> changed false, nothing updated
     const secondResult = fillConfigFile(configPath);

@@ -486,6 +486,7 @@ export function gitSnapshot(startCwd){
   const statusKept=[];
   for(const entry of statusEntries){
     if(entry.paths.some(p=>String(p).includes(".autopilot/"))) continue;
+    if(entry.xy==="??"&&entry.paths.every(p=>isIgnoredOperatorRuntimePath(p))) continue;
     if(entry.xy===null){
       // Ungrouped continuation token (should not happen outside renames
       // consumed above); keep it rather than drop evidence.
@@ -506,7 +507,7 @@ export function gitSnapshot(startCwd){
   // git repos reported as `sub/`, empty dirs omitted by both) without a
   // second full-tree walk.
   for(const entry of statusEntries){
-    if(entry.xy==="??"&&!entry.toPath.startsWith(".autopilot/")) fileSet.add(entry.toPath);
+    if(entry.xy==="??"&&!entry.toPath.startsWith(".autopilot/")&&!isIgnoredOperatorRuntimePath(entry.toPath)) fileSet.add(entry.toPath);
   }
   // Ignored files: --directory reports a wholly-ignored dir as ONE entry
   // (e.g. `apps/web/.next/`) without descending, so git never walks
@@ -578,8 +579,23 @@ export const SNAPSHOT_EXCLUDED_DIR_SEGMENTS = Object.freeze([
   "target"
 ]);
 
+// Operator-owned runtime lock files inside protected agent dirs (e.g.
+// Claude Code's cron scheduler lock, written by the operator's host session
+// when it (re)starts with a scheduled task). Exact project-root path only —
+// every other write under `.claude/` remains protected and triggers
+// read_only_violation.
+export const IGNORED_OPERATOR_RUNTIME_PATHS = Object.freeze([
+  ".claude/scheduled_tasks.lock"
+]);
+
+export function isIgnoredOperatorRuntimePath(rel){
+  const norm=String(rel||"").replace(/\\/g,"/");
+  return IGNORED_OPERATOR_RUNTIME_PATHS.includes(norm);
+}
+
 function snapshotPathExcluded(rel){
   if(rel === ".autopilot/" || rel.startsWith(".autopilot/")) return true;
+  if(isIgnoredOperatorRuntimePath(rel)) return true;
   const segments=String(rel).split("/");
   return segments.some(seg=>SNAPSHOT_EXCLUDED_DIR_SEGMENTS.includes(seg));
 }
@@ -1400,7 +1416,7 @@ export function touchedFilesBetween(before,after,cwd){
   const beforeFiles=before.files||{};
   const afterFiles=after.files||{};
   for(const rel of new Set([...Object.keys(beforeFiles),...Object.keys(afterFiles)])){
-    if(rel.startsWith(".autopilot/"))continue;
+    if(rel.startsWith(".autopilot/")||isIgnoredOperatorRuntimePath(rel))continue;
     if(JSON.stringify(beforeFiles[rel]||null)!==JSON.stringify(afterFiles[rel]||null)) set.add(rel);
   }
   if(before.head!==after.head && before.head){
@@ -1408,7 +1424,7 @@ export function touchedFilesBetween(before,after,cwd){
       // EOL-tolerant like gitSnapshot's fileSet: a CR-only blob difference
       // between the two commits is not a worktree change the role made.
       for(const p of gitOut(cwd,["-c","core.autocrlf=input","diff","--ignore-cr-at-eol","--name-only","-z",`${before.head}..${after.head}`]).toString().split("\0").filter(Boolean)){
-        if(!p.startsWith(".autopilot/"))set.add(p);
+        if(!p.startsWith(".autopilot/")&&!isIgnoredOperatorRuntimePath(p))set.add(p);
       }
     }catch{}
   }

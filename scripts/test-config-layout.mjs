@@ -10,6 +10,7 @@ import {
   REVIEW_ROLES,
   toRuntimeConfig,
   toNewLayoutConfig,
+  migrateDuplicateConfigKeys,
 } from "./config-layout.mjs";
 import {
   PER_TASK_MAX_TURNS_DEFAULT,
@@ -74,7 +75,6 @@ eq(DEFAULTS.caps.mission_token_backstop, BACKSTOP_RAW_TOKENS_DEFAULT, "DEFAULTS.
 eq(DEFAULTS.retries.final_review_fix_rounds, FINAL_REVIEW_FIX_ROUNDS_DEFAULT, "DEFAULTS.retries.final_review_fix_rounds");
 eq(DEFAULTS.retries.no_progress_sessions, NO_PROGRESS_GENERATIONS_DEFAULT, "DEFAULTS.retries.no_progress_sessions");
 eq(DEFAULTS.retries.max_findings_per_fix_run, MAX_FINDINGS_PER_FIX_RUN_DEFAULT, "DEFAULTS.retries.max_findings_per_fix_run");
-eq(DEFAULTS.retries.extra_sessions_per_task, CONTINUATION_ALLOWANCE_DEFAULT, "DEFAULTS.retries.extra_sessions_per_task");
 eq(DEFAULTS.time_limits.call_backstop_minutes, RELAY_TIMEOUT_DEFAULT_MS / 60000, "DEFAULTS.time_limits.call_backstop_minutes");
 eq(DEFAULTS.time_limits.role_timeout_minutes.default, PER_TASK_TIMEOUT_DEFAULT_MS / 60000, "DEFAULTS.time_limits.role_timeout_minutes.default");
 eq(DEFAULTS.time_limits.role_timeout_minutes.verifier, 180, "DEFAULTS.time_limits.role_timeout_minutes.verifier");
@@ -86,7 +86,6 @@ eq(DEFAULTS.time_limits.read_only_max_silence_minutes, MAX_SILENCE_MS_DEFAULT / 
 eq(DEFAULTS.roles.free_models.max_turns, FREE_MODEL_TURNS_CAP_DEFAULT, "DEFAULTS.roles.free_models.max_turns");
 eq(DEFAULTS.advanced.handoff_max_chars, HANDOFF_MAX_CHARS_DEFAULT, "DEFAULTS.advanced.handoff_max_chars");
 eq(DEFAULTS.advanced.handoff_note_max_chars, HANDOFF_NOTE_MAX_CHARS_DEFAULT, "DEFAULTS.advanced.handoff_note_max_chars");
-eq(DEFAULTS.advanced.handoff_wrapup_tokens, HANDOFF_WRAPUP_TOKENS_DEFAULT, "DEFAULTS.advanced.handoff_wrapup_tokens");
 eq(DEFAULTS.advanced.fallback_retry_primary_minutes, FALLBACK_RETRY_PRIMARY_MINUTES, "DEFAULTS.advanced.fallback_retry_primary_minutes");
 
 // ---------------------------------------------------------------------------
@@ -114,6 +113,7 @@ layout.retries = {
   plan_revisions: 9,
   spec_revisions: 3,
   implementation: 3,
+  precheck: 2,
   verification: 5,
   final_review_fix_rounds: 4,
   cli_errors: 2,
@@ -225,7 +225,6 @@ eq(layout2.caps.task_size_target_turns, 33, "layout2.caps.task_size_target_turns
 eq(layout2.caps.mission_token_backstop, 7000000, "layout2.caps.mission_token_backstop");
 eq(layout2.retries.implementation, 3, "layout2.retries.implementation");
 eq(layout2.retries.cli_errors, 2, "layout2.retries.cli_errors");
-eq(layout2.retries.extra_sessions_per_task, 6, "layout2.retries.extra_sessions_per_task");
 eq(layout2.retries.escalate_after_not_fixed, 2, "layout2.retries.escalate_after_not_fixed");
 eq(layout2.time_limits.call_backstop_minutes, 200, "layout2.time_limits.call_backstop_minutes");
 deep(layout2.time_limits.role_timeout_minutes, {default: 70, verifier: 185}, "layout2.time_limits.role_timeout_minutes");
@@ -243,12 +242,11 @@ deep(layout2.frameworks.speckit.task_files, ["custom/tasks.md"], "layout2.framew
 eq(layout2.frameworks.gsd.parallel.enabled, true, "layout2.frameworks.gsd.parallel.enabled");
 eq("parallelization" in layout2.frameworks.gsd, false, "layout2.frameworks.gsd.parallelization must be renamed");
 eq(layout2.advanced.state_file, ".autopilot/custom-state.json", "layout2.advanced.state_file");
-eq(layout2.advanced.handoff_wrapup_tokens, 170000, "layout2.advanced.handoff_wrapup_tokens");
 
 // ---------------------------------------------------------------------------
 // Round trips both ways for every mapped key.
 // ---------------------------------------------------------------------------
-deep(toNewLayoutConfig(toRuntimeConfig(layout)), layout, "layout -> runtime -> layout");
+deep(toNewLayoutConfig(toRuntimeConfig(layout)), migrateDuplicateConfigKeys(layout), "layout -> runtime -> layout");
 deep(toRuntimeConfig(toNewLayoutConfig(rt)), rt, "runtime -> layout -> runtime");
 
 // ---------------------------------------------------------------------------
@@ -316,6 +314,7 @@ const zeroRetries = toRuntimeConfig({
   retries: {
     plan_revisions: 0,
     implementation: 0,
+    precheck: 0,
     verification: 0,
     cli_errors: 0,
     infrastructure: 0,
@@ -328,12 +327,13 @@ eq(zeroRetries.policy.failure_budgets.verificationFailureBudget, 0, "zero retrie
 eq(zeroRetries.policy.failure_budgets.adapterRetryBudget, 0, "zero retries.cli_errors -> adapterRetryBudget");
 eq(zeroRetries.policy.failure_budgets.infrastructureRetryBudget, 0, "zero retries.infrastructure -> infrastructureRetryBudget");
 eq(zeroRetries.policy.continuation_allowance, 0, "zero retries.extra_sessions_per_task -> continuation_allowance");
-deep(Object.keys(zeroRetries.policy.failure_budgets).sort(), ["adapterRetryBudget", "implementationFailureBudget", "infrastructureRetryBudget", "verificationFailureBudget"], "zero retries cover all four failure budgets");
+deep(Object.keys(zeroRetries.policy.failure_budgets).sort(), ["adapterRetryBudget", "implementationFailureBudget", "infrastructureRetryBudget", "precheckFailureBudget", "verificationFailureBudget"], "zero retries cover all failure budgets");
 
 // Each key set to 0 on its own still passes through.
 for (const [layoutKey, read] of [
   ["plan_revisions", (p) => p.max_plan_revisions],
   ["implementation", (p) => p.failure_budgets.implementationFailureBudget],
+  ["precheck", (p) => p.failure_budgets.precheckFailureBudget],
   ["verification", (p) => p.failure_budgets.verificationFailureBudget],
   ["cli_errors", (p) => p.failure_budgets.adapterRetryBudget],
   ["infrastructure", (p) => p.failure_budgets.infrastructureRetryBudget],

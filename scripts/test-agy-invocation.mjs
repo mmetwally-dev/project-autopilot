@@ -145,4 +145,14 @@ for (const readOnly of [false, true]) {
   assert.ok(transport.invocation.args.includes("--input-format"), "resume: argv must still carry the stream-json flags");
 }
 
+// 5. Trusted bubblewrap envelope must NOT add AGY's inner `--sandbox` flag
+// (nesting `--sandbox` inside bwrap hides `/autopilot/browser-broker.sock` and
+// breaks `ap-browser-check`; outer bwrap already enforces `--ro-bind`).
+{
+  const trustedArgs = driver.trustedEnvelopeArgs(["--mode", "plan", "--model", "gemini-4-hydrogen-high"]);
+  assert.ok(!trustedArgs.includes("--sandbox"), `trustedEnvelopeArgs must not add --sandbox: ${trustedArgs.join(" ")}`);
+  const strippedArgs = driver.trustedEnvelopeArgs(["--mode", "plan", "--sandbox", "--model", "gemini-4-hydrogen-high"]);
+  assert.ok(!strippedArgs.includes("--sandbox"), `trustedEnvelopeArgs must strip any incoming --sandbox: ${strippedArgs.join(" ")}`);
+}
+
 console.log("test-agy-invocation: ALL CHECKS PASSED");

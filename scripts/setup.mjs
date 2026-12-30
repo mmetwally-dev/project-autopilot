@@ -101,6 +101,7 @@ import { isEmptyEscalationModel, normalizeEscalationModel, ESCALATION_ROLES } fr
 import { networkIsolationPrefix } from "./shell-guard.mjs";
 import { installAgentCommands } from "./agent-command-registry.mjs";
 import { fileURLToPath } from "node:url";
+import {PLAN_REVISION_DEFAULT} from "./plan-revision-budget.mjs";
 import { PER_TASK_MAX_TURNS_DEFAULT, PER_TASK_MAX_TOKENS_DEFAULT, CONTINUATION_ALLOWANCE_DEFAULT, HANDOFF_MAX_CHARS_DEFAULT, HANDOFF_NOTE_MAX_CHARS_DEFAULT, HANDOFF_WRAPUP_TOKENS_DEFAULT, NO_PROGRESS_GENERATIONS_DEFAULT, BACKSTOP_RAW_TOKENS_DEFAULT, mergeRoleCaps } from "./per-task-budget.mjs";
 
 const skillRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -2502,7 +2503,7 @@ if (isMainModule) {
 
       policy: (() => {
         const basePolicy = {
-          max_plan_revisions: 8,
+          max_plan_revisions: PLAN_REVISION_DEFAULT,
           per_task_max_turns: PER_TASK_MAX_TURNS_DEFAULT,
           per_task_max_tokens: PER_TASK_MAX_TOKENS_DEFAULT,
           continuation_allowance: CONTINUATION_ALLOWANCE_DEFAULT,
@@ -2513,6 +2514,7 @@ if (isMainModule) {
           backstop_raw_tokens: BACKSTOP_RAW_TOKENS_DEFAULT,
           failure_budgets: {
             implementationFailureBudget: 5,
+            precheckFailureBudget: 3,
             verificationFailureBudget: 5,
             adapterRetryBudget: 3,
             infrastructureRetryBudget: 3

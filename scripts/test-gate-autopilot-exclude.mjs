@@ -177,7 +177,7 @@ check(
 check(
   "autopilot.mjs passes withAutopilotExclude(command) at gates loop (runGuardedCommand)",
   autopilotSrc.includes('const commandLabel=opts.commandLabel||"gates.commands";') &&
-    /const cmdRunOpts=\{label:commandLabel,[^\n]*\};[\s\S]{0,2500}runGuardedCommand\(repo,withAutopilotExclude\(command\),env,shellGuard,cmdRunOpts\)/.test(autopilotSrc)
+    /const cmdRunOpts=\{label:commandLabel,[^\n]*\};[\s\S]{0,2500}runGuardedCommand\(repo,withAutopilotExclude\((?:command|artifactRun\?\.supported\s*\?\s*artifactRun\.command\s*:\s*\(partialPlan\?\.resumedCommand\s*\|\|\s*command\))\),env,shellGuard,cmdRunOpts\)/.test(autopilotSrc)
 );
 check(
   "autopilot.mjs passes withAutopilotExclude(subCmd) on the baseline targeted re-run path (#585)",

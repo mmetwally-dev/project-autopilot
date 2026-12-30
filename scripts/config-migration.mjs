@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PER_TASK_MAX_TURNS_DEFAULT, PER_TASK_MAX_TOKENS_DEFAULT, CONTINUATION_ALLOWANCE_DEFAULT, HANDOFF_MAX_CHARS_DEFAULT, HANDOFF_NOTE_MAX_CHARS_DEFAULT, HANDOFF_WRAPUP_TOKENS_DEFAULT, NO_PROGRESS_GENERATIONS_DEFAULT, FINAL_REVIEW_FIX_ROUNDS_DEFAULT, RELAY_TIMEOUT_DEFAULT_MS, PER_TASK_TIMEOUT_DEFAULT_MS, resolveIdleHangMs, PER_ROLE_CAPS_DEFAULT, PER_ROLE_WRAPUP_TOKENS_DEFAULT, BACKSTOP_RAW_TOKENS_DEFAULT, LEGACY_MAX_TURNS_DEFAULT, PREVIOUS_MAX_TURNS_DEFAULT } from "./per-task-budget.mjs";
-import { CONFIG_SCHEMA_VERSION, toNewLayoutConfig, toRuntimeConfig, migrateTimeLimitNames, migratePlanApprovalKey, REVIEW_ROLES } from "./config-layout.mjs";
+import { CONFIG_SCHEMA_VERSION, toNewLayoutConfig, toRuntimeConfig, migrateTimeLimitNames, migratePlanApprovalKey, migrateDuplicateConfigKeys, REVIEW_ROLES } from "./config-layout.mjs";
 import { fillLayout } from "./config-fill.mjs";
 
 // Backlog #1 (mission 096 Phase 1 task 1.3): migration now yields the v4
@@ -115,6 +115,7 @@ function migrateLegacyRuntime(input, existingMeta = {}) {
   if (!out.policy.failure_budgets) {
     out.policy.failure_budgets = {
       implementationFailureBudget: 5,
+      precheckFailureBudget: 3,
       verificationFailureBudget: 5,
       adapterRetryBudget: 3,
       infrastructureRetryBudget: 3
@@ -335,6 +336,24 @@ function extractMeta(runtime) {
   return meta;
 }
 
+// Backlog #7: the retry_full_gate_paths list setup used to freeze into project
+// configs (the skill default before e8ed2f4 dropped messages/i18n/locales).
+// A list equal to it (order-insensitive) is dropped so the current default applies.
+// When DEFAULT_RETRY_FULL_GATE_PATHS changes again, append the previous list to KNOWN_OLD_RETRY_FULL_GATE_PATHS.
+const KNOWN_OLD_RETRY_FULL_GATE_PATHS = [[
+  "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+  "**/package.json", "**/tsconfig*.json", "**/vitest.config.*", "**/vite.config.*", "**/jest.config.*",
+  "**/eslint.config.*", "**/.eslintrc*", "**/next.config.*", "**/messages/**", "**/i18n/**", "**/locales/**",
+  "**/migrations/**", "**/__mocks__/**", "**/fixtures/**", "**/test-setup*", "**/setupTests*",
+  "**/test/setup*", "**/tests/setup*",
+]];
+
+function isKnownOldRetryFullGatePaths(list) {
+  if (!Array.isArray(list)) return false;
+  const key = a => JSON.stringify([...a].sort());
+  return KNOWN_OLD_RETRY_FULL_GATE_PATHS.some(old => key(old) === key(list));
+}
+
 // Backlog #9: migrate previous shipped defaults in v4 layout.
 // implementer 180K/160K -> 200K/180K (and advanced.handoff_wrapup_tokens 160K -> 180K)
 // code_reviewer 150K/135K -> 250K/225K
@@ -465,6 +484,14 @@ export function migrateV4Caps(layout = {}) {
       changed = true;
     }
   }
+  for (const section of ["tests", "gates"]) {
+    const sec = out[section];
+    if (isObject(sec) && isKnownOldRetryFullGatePaths(sec.retry_full_gate_paths)) {
+      delete sec.retry_full_gate_paths;
+      changes.push({ path: `${section}.retry_full_gate_paths`, from: "frozen old default list", to: "(removed; current defaults apply)" });
+      changed = true;
+    }
+  }
   return { layout: out, changed, changes };
 }
 
@@ -487,9 +514,11 @@ export function migrateConfig(input, existingMeta = {}) {
     // the time-limit rename this is not reported as a migration change; `ap
     // config fill` is what removes it from the file.
     const planApproval = migratePlanApprovalKey(renamed.layout);
-    const v4Caps = migrateV4Caps(planApproval.layout);
+    const deduplicated = migrateDuplicateConfigKeys(planApproval.layout);
+    const duplicatesChanged = JSON.stringify(deduplicated) !== JSON.stringify(planApproval.layout);
+    const v4Caps = migrateV4Caps(deduplicated);
     const v4Layout = v4Caps.layout;
-    const changed = renamed.changed || v4Caps.changed;
+    const changed = renamed.changed || duplicatesChanged || v4Caps.changed;
     // For v4 configs, machine-written fields are in config.meta.json, not in the
     // config file itself. Merge existingMeta (from meta file) with any meta
     // extracted from the config (should be empty for true v4).

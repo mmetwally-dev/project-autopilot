@@ -62,6 +62,7 @@ const context = {
   FREE_QUOTA_REASON: "free_quota", extractExhaustedUntilIso, markExhausted, decideRoleFallback,
   markTriedFreeModel: value => value, extendFallbackWithFree: async ({decision}) => decision,
   agents: {}, discoverModelCatalog: () => [], canonicalModelId, stampStickyFallback,
+  __permanentFailedKeys: new Set(), balanceExhausted: false,
 };
 await runBlock(context);
 assert.equal(state.exhaustedModels["antigravity/gemini-4-hydrogen-medium"].until, expected);

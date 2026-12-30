@@ -479,6 +479,28 @@ const FRESH_DONE_NOTE = [
     noteSaysRevisionDone("# Handoff Note\n3. Next — none — all cited findings addressed, ready for review") === true);
   check("(f) noteSaysRevisionDone(all cited findings fixed) === true",
     noteSaysRevisionDone("# Handoff Note\n3. Next — all cited findings are fixed") === true);
+
+  // (g) readFreshPlannerHandoffNote coarse-mtime tick tolerance
+  const readFnMatch = autopilotSource.match(/const PLANNER_HANDOFF_MTIME_TICK_SLOP_MS=\d+;\nfunction readFreshPlannerHandoffNote\([\s\S]*?\n\}/);
+  check("source: readFreshPlannerHandoffNote found with coarse-mtime tolerance", Boolean(readFnMatch));
+  if (readFnMatch) {
+    const t0 = 1_700_000_000_000;
+    let fakeMtime = t0 - 4;
+    const makeReadFresh = () => new Function(
+      "readHandoffNote", "path", "repo", "handoffNoteRelPath", "fs",
+      `${readFnMatch[0]}; return readFreshPlannerHandoffNote;`
+    )(
+      () => FRESH_DONE_NOTE,
+      path,
+      "/tmp/fake",
+      (m, t) => `${m}/${t}.md`,
+      { existsSync: () => true, statSync: () => ({ mtimeMs: fakeMtime }) },
+    );
+    const rf = makeReadFresh();
+    check("(g) note written 4ms before Date.now() due to coarse mtime tick is fresh", rf("m", "t", t0).noteFresh === true);
+    fakeMtime = t0 - 60_000;
+    check("(g) note 60s older than runStartedAtMs is stale", rf("m", "t", t0).noteFresh === false);
+  }
 }
 
 if (failures > 0) {

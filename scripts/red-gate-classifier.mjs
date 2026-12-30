@@ -72,6 +72,7 @@ function normalizeGateResults(gate) {
       tail: gate.tail ?? "",
       shellBlocked: !!gate.shellBlocked,
       reason: gate.reason,
+      inventory: gate.inventory,
     }];
   }
   return [];
@@ -275,10 +276,13 @@ function extractParsedTestFailuresFromResults(failedTestResults, gate, logText, 
   let anyTruncated = false;
   for (const r of failedTestResults) {
     const text = typeof logText === "string" ? logText : collectResultLogText(r, gate, readLog);
-    const extracted = extractGateTestFailures(text);
-    if (extracted.truncated) anyTruncated = true;
+    const stdout = extractGateTestFailures(text);
+    const inventory = r.inventory;
+    const extracted = inventory?.inventoryComplete ? { failures: inventory.failures, checkCount: inventory.totals.failedTests, truncated: false } : stdout;
+    if (extracted.truncated || (inventory && !inventory.inventoryComplete && !inventory.artifactUnsupported)) anyTruncated = true;
     totalChecks += extracted.checkCount;
-    for (const f of extracted.failures) {
+    const priorFailures = (inventory?.priorFailedFiles || []).map(file => ({file, firstCheck:"prior interrupted chunk failed", checks:1}));
+    for (const f of [...extracted.failures, ...(inventory?.failures || []), ...priorFailures]) {
       if (!seenFiles.has(f.file)) {
         seenFiles.add(f.file);
         allFailures.push(f);
@@ -367,7 +371,7 @@ function applyBaselineSplitToFailures(allFailures, checkCount, baselineSplit) {
 //   checkCount: number,
 //   truncated: boolean,
 // }
-export function classifyRedGate({ gate, logText = null, readLog = defaultReadLog, baselineExonerated = false, baselineSplit = null, acceptedBaseline = null, repoRoot = null } = {}) {
+function classifyRedGateCore({ gate, logText = null, readLog = defaultReadLog, baselineExonerated = false, baselineSplit = null, acceptedBaseline = null, repoRoot = null } = {}) {
   if (!gate || typeof gate !== "object" || gate.ok === true) {
     return {
       classification: "GREEN",
@@ -593,9 +597,12 @@ export function classifyRedGate({ gate, logText = null, readLog = defaultReadLog
 
   const flakyFiles = Array.isArray(baselineSplit?.flakyFiles) ? baselineSplit.flakyFiles : [];
   if (effectiveFailures.length === 0 && (preExistingFailures.length > 0 || flakyFiles.length > 0)) {
+    const reason = preExistingFailures.length > 0
+      ? (flakyFiles.length > 0 ? "flaky-and-pre-existing" : "pre-existing-only")
+      : "flaky-only";
     return {
       classification: "BASELINE_EXONERATED",
-      reason: preExistingFailures.length > 0 ? "pre-existing-only" : "flaky-only",
+      reason,
       infrastructure: false,
       failedCommands,
       failures: [],
@@ -618,6 +625,7 @@ export function classifyRedGate({ gate, logText = null, readLog = defaultReadLog
       failedCommands,
       failures: effectiveFailures,
       preExistingFailures,
+      ...(flakyFiles.length ? { flakyFiles } : {}),
       fileCount: effectiveFileCount,
       checkCount: effectiveCheckCount,
       preExistingFileCount,
@@ -632,6 +640,7 @@ export function classifyRedGate({ gate, logText = null, readLog = defaultReadLog
       failedCommands,
       failures: effectiveFailures,
       preExistingFailures,
+      ...(flakyFiles.length ? { flakyFiles } : {}),
       fileCount: effectiveFileCount,
       checkCount: effectiveCheckCount,
       preExistingFileCount,
@@ -646,11 +655,30 @@ export function classifyRedGate({ gate, logText = null, readLog = defaultReadLog
     failedCommands,
     failures: effectiveFailures,
     preExistingFailures,
+    ...(flakyFiles.length ? { flakyFiles } : {}),
     fileCount: effectiveFileCount,
     checkCount: effectiveCheckCount,
     preExistingFileCount,
     preExistingCheckCount,
     truncated: false,
+  };
+}
+
+export function classifyRedGate(options = {}) {
+  const classification = classifyRedGateCore(options);
+  const failedTests = normalizeGateResults(options.gate).filter(result => result.ok === false && (result.kind || classifyGateCommandKind(result.command)) === "test");
+  const inventories = failedTests.map(result => result.inventory);
+  if (!inventories.some(inventory => typeof inventory?.inventoryComplete === "boolean")) return classification;
+  const reasons = inventories.map(inventory => inventory?.inventoryReason || (typeof inventory?.inventoryComplete !== "boolean" ? "verified artifact missing" : null)).filter(Boolean);
+  const allComplete = inventories.every(inventory => inventory?.inventoryComplete === true);
+  const artifactUnsupported = !allComplete
+    && inventories.some(inventory => inventory?.artifactUnsupported === true)
+    && inventories.every(inventory => inventory?.inventoryComplete === true || inventory?.artifactUnsupported === true);
+  return {
+    ...classification,
+    inventoryComplete: allComplete,
+    inventoryReason: reasons.join("; ") || null,
+    ...(artifactUnsupported ? { artifactUnsupported: true } : {}),
   };
 }
 
@@ -691,14 +719,16 @@ export function buildRedGateFindings({ gate, classification = null, phaseTasks =
   if (Array.isArray(cls.failures) && cls.failures.length) {
     const testCmd = failedResults.find((r) => classifyGateCommandKind(r.command) === "test")?.command || gate?.command || "";
     const cmdNote = testCmd ? ` (${String(testCmd).slice(0, 120)})` : "";
-    for (const f of cls.failures.slice(0, MAX_ISOLATED_FAILING_FILES)) {
+    const completeInventory = cls.inventoryComplete === true;
+    const shownFailures = completeInventory ? cls.failures : cls.failures.slice(0, MAX_ISOLATED_FAILING_FILES);
+    for (const f of shownFailures) {
       const ref = taskRefForFile(f.file, phaseTasks);
       const resolvedTitle = f.title || (Array.isArray(f.testTitles) && f.testTitles.length === 1 ? f.testTitles[0] : "");
       const titleSuffix = resolvedTitle ? ` > ${resolvedTitle}` : "";
       const check = f.firstCheck && f.firstCheck !== resolvedTitle ? ` — ${f.firstCheck}` : "";
       out.push(`${ref}Phase gate FAIL${cmdNote}: ${f.file}${titleSuffix}${check}`);
     }
-    if (cls.failures.length > MAX_ISOLATED_FAILING_FILES) {
+    if (!completeInventory && cls.failures.length > MAX_ISOLATED_FAILING_FILES) {
       out.push(`Phase gate FAIL${cmdNote}: ${cls.failures.length} failing files total (showing first ${MAX_ISOLATED_FAILING_FILES}; reason: ${cls.reason || "over-limit"}).`);
     }
   }
@@ -745,15 +775,115 @@ export function mergeIsolatedGateFindings(verifierFindings, gateFindings) {
   return out;
 }
 
+function normalizeExonerationBreakdown({
+  flakyFiles = null,
+  preExistingCount = null,
+  preExistingFailures = null,
+  preExistingCheckCount = null,
+} = {}) {
+  const flakyList = [...new Set(
+    (Array.isArray(flakyFiles) ? flakyFiles : [])
+      .map((f) => String(f ?? "").trim())
+      .filter(Boolean),
+  )];
+  const explicitPre = preExistingCount != null && Number.isFinite(Number(preExistingCount))
+    ? Math.max(0, Math.floor(Number(preExistingCount)))
+    : null;
+  const derivedPre = preExistingCheckCount != null && Number.isFinite(Number(preExistingCheckCount))
+    ? Math.max(0, Math.floor(Number(preExistingCheckCount)))
+    : (Array.isArray(preExistingFailures) ? preExistingFailures.length : null);
+  const preCount = explicitPre !== null ? explicitPre : derivedPre;
+  return { flakyList, preCount };
+}
+
+// Build the concise WATCH-REPORT NOTE header for an exonerated gate (PASS).
+export function formatExoneratedGateHeader({
+  reason = null,
+  flakyFiles = null,
+  preExistingCount = null,
+  preExistingFailures = null,
+  preExistingCheckCount = null,
+} = {}) {
+  const { flakyList, preCount } = normalizeExonerationBreakdown({
+    flakyFiles,
+    preExistingCount,
+    preExistingFailures,
+    preExistingCheckCount,
+  });
+  if (flakyList.length > 0 && (preCount === null || preCount === 0)) {
+    const shown = flakyList.slice(0, 3).join(", ");
+    const more = flakyList.length > 3 ? ` (+${flakyList.length - 3} more)` : "";
+    return `PASS after flaky rerun (${flakyList.length} passed alone: ${shown}${more})`;
+  }
+  if (flakyList.length > 0 && preCount > 0) {
+    return `PASS (${flakyList.length} flaky passed alone + ${preCount} pre-existing)`;
+  }
+  if (reason === "flaky-only") {
+    return "PASS after flaky rerun";
+  }
+  if (reason === "flaky-and-pre-existing") {
+    return preCount != null && preCount > 0
+      ? `PASS (flaky rerun + ${preCount} pre-existing)`
+      : "PASS (flaky rerun + pre-existing baseline failures)";
+  }
+  if (reason === "accepted-baseline-only") {
+    return "PASS (accepted baseline failures only)";
+  }
+  if (preCount != null && preCount > 0) {
+    return `PASS (pre-existing baseline failures only: ${preCount})`;
+  }
+  return "PASS (pre-existing baseline failures only)";
+}
+
 // Format the single WATCH-REPORT / REPORT.md summary line for a classified red gate.
-export function formatRedGateReportLine({ classification, reason = null, commands = [], results = [] } = {}) {
-  const header = classification === "BASELINE_EXONERATED"
-    ? "GATE FAIL — verification continued (baseline-exonerated: pre-existing failures only)"
-    : classification === "ISOLATED"
-      ? "GATE FAIL — verification continued (isolated)"
-      : `GATE FAIL — verification skipped (blocking: ${reason || "unknown"})`;
+export function formatRedGateReportLine({
+  classification,
+  reason = null,
+  commands = [],
+  results = [],
+  gateLabel = null,
+  flakyFiles = null,
+  preExistingCount = null,
+  preExistingFailures = null,
+  preExistingCheckCount = null,
+} = {}) {
+  let header;
+  if (classification === "BASELINE_EXONERATED") {
+    const { flakyList, preCount } = normalizeExonerationBreakdown({
+      flakyFiles,
+      preExistingCount,
+      preExistingFailures,
+      preExistingCheckCount,
+    });
+    if (flakyList.length > 0 && (preCount === null || preCount === 0)) {
+      const shown = flakyList.slice(0, 3).join(", ");
+      const more = flakyList.length > 3 ? ` (+${flakyList.length - 3} more)` : "";
+      header = `GATE PASS — verification continued (flaky rerun: ${flakyList.length} passed alone: ${shown}${more})`;
+    } else if (flakyList.length > 0 && preCount > 0) {
+      header = `GATE PASS — verification continued (baseline-exonerated: ${flakyList.length} flaky passed alone + ${preCount} pre-existing)`;
+    } else if (reason === "flaky-only") {
+      header = "GATE PASS — verification continued (flaky rerun)";
+    } else if (reason === "flaky-and-pre-existing") {
+      header = preCount != null && preCount > 0
+        ? `GATE PASS — verification continued (baseline-exonerated: flaky rerun + ${preCount} pre-existing)`
+        : "GATE PASS — verification continued (baseline-exonerated: flaky rerun + pre-existing)";
+    } else if (reason === "accepted-baseline-only") {
+      header = "GATE PASS — verification continued (baseline-exonerated: accepted baseline only)";
+    } else if (preCount != null && preCount > 0) {
+      header = `GATE PASS — verification continued (baseline-exonerated: pre-existing failures only: ${preCount})`;
+    } else {
+      header = "GATE PASS — verification continued (baseline-exonerated: pre-existing failures only)";
+    }
+  } else if (classification === "ISOLATED") {
+    header = "GATE FAIL — verification continued (isolated)";
+  } else {
+    header = `GATE FAIL — verification skipped (blocking: ${reason || "unknown"})`;
+  }
   const cmdLines = gateCommandLines(commands, results);
-  return cmdLines.length ? `${header} · ${cmdLines.join(" · ")}` : header;
+  const parts = [header];
+  if (typeof gateLabel === "string" && gateLabel.trim()) parts.push(gateLabel.trim());
+  if (cmdLines.length) parts.push(cmdLines.join(" · "));
+  return parts.join(" · ");
 }
 
 // ── Backlog #3: unlinked gate-failure helpers ─────────────────────────────────

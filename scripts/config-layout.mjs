@@ -31,6 +31,7 @@ import {
   HANDOFF_WRAPUP_TOKENS_DEFAULT,
   NO_PROGRESS_GENERATIONS_DEFAULT,
   FINAL_REVIEW_FIX_ROUNDS_DEFAULT,
+  FINAL_REVIEW_MAX_TURNS_DEFAULT,
   RELAY_TIMEOUT_DEFAULT_MS,
   PER_TASK_TIMEOUT_DEFAULT_MS,
   IDLE_HANG_MS_DEFAULT,
@@ -41,6 +42,7 @@ import {
   PER_ROLE_WRAPUP_TOKENS_DEFAULT,
   FREE_MODEL_TURNS_CAP_DEFAULT,
 } from "./per-task-budget.mjs";
+import {PLAN_REVISION_DEFAULT, SPEC_REVISION_DEFAULT} from "./plan-revision-budget.mjs";
 import {FALLBACK_RETRY_PRIMARY_MINUTES} from "./role-fallback.mjs";
 import {MAX_FINDINGS_PER_FIX_RUN_DEFAULT} from "./finding-batches.mjs";
 import {isEmptyEscalationModel} from "./escalation-model.mjs";
@@ -87,9 +89,6 @@ export const DEFAULT_RETRY_FULL_GATE_PATHS = [
   "**/eslint.config.*",
   "**/.eslintrc*",
   "**/next.config.*",
-  "**/messages/**",
-  "**/i18n/**",
-  "**/locales/**",
   "**/migrations/**",
   "**/__mocks__/**",
   "**/fixtures/**",
@@ -154,18 +153,18 @@ export const DEFAULTS = {
       wrap_up_at_tokens: PER_ROLE_WRAPUP_TOKENS_DEFAULT.verifier,
     },
     mission_token_backstop: BACKSTOP_RAW_TOKENS_DEFAULT,
-    final_review_max_turns: null,
+    final_review_max_turns: FINAL_REVIEW_MAX_TURNS_DEFAULT,
   },
   retries: {
-    plan_revisions: 8,
-    spec_revisions: 3,
+    plan_revisions: PLAN_REVISION_DEFAULT,
+    spec_revisions: SPEC_REVISION_DEFAULT,
     implementation: 5,
+    precheck: 3,
     verification: 5,
     final_review_fix_rounds: FINAL_REVIEW_FIX_ROUNDS_DEFAULT,
     cli_errors: 3,
     infrastructure: 3,
     no_progress_sessions: NO_PROGRESS_GENERATIONS_DEFAULT,
-    extra_sessions_per_task: CONTINUATION_ALLOWANCE_DEFAULT,
     escalate_after_not_fixed: 3,
     verifier_widening_rounds: 3,
     max_findings_per_fix_run: MAX_FINDINGS_PER_FIX_RUN_DEFAULT,
@@ -185,7 +184,6 @@ export const DEFAULTS = {
     plan_review: true,
     plan_review_rounds_converge: true,
     standalone_spec: false,
-    gsd_planning_review: false,
     spec_review: true,
     code_review_per_phase: true,
     final_review: true,
@@ -204,9 +202,17 @@ export const DEFAULTS = {
     baseline_reuse_on_resume: true,
     baseline_extra_commands: [],
     baseline_skip: [],
+    full_confirmation_cadence: "per_phase",
+    fast_gate_risk_paths: [],
+    fast_gate_full_every_n_phases: 0,
+    fast_gate_final_fix_rounds: 3,
     retry_gate: "full",
     retry_test_command: null,
     retry_max_files: 40,
+    retry_max_reader_tests: null,
+    retry_full_selected_ratio: null,
+    retry_selected_ratio_paths: [],
+    retry_related_since_green: true,
     retry_full_gate_paths: [...DEFAULT_RETRY_FULL_GATE_PATHS],
     timeout_rerun_command: null,
     docs_only_skip: true,
@@ -222,6 +228,7 @@ export const DEFAULTS = {
     // server before the gate commands and always stops it afterwards.
     app_server: {
       start_command: "",
+      start_for: "both",
       cwd: "",
       port: "auto",
       ready_url: "/",
@@ -232,6 +239,11 @@ export const DEFAULTS = {
       env: {},
       allow_hosts: [],
       credential_vars: [],
+      prepare_command: "",
+      health_command: "",
+      cleanup_command: "",
+      migration_paths: [],
+      prepare_timeout_ms: 600000,
     },
     require_reviewer: true,
     browser: "native",
@@ -287,10 +299,11 @@ export const DEFAULTS = {
     runs_dir: ".autopilot/runs",
     handoff_max_chars: HANDOFF_MAX_CHARS_DEFAULT,
     handoff_note_max_chars: HANDOFF_NOTE_MAX_CHARS_DEFAULT,
-    handoff_wrapup_tokens: HANDOFF_WRAPUP_TOKENS_DEFAULT,
     fallback_retry_primary_minutes: FALLBACK_RETRY_PRIMARY_MINUTES,
     rate_limit_wait_max_minutes: 60,
+    max_quota_wait_minutes: 0,
     network_wait_minutes: 60,
+    network_down_max_hours: 12,
     daily_reset_time: "03:00",
     checkpoint_after_task: true,
     checkpoint_after_phase: true,
@@ -453,6 +466,7 @@ const RELAY_SAFETY_MAP = [
 // retries.* -> policy.failure_budgets.*
 const FAILURE_BUDGET_MAP = [
   ["implementation", "implementationFailureBudget"],
+  ["precheck", "precheckFailureBudget"],
   ["verification", "verificationFailureBudget"],
   ["cli_errors", "adapterRetryBudget"],
   ["infrastructure", "infrastructureRetryBudget"],
@@ -466,9 +480,17 @@ const GATES_MAP = [
   ["baseline_reuse_on_resume", "baseline_reuse_on_resume"],
   ["baseline_extra_commands", "baseline_extra_commands"],
   ["baseline_skip", "baseline_skip"],
+  ["full_confirmation_cadence", "full_confirmation_cadence"],
+  ["fast_gate_risk_paths", "fast_gate_risk_paths"],
+  ["fast_gate_full_every_n_phases", "fast_gate_full_every_n_phases"],
+  ["fast_gate_final_fix_rounds", "fast_gate_final_fix_rounds"],
   ["retry_gate", "retry_gate"],
   ["retry_test_command", "retry_test_command"],
   ["retry_max_files", "retry_max_files"],
+  ["retry_max_reader_tests", "retry_max_reader_tests"],
+  ["retry_full_selected_ratio", "retry_full_selected_ratio"],
+  ["retry_selected_ratio_paths", "retry_selected_ratio_paths"],
+  ["retry_related_since_green", "retry_related_since_green"],
   ["retry_full_gate_paths", "retry_full_gate_paths"],
   ["timeout_rerun_command", "timeout_rerun_command"],
   ["docs_only_skip", "docs_only_skip"],
@@ -587,7 +609,33 @@ export function migratePlanApprovalKey(layout = {}) {
 // Only keys present in the layout are emitted, so a partial layout lets the
 // runtime fall back to its own code defaults (never a fabricated value).
 // ---------------------------------------------------------------------------
+// Migrate duplicate keys before defaults are filled, preserving explicit new values.
+export function migrateDuplicateConfigKeys(input = {}) {
+  if (!isObject(input)) return input;
+  const out = structuredClone(input);
+  if (has(out.retries, "extra_sessions_per_task")) {
+    out.caps ||= {}; out.caps.implementer ||= {};
+    if (!has(out.caps.implementer, "extra_sessions")) out.caps.implementer.extra_sessions = out.retries.extra_sessions_per_task;
+    delete out.retries.extra_sessions_per_task;
+  }
+  if (has(out.advanced, "handoff_wrapup_tokens")) {
+    out.caps ||= {};
+    for (const role of ROLE_NAMES) {
+      out.caps[role] ||= {};
+      if (!has(out.caps[role], "wrap_up_at_tokens")) out.caps[role].wrap_up_at_tokens = out.advanced.handoff_wrapup_tokens;
+    }
+    delete out.advanced.handoff_wrapup_tokens;
+  }
+  if (has(out.workflow, "gsd_planning_review")) {
+    out.frameworks ||= {}; out.frameworks.gsd ||= {}; out.frameworks.gsd.planning_review ||= {};
+    if (!has(out.frameworks.gsd.planning_review, "enabled")) out.frameworks.gsd.planning_review.enabled = out.workflow.gsd_planning_review;
+    delete out.workflow.gsd_planning_review;
+  }
+  return out;
+}
+
 export function toRuntimeConfig(layout = {}) {
+  layout = migrateDuplicateConfigKeys(layout);
   const out = {};
 
   // Legacy sections (for one-release compatibility when v4 keys are absent).
@@ -762,8 +810,12 @@ export function toRuntimeConfig(layout = {}) {
   else if (has(legacyPolicy, "fallback_retry_primary_minutes")) policy.fallback_retry_primary_minutes = legacyPolicy.fallback_retry_primary_minutes;
   if (has(advanced, "rate_limit_wait_max_minutes")) policy.rate_limit_wait_max_minutes = advanced.rate_limit_wait_max_minutes;
   else if (has(legacyPolicy, "rate_limit_wait_max_minutes")) policy.rate_limit_wait_max_minutes = legacyPolicy.rate_limit_wait_max_minutes;
+  if (has(advanced, "max_quota_wait_minutes")) policy.max_quota_wait_minutes = advanced.max_quota_wait_minutes;
+  else if (has(legacyPolicy, "max_quota_wait_minutes")) policy.max_quota_wait_minutes = legacyPolicy.max_quota_wait_minutes;
   if (has(advanced, "network_wait_minutes")) policy.network_wait_minutes = advanced.network_wait_minutes;
   else if (has(legacyPolicy, "network_wait_minutes")) policy.network_wait_minutes = legacyPolicy.network_wait_minutes;
+  if (has(advanced, "network_down_max_hours")) policy.network_down_max_hours = advanced.network_down_max_hours;
+  else if (has(legacyPolicy, "network_down_max_hours")) policy.network_down_max_hours = legacyPolicy.network_down_max_hours;
   if (has(advanced, "daily_reset_time")) policy.daily_reset_time = advanced.daily_reset_time;
   else if (has(legacyPolicy, "daily_reset_time")) policy.daily_reset_time = legacyPolicy.daily_reset_time;
   if (has(advanced, "checkpoint_after_task")) policy.checkpoint_after_task = advanced.checkpoint_after_task;
@@ -789,7 +841,7 @@ export function toRuntimeConfig(layout = {}) {
       const knownKeys = new Set([
         "caps", "free_model_turns_cap", "per_task_max_turns", "per_task_max_tokens",
         "continuation_allowance", "handoff_wrapup_tokens", "handoff_max_chars",
-        "handoff_note_max_chars", "fallback_retry_primary_minutes", "rate_limit_wait_max_minutes", "network_wait_minutes", "daily_reset_time", "task_size_target_turns",
+        "handoff_note_max_chars", "fallback_retry_primary_minutes", "rate_limit_wait_max_minutes", "max_quota_wait_minutes", "network_wait_minutes", "network_down_max_hours", "daily_reset_time", "task_size_target_turns",
         "max_phase_tasks", "min_phase_tasks",
         "backstop_raw_tokens", "relay_timeout_ms", "role_timeout_ms", "role_deadline_floor_ms",
         "idle_hang_ms", "first_output_ms", "max_silence_ms", "retry_delay_ms",
@@ -998,7 +1050,6 @@ export function toNewLayoutConfig(runtimeConfig = {}, schemaRef = "./config.sche
   if (has(policy, "escalate_after_not_fixed")) layout.retries.escalate_after_not_fixed = policy.escalate_after_not_fixed;
   if (has(policy, "verifier_widening_rounds")) layout.retries.verifier_widening_rounds = policy.verifier_widening_rounds;
   if (has(policy, "max_findings_per_fix_run")) layout.retries.max_findings_per_fix_run = policy.max_findings_per_fix_run;
-  if (has(policy, "continuation_allowance")) layout.retries.extra_sessions_per_task = policy.continuation_allowance;
   const failureBudgets = isObject(policy.failure_budgets) ? policy.failure_budgets : {};
   for (const [layoutKey, runtimeKey] of FAILURE_BUDGET_MAP) {
     if (has(failureBudgets, runtimeKey)) layout.retries[layoutKey] = failureBudgets[runtimeKey];
@@ -1021,7 +1072,7 @@ export function toNewLayoutConfig(runtimeConfig = {}, schemaRef = "./config.sche
 
   // workflow
   for (const [layoutKey, runtimeKey] of WORKFLOW_MAP) {
-    if (has(workflow, runtimeKey)) layout.workflow[layoutKey] = workflow[runtimeKey];
+    if (layoutKey !== "gsd_planning_review" && has(workflow, runtimeKey)) layout.workflow[layoutKey] = workflow[runtimeKey];
   }
   if (has(policy, "require_human_commit")) layout.workflow.commit_by_human = policy.require_human_commit;
 
@@ -1053,16 +1104,21 @@ export function toNewLayoutConfig(runtimeConfig = {}, schemaRef = "./config.sche
 
   // frameworks
   layout.frameworks = toLayoutFrameworks(planning);
+  if (!has(planning.gsd?.planning_review, "enabled") && has(workflow, "gsdPlanningReview")) {
+    layout.frameworks.gsd = layout.frameworks.gsd || {};
+    layout.frameworks.gsd.planning_review = {...layout.frameworks.gsd.planning_review, enabled: workflow.gsdPlanningReview};
+  }
 
   // advanced
   if (has(project, "state_file")) layout.advanced.state_file = project.state_file;
   if (has(project, "runs_dir")) layout.advanced.runs_dir = project.runs_dir;
   if (has(policy, "handoff_max_chars")) layout.advanced.handoff_max_chars = policy.handoff_max_chars;
   if (has(policy, "handoff_note_max_chars")) layout.advanced.handoff_note_max_chars = policy.handoff_note_max_chars;
-  if (has(policy, "handoff_wrapup_tokens")) layout.advanced.handoff_wrapup_tokens = policy.handoff_wrapup_tokens;
   if (has(policy, "fallback_retry_primary_minutes")) layout.advanced.fallback_retry_primary_minutes = policy.fallback_retry_primary_minutes;
   if (has(policy, "rate_limit_wait_max_minutes")) layout.advanced.rate_limit_wait_max_minutes = policy.rate_limit_wait_max_minutes;
+  if (has(policy, "max_quota_wait_minutes")) layout.advanced.max_quota_wait_minutes = policy.max_quota_wait_minutes;
   if (has(policy, "network_wait_minutes")) layout.advanced.network_wait_minutes = policy.network_wait_minutes;
+  if (has(policy, "network_down_max_hours")) layout.advanced.network_down_max_hours = policy.network_down_max_hours;
   if (has(policy, "daily_reset_time")) layout.advanced.daily_reset_time = policy.daily_reset_time;
   else if (has(runtimeConfig, "daily_reset_time")) layout.advanced.daily_reset_time = runtimeConfig.daily_reset_time;
   if (has(policy, "checkpoint_after_task")) layout.advanced.checkpoint_after_task = policy.checkpoint_after_task;

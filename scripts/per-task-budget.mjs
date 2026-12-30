@@ -17,7 +17,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import {isFreeModel} from "./free-model.mjs";
-import {parseFoundEntries} from "./standalone-handoff.mjs";
 import {
   AGY_WRITE_TOOLS,
   AGY_READ_TOOLS,
@@ -50,8 +49,8 @@ export function resolveTaskSizeTargetTurns(policy) {
   const raw = Number(policy?.task_size_target_turns);
   return Number.isInteger(raw) && raw > 0 ? raw : TASK_SIZE_TARGET_TURNS_DEFAULT;
 }
-export const MAX_PHASE_TASKS_DEFAULT = 10;
-export const MIN_PHASE_TASKS_DEFAULT = 3;
+export const MAX_PHASE_TASKS_DEFAULT = 15;
+export const MIN_PHASE_TASKS_DEFAULT = 6;
 export function resolveMaxPhaseTasks(policy) {
   const raw = Number(policy?.max_phase_tasks);
   return Number.isInteger(raw) && raw > 0 ? raw : MAX_PHASE_TASKS_DEFAULT;
@@ -86,9 +85,9 @@ export const RELAY_TIMEOUT_DEFAULT_MS = 200 * 60 * 1000;
 // cumulative total: well-behaved turns stay far below it, bloated turns exceed it.
 export const PER_TASK_MAX_TOKENS_DEFAULT = 200_000;
 // Backlog 003#17: default continuation allowance per task (generations of a
-// rolled-over task), independent of every failure budget. 5 continuations =
-// 6 sessions in total per task.
-export const CONTINUATION_ALLOWANCE_DEFAULT = 5;
+// rolled-over task), independent of every failure budget. 4 continuations =
+// 5 sessions in total per task.
+export const CONTINUATION_ALLOWANCE_DEFAULT = 4;
 // Backlog 003#15: dead-ends list bounds (entries per task scope). Rollover
 // handoff entries carry ONE per-entry char limit (HANDOFF_MAX_CHARS_DEFAULT,
 // overridable via policy.handoff_max_chars) instead of the four stacked cuts
@@ -127,29 +126,30 @@ export const HANDOFF_NOTE_FRESHNESS_WINDOW_MAX_MS = 15 * 60 * 1000;
 // task 1.3: per-turn context ceilings, not cumulative totals).
 // Each role gets its own turn/token/session limits; review roles share
 // the same baseline but can be overridden via policy.caps in config.
+// Backlog #11 (owner 2026-12-24): every role defaults to 40 turns.
 export const PER_ROLE_CAPS_DEFAULT = {
   // Backlog #59(b): planner raised with the implementer (operator decision
   // 2026-10-10; rarely reaches the limit, and a cut re-reads uncached).
-  planner: {maxTurns: 30, maxTokens: 200_000, extraSessions: 2},
+  planner: {maxTurns: 40, maxTokens: 200_000, extraSessions: 4},
   // Operator decision 2026-10-28: 4, because with working hand-off notes two 30-turn sessions cost less than one long session and long full reviews were stopping missions at 2.
   // Backlog #8: 250K so a full plan re-check finishes in one session on a large plan instead of splitting at ~135K.
-  plan_reviewer: {maxTurns: 30, maxTokens: 250_000, extraSessions: 4},
+  plan_reviewer: {maxTurns: 40, maxTokens: 250_000, extraSessions: 4},
   // Backlog #9: 250K so code review finishes without splitting at 135K.
-  code_reviewer: {maxTurns: 22, maxTokens: 250_000, extraSessions: 2},
-  // Backlog #59(b), #9: verifier raised with the implementer to 200K.
-  verifier: {maxTurns: 30, maxTokens: 200_000, extraSessions: 2},
+  code_reviewer: {maxTurns: 40, maxTokens: 250_000, extraSessions: 4},
+  // Backlog #10: verifier has 250K of context per turn.
+  verifier: {maxTurns: 40, maxTokens: 250_000, extraSessions: 4},
 };
 
 // Per-role wrap-up token thresholds (mission 031 Phase 1 task 1.1; mission
 // 044 Phase 1 task 1.3: per-turn values).
 // Must be strictly below the role's maxTokens so wrap-up can fire before the cap.
-// planner and verifier use 180K (~one turn headroom below 200K), plan_reviewer
-// and code_reviewer use 225K (~one turn headroom below their 250K cap, backlog #8, #9).
+// planner uses 180K (~one turn headroom below 200K); the other roles
+// use 225K (~one turn headroom below their 250K cap, backlog #8, #9).
 export const PER_ROLE_WRAPUP_TOKENS_DEFAULT = {
   planner: 180_000,
   plan_reviewer: 225_000,
   code_reviewer: 225_000,
-  verifier: 180_000,
+  verifier: 225_000,
 };
 
 // Setup's policy.caps merge (mission 031 task 1.5), kept here so it is
@@ -678,17 +678,17 @@ export function resolvePerRoleLimits(roleName, policy = {}, effective = {}) {
   return {perTaskMaxTurns: maxTurns, perTaskMaxTokens: maxTokens, continuationAllowance, wrapUpTokenThreshold};
 }
 
-// Final review runs over the whole mission delta rather than a single phase,
-// so its default turns cap is 2x the per-phase code_reviewer turns cap unless
-// policy.final_review_max_turns is explicitly configured.
+// Final review runs over the whole mission delta rather than a single phase.
+// Owner decision 2026-12-25: its default turns cap is a fixed 50 (not derived from
+// caps.code_reviewer) unless policy.final_review_max_turns is explicitly configured.
+export const FINAL_REVIEW_MAX_TURNS_DEFAULT = 50;
 export function resolveFinalReviewMaxTurns(policy = {}, effective = {}) {
   const raw = policy?.final_review_max_turns;
   const explicit = raw === null || raw === undefined ? NaN : Number(raw);
   if (Number.isInteger(explicit) && explicit >= 1) {
     return applyFreeModelTurnsCap(explicit, policy, effective);
   }
-  const base = resolvePerRoleLimits("code_reviewer", policy, effective).perTaskMaxTurns;
-  return base * 2;
+  return FINAL_REVIEW_MAX_TURNS_DEFAULT;
 }
 
 // Implementer fallback (not in PER_ROLE_CAPS_DEFAULT) — used when role is "implementer" or unknown.
@@ -875,7 +875,7 @@ export function clearContinuationRound(state, scope) {
 }
 
 // Mission 031 Phase 1 task 1.2: resolve continuation allowance for a role.
-// Review roles use their configured extraSessions (default 2), implementer/unknown uses the global default (5).
+// Review roles use their configured extraSessions (default 4), implementer/unknown uses the global default (4).
 export function resolveContinuationAllowanceForRole(roleName, policy = {}) {
   const role = String(roleName ?? "").toLowerCase();
   const isReviewRole = ["planner", "plan_reviewer", "code_reviewer", "verifier"].includes(role);
@@ -912,7 +912,7 @@ export function resolveNoProgressGenerations(policy = {}) {
 // spawns finding-fix tasks and re-reviews, up to this many fix rounds per
 // mission run; exhaustion escalates instead of looping forever. Absent or
 // invalid means the code default (2), never "no fix rounds".
-export const FINAL_REVIEW_FIX_ROUNDS_DEFAULT = 3;
+export const FINAL_REVIEW_FIX_ROUNDS_DEFAULT = 5;
 export function resolveFinalReviewFixRounds(policy = {}) {
   const raw = Number(policy?.final_review_fix_rounds);
   if (Number.isInteger(raw) && raw >= 1) return raw;
@@ -3896,6 +3896,33 @@ const WRAPUP_SKIP_CREDENTIAL_FILES = {
   antigravity: new Set(["antigravity-oauth-token"]),
   agy: new Set(["antigravity-oauth-token"])
 };
+// Backlog #18: a codex run leaves ~35 MiB of plugin cache in its scratch HOME.
+// Delete ONLY <scratch>/.autopilot-home/.codex/plugins/cache, and only from the
+// post-run hook (after the process exited and any wrap-up resume finished).
+// Refuses when any component is a symlink or the real path leaves scratch.
+// Never throws; a failure is one warning and never changes the run result.
+export function cleanupCodexPluginCache({ scratchDir, adapterId, warn = (m) => console.warn(m) } = {}) {
+  if (adapterId !== "codex" || !scratchDir) return { status: "skipped" };
+  try {
+    const rel = [".autopilot-home", ".codex", "plugins", "cache"];
+    let cur = scratchDir;
+    for (const part of rel) {
+      cur = path.join(cur, part);
+      let st;
+      try { st = fs.lstatSync(cur); } catch (e) { if (e?.code === "ENOENT") return { status: "absent" }; throw e; }
+      if (st.isSymbolicLink()) throw new Error(`refusing: ${cur} is a symlink`);
+    }
+    const realScratch = fs.realpathSync(scratchDir);
+    const real = fs.realpathSync(cur);
+    if (!real.startsWith(realScratch + path.sep)) throw new Error(`refusing: ${real} is outside the run scratch dir`);
+    fs.rmSync(real, { recursive: true, force: true });
+    return { status: "removed" };
+  } catch (e) {
+    try { warn(`Warning: codex plugin cache cleanup skipped: ${e?.message || e}`); } catch {}
+    return { status: "failed" };
+  }
+}
+
 export function copyWrapUpSessionStore({ fromDir, toDir, adapterId } = {}) {
   if (!fromDir || !toDir || fromDir === toDir) return false;
   const skipFiles = WRAPUP_SKIP_CREDENTIAL_FILES[adapterId] || null;

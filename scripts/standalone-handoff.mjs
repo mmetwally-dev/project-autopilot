@@ -1,4 +1,4 @@
-import { gateCommandLines } from "./gate-command-report.mjs";
+import { gateCommandLines, shortenGateCommand } from "./gate-command-report.mjs";
 import { formatRelatedGateVerifierLine } from "./related-gate.mjs";
 import path from "node:path";
 import {buildSecurityChecklistSection} from "./security-checklist.mjs";
@@ -23,6 +23,8 @@ export const MISSION_DELTA_BUDGET = 80000;
 export const MISSION_HANDOFF_BUDGET = 95000;
 export const SUMMARY_MAX_CHARS = 2000;
 export const DECLARED_LINE_MAX_CHARS = 500;
+export const GATE_FINDING_MAX_CHARS = 1100;
+export const GATE_FINDINGS_BLOCK_MAX_CHARS = 12000;
 
 const KINDS = ["PHASE_REVIEW", "PHASE_VERIFY", "MISSION_FINAL", "PHASE_REREVIEW"];
 
@@ -212,7 +214,80 @@ function gateResultWithHistory(gateResult, gateHistory) {
   }
   return gateResult;
 }
-export function formatGateResult(gateResult) {
+const GATE_FAIL_CMD_RE = /^((?:T[\d.a-z]+:\s*)?Phase gate FAIL\s*\()([^)]+)(\):.*)$/s;
+
+/** Bound a single gate finding string while preserving file, test title, and first error lines. */
+export function boundGateFinding(rawFinding, { maxChars = GATE_FINDING_MAX_CHARS, logFile = null } = {}) {
+  let text = String(rawFinding ?? "").trim();
+  const cmdMatch = GATE_FAIL_CMD_RE.exec(text);
+  if (cmdMatch && cmdMatch[2].length > 240) {
+    text = `${cmdMatch[1]}${shortenGateCommand(cmdMatch[2])}${cmdMatch[3]}`;
+  }
+  if (text.length <= maxChars) return text;
+  const suffix = logFile ? `… (see gate log ${logFile})` : "… (see gate log)";
+  if (maxChars <= suffix.length) return suffix.slice(0, Math.max(0, maxChars));
+  return `${text.slice(0, maxChars - suffix.length).trimEnd()}${suffix}`;
+}
+
+/**
+ * Bound a plain list of already-formatted lines (no header) to maxBlockChars, dropping whole
+ * trailing entries and ending with `- +N more (see gate log <path>)` when any were dropped.
+ */
+export function boundGateLineList(lines, { maxBlockChars = GATE_FINDINGS_BLOCK_MAX_CHARS, logFile = null } = {}) {
+  const list = Array.isArray(lines) ? lines : [];
+  const logTarget = logFile ? `see gate log ${logFile}` : "see gate log";
+  const out = [];
+  let used = 0;
+  for (let i = 0; i < list.length; i++) {
+    const remainingAfter = list.length - (i + 1);
+    const moreReserve = remainingAfter > 0 ? `\n- +${remainingAfter} more (${logTarget})`.length : 0;
+    if (used + 1 + list[i].length + moreReserve > maxBlockChars && out.length > 0) break;
+    out.push(list[i]);
+    used += 1 + list[i].length;
+  }
+  const omitted = list.length - out.length;
+  if (omitted > 0) out.push(`- +${omitted} more (${logTarget})`);
+  return out;
+}
+
+function formatGateFindingsBlock(findings, { maxFindingChars = GATE_FINDING_MAX_CHARS, maxBlockChars = GATE_FINDINGS_BLOCK_MAX_CHARS, logFile = null } = {}) {
+  const header = "Gate failures (already recorded as findings — include these in your FAIL verdict):";
+  const logTarget = logFile || "gate log";
+  if (maxBlockChars <= 0) {
+    return [header, `- +${findings.length} more findings in ${logTarget}`];
+  }
+  const lines = [header];
+  let used = header.length;
+  let keptCount = 0;
+  const effectiveFindingCap = Math.min(maxFindingChars, Math.max(200, maxBlockChars - header.length - 80));
+  for (let i = 0; i < findings.length; i++) {
+    const line = `- ${boundGateFinding(findings[i], { maxChars: effectiveFindingCap, logFile })}`;
+    const remainingAfter = findings.length - (i + 1);
+    const moreReserve = remainingAfter > 0 ? `\n- +${remainingAfter} more findings in ${logTarget}`.length : 0;
+    if (used + 1 + line.length + moreReserve > maxBlockChars) break;
+    lines.push(line);
+    used += 1 + line.length;
+    keptCount += 1;
+  }
+  const omitted = findings.length - keptCount;
+  if (omitted > 0) {
+    lines.push(`- +${omitted} more findings in ${logTarget}`);
+  }
+  return lines;
+}
+
+function trimGateTail(rawTail, { maxTailChars = null, logFile = null } = {}) {
+  const text = rawTail && String(rawTail).trim() ? String(rawTail) : "";
+  if (!text) return "(no output)";
+  if (!Number.isInteger(maxTailChars) || maxTailChars < 0 || text.length <= maxTailChars) return text;
+  const logNote = logFile ? ` — see gate log ${logFile}` : "";
+  if (maxTailChars <= 0) return `(output tail trimmed${logNote})`;
+  const prefix = `...(output tail trimmed${logNote})\n`;
+  if (maxTailChars <= prefix.length) return `(output tail trimmed${logNote})`.slice(0, maxTailChars);
+  return `${prefix}${text.slice(-(maxTailChars - prefix.length))}`;
+}
+
+export function formatGateResult(gateResult, options = {}) {
   const results = Array.isArray(gateResult?.results) && gateResult.results.length
     ? gateResult.results
     : (gateResult && typeof gateResult.command === "string"
@@ -228,9 +303,10 @@ export function formatGateResult(gateResult) {
   for (const file of gateResult?.slowFiles || []) lines.push(`- ${file}: slow under load (passed on isolated rerun)`);
   const failed = results.find((r) => !r.ok);
   const shown = failed ?? results[results.length - 1];
-  if (failed) lines.push(`Failing command: ${failed.command}`);
+  const logFile = failed?.logFile ?? shown?.logFile ?? gateResult?.logFile ?? null;
+  if (failed) lines.push(`Failing command: ${shortenGateCommand(failed.command)}`);
   lines.push("Output tail:");
-  lines.push(shown.tail && String(shown.tail).trim() ? String(shown.tail) : "(no output)");
+  lines.push(trimGateTail(shown.tail, { maxTailChars: options.maxTailChars ?? null, logFile }));
   lines.push("");
   if (failed) {
     const preExisting = Array.isArray(gateResult?.preExistingFailures) && gateResult.preExistingFailures.length
@@ -249,9 +325,12 @@ export function formatGateResult(gateResult) {
     const preFindings = Array.isArray(gateResult?.redGateFindings) && gateResult.redGateFindings.length
       ? gateResult.redGateFindings
       : [];
-    if (preFindings.length) {
-      lines.push("Gate failures (already recorded as findings — include these in your FAIL verdict):");
-      for (const f of preFindings) lines.push(`- ${f}`);
+    if (preFindings.length && options.omitFindingsBlock !== true) {
+      lines.push(...formatGateFindingsBlock(preFindings, {
+        maxFindingChars: options.maxFindingChars ?? GATE_FINDING_MAX_CHARS,
+        maxBlockChars: options.maxFindingsBlockChars ?? GATE_FINDINGS_BLOCK_MAX_CHARS,
+        logFile,
+      }));
       lines.push("");
     }
     if (gateResult?.baselineExonerated === true) {
@@ -494,7 +573,8 @@ export function buildStandaloneHandoff(opts = {}) {
   const summary = sanitizeSummary(opts.implementationSummary);
   const chunks = Array.isArray(opts.deltaChunks) ? opts.deltaChunks : [];
   const originalChars = chunks.map(c => c.text).join("\n").length;
-  const gateSection = formatGateResult(gateResultWithHistory(opts.gateResult, opts.gateHistory));
+  const gateObj = gateResultWithHistory(opts.gateResult, opts.gateHistory);
+  const gateSection = formatGateResult(gateObj);
   // Mission 025 phase 4 task 4.2: per-linked-test duration lines for the
   // reviewer (no fresh gate result — history only) and the verifier (live
   // result over history). Empty when the caller passes no linked commands.
@@ -533,56 +613,93 @@ export function buildStandaloneHandoff(opts = {}) {
   // the recomputed notice) fits maxDeltaChars AND the assembled text fits
   // maxHandoffChars. The notice is part of every truncated candidate, so its
   // space is always reserved — never appended after the fact.
-  for (let keep = chunks.length; keep >= 0; keep--) {
-    const kept = chunks.slice(0, keep);
-    const dropped = chunks.slice(keep);
-    const keptText = kept.map(c => c.text).join("\n");
-    let body;
-    if (!dropped.length) {
-      // TASK-23: an empty fix diff still sends the re-review — the reviewer
-      // judges whether the findings still stand. Never skip the review.
-      body = keptText || (kind === "PHASE_REREVIEW" ? EMPTY_FIX_PLACEHOLDER : EMPTY_DELTA_PLACEHOLDER);
-    } else {
-      const {notice} = buildNotice(kept, dropped);
-      body = `${keptText ? `${keptText}\n` : ""}${notice}`;
+  const tryFit = (activeGateSection, extraMeta = null) => {
+    for (let keep = chunks.length; keep >= 0; keep--) {
+      const kept = chunks.slice(0, keep);
+      const dropped = chunks.slice(keep);
+      const keptText = kept.map(c => c.text).join("\n");
+      let body;
+      if (!dropped.length) {
+        // TASK-23: an empty fix diff still sends the re-review — the reviewer
+        // judges whether the findings still stand. Never skip the review.
+        body = keptText || (kind === "PHASE_REREVIEW" ? EMPTY_FIX_PLACEHOLDER : EMPTY_DELTA_PLACEHOLDER);
+      } else {
+        const {notice} = buildNotice(kept, dropped);
+        body = `${keptText ? `${keptText}\n` : ""}${notice}`;
+      }
+      if (body.length > maxDeltaChars) continue;
+      const full = assemble({
+        kind,
+        phaseName: opts.phaseName,
+        phaseIndex: opts.phaseIndex,
+        phaseTotal: opts.phaseTotal,
+        phaseTasks: opts.phaseTasks,
+        attempt: opts.attempt,
+        declaredPaths: opts.declaredPaths,
+        planPath: opts.planPath,
+        tasksPath: opts.tasksPath,
+        specPath: opts.specPath,
+        pathsSection,
+        summary,
+        deltaBody: body,
+        changedFiles: opts.changedFiles,
+        gateSection: activeGateSection,
+        durationsSection,
+        noParallelSection,
+        securitySection,
+        operatorEditsSection,
+      });
+      if (full.length <= maxHandoffChars) {
+        return {
+          text: full,
+          meta: {
+            kind,
+            truncated: dropped.length > 0,
+            originalChars,
+            emittedChars: full.length,
+            includedFiles: kept.map(c => c.path),
+            omittedFiles: dropped.map(c => c.path),
+            includedChunks: kept.length,
+            omittedChunks: dropped.length,
+            baselineKey,
+            ...(extraMeta || {}),
+          },
+        };
+      }
     }
-    if (body.length > maxDeltaChars) continue;
-    const full = assemble({
-      kind,
-      phaseName: opts.phaseName,
-      phaseIndex: opts.phaseIndex,
-      phaseTotal: opts.phaseTotal,
-      phaseTasks: opts.phaseTasks,
-      attempt: opts.attempt,
-      declaredPaths: opts.declaredPaths,
-      planPath: opts.planPath,
-      tasksPath: opts.tasksPath,
-      specPath: opts.specPath,
-      pathsSection,
-      summary,
-      deltaBody: body,
-      changedFiles: opts.changedFiles,
-      gateSection,
-      durationsSection,
-      noParallelSection,
-      securitySection,
-      operatorEditsSection,
-    });
-    if (full.length <= maxHandoffChars) {
-      return {
-        text: full,
-        meta: {
-          kind,
-          truncated: dropped.length > 0,
-          originalChars,
-          emittedChars: full.length,
-          includedFiles: kept.map(c => c.path),
-          omittedFiles: dropped.map(c => c.path),
-          includedChunks: kept.length,
-          omittedChunks: dropped.length,
-          baselineKey,
-        },
-      };
+    return null;
+  };
+
+  const fitted = tryFit(gateSection);
+  if (fitted) return fitted;
+
+  // For phase review/verify briefs, degrade large gate headers (findings block
+  // first, then output tail) before ever failing with HANDOFF_TOO_LARGE.
+  if (kind !== "MISSION_FINAL" && gateSection) {
+    const failedRes = Array.isArray(gateObj?.results) ? gateObj.results.find((r) => !r.ok) : null;
+    const logRef = failedRes?.logFile ?? gateObj?.logFile ?? null;
+    const logNote = logRef ? ` (${logRef})` : "";
+    const hasFindings = Array.isArray(gateObj?.redGateFindings) && gateObj.redGateFindings.length > 0;
+    if (hasFindings) {
+      for (const findingsCap of [4000, 1500, 400, 0]) {
+        const noticeLine = `Notice: gate findings were trimmed to fit the ${maxHandoffChars}-char brief budget; see gate log${logNote} for full details.`;
+        const degradedGate = `${noticeLine}\n${formatGateResult(gateObj, { maxFindingsBlockChars: findingsCap })}`;
+        const res = tryFit(degradedGate, { headersDegraded: true, degradedSections: ["gateFindings"] });
+        if (res) return res;
+      }
+    }
+    for (const tailCap of [4000, 1500, 400, 0]) {
+      const trimmedParts = hasFindings ? "gate findings and output tail" : "gate output tail";
+      const noticeLine = `Notice: ${trimmedParts} were trimmed to fit the ${maxHandoffChars}-char brief budget; see gate log${logNote} for full details.`;
+      const degradedGate = `${noticeLine}\n${formatGateResult(gateObj, {
+        ...(hasFindings ? { maxFindingsBlockChars: 0 } : {}),
+        maxTailChars: tailCap,
+      })}`;
+      const res = tryFit(degradedGate, {
+        headersDegraded: true,
+        degradedSections: hasFindings ? ["gateFindings", "outputTail"] : ["outputTail"],
+      });
+      if (res) return res;
     }
   }
   throw tooLarge(`HANDOFF_TOO_LARGE: headers alone exceed maxHandoffChars=${maxHandoffChars} for baseline ${baselineKey}`);

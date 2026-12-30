@@ -412,23 +412,33 @@ await test("full-gate triggers force full on delete, rename, .md/.json, shared c
       assert.equal(sel.reason, "empty_selection");
     }
 
-    // .md change -> full
+    // .css non-data change -> full non_code_file
+    {
+      const s = makeAnchorState();
+      fs.writeFileSync(path.join(dir, "styles.css"), "body { color: red; }\n");
+      const sel = selectRetryGate({ config, state: s, phaseKey, repo: dir });
+      assert.equal(sel.mode, "full");
+      assert.equal(sel.reason, "non_code_file");
+      fs.unlinkSync(path.join(dir, "styles.css"));
+    }
+
+    // .md allowed data change under vitest -> related
     {
       const s = makeAnchorState();
       fs.writeFileSync(path.join(dir, "README.md"), "# updated\n");
       const sel = selectRetryGate({ config, state: s, phaseKey, repo: dir });
-      assert.equal(sel.mode, "full");
-      assert.equal(sel.reason, "non_code_file");
+      assert.equal(sel.mode, "related");
+      assert.deepEqual(sel.dataFiles, ["README.md"]);
       git("checkout", "--", "README.md");
     }
 
-    // .json change -> full
+    // package.json -> full shared_or_config_path
     {
       const s = makeAnchorState();
       fs.writeFileSync(path.join(dir, "package.json"), '{"name":"tmp2"}\n');
       const sel = selectRetryGate({ config, state: s, phaseKey, repo: dir });
       assert.equal(sel.mode, "full");
-      assert.equal(sel.reason, "non_code_file");
+      assert.equal(sel.reason, "shared_or_config_path");
       git("checkout", "--", "package.json");
     }
 
@@ -645,7 +655,7 @@ await test("runFullConfirmationGate runs full gate for pendingConfirmation and b
 });
 
 // 12. Structural check: both standalone and SpecKit twin loops are wired
-await test("both standalone and SpecKit loops wire relatedGatePhaseKey, recordPhaseGateForRelatedRetry, runFullConfirmationGate, and clearRelatedGateState", () => {
+await test("both standalone and SpecKit loops wire relatedGatePhaseKey, recordPhaseGateForRelatedRetry, runFullConfirmationGate, and carryRelatedGateAnchorToNextPhase", () => {
   const src = fs.readFileSync(path.join(repoRoot, "scripts", "autopilot.mjs"), "utf8");
   assert.ok(src.includes("`${mission}:standalone:phase-${s.phaseIndex}`"), "missing standalone relatedGatePhaseKey");
   assert.ok(src.includes("`${missionIdentity}:speckit:phase-${s.phaseIndex}`"), "missing SpecKit relatedGatePhaseKey");
@@ -653,9 +663,10 @@ await test("both standalone and SpecKit loops wire relatedGatePhaseKey, recordPh
   const countOccurrences = (needle) => src.split(needle).length - 1;
   assert.ok(countOccurrences("recordPhaseGateForRelatedRetry({") >= 3, "expected recordPhaseGateForRelatedRetry in helper + both loops");
   assert.ok(countOccurrences("runFullConfirmationGate({") >= 2, "expected runFullConfirmationGate in both loops");
-  assert.ok(countOccurrences("recordPendingConfirmation(s,{") >= 2, "expected recordPendingConfirmation in both loops");
+  assert.ok(countOccurrences("recordPendingConfirmation(s,{") >= 1, "expected recordPendingConfirmation in provisional helper");
+  assert.ok(countOccurrences("recordProvisionalVerifierPass({") >= 4, "expected recordProvisionalVerifierPass in normal + skip paths of both loops");
   assert.ok(countOccurrences("getPendingConfirmation(s,relatedGatePhaseKey)") >= 2, "expected getPendingConfirmation in both loops");
-  assert.ok(countOccurrences("clearRelatedGateState(s);") >= 2, "expected clearRelatedGateState in both loops");
+  assert.ok(countOccurrences("carryRelatedGateAnchorToNextPhase(s,") >= 2, "expected carryRelatedGateAnchorToNextPhase in both loops");
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed`);

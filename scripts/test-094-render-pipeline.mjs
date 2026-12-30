@@ -109,7 +109,7 @@ const run = (o) => ({ status: "completed", decision: null, findings: [], ...o })
   has("mission", "Mission: 021-fix-backlog-item");
   has("status", "Status:  RUNNING");
   has("stage", "Stage:   IMPLEMENTATION — Phase 2/3 \"Narrow the fingerprint exclusion\" · attempt 2 of 4");
-  has("retries", "Retries: plan_revisions=1/8 · implementation=0/3 · verification=1/3 · final_review_fix_rounds=0/2 · extra_sessions_per_task=1");
+  has("retries", "Retries: plan_revisions=1/8 · implementation=0/3 · precheck=0/3 · verification=1/3 · final_review_fix_rounds=0/2 · extra_sessions_per_task=1");
   has("total", "Total:   1.56M · elapsed 02:10:04 wall (call backstop 90m) (planning 270.3K · phase 1 492.9K · phase 2 800.9K so far)");
   has("caps", "Caps:    planner 750K/40t/2s · plan_reviewer 300K/30t/1s · implementer 500K/45t/1s · code_reviewer 300K/30t/1s · verifier 500K/35t/0s (tokens/turns/sessions per session) · free-model max turns: 25");
   has("skill", "Skill:   production · /mnt/c/Projects/user/.agents/skills/project-autopilot (synced 2026-09-28 22:10)");
